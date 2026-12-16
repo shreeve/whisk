@@ -2,6 +2,10 @@
 
 Whisk ships as an Apple silicon app bundle for macOS 13 and later. Homebrew installs `Whisk.app` and links `Whisk.app/Contents/MacOS/whisk` into its binary directory. The Swift app handles Sparkle updates. A bundle replacement keeps the link valid and replaces both programs. A standalone CLI or remote helper does not run Sparkle.
 
+## Local previews
+
+Run `./scripts/release-macos.sh --preview 3` with a Developer ID Application identity, increasing the number for each preview. The script creates a signed app and ZIP with a separate bundle identifier and no Sparkle feed. It skips notarization and publishing. Install the next preview manually. Public releases keep their Sparkle controls.
+
 ## Build and sign
 
 Use an Apple silicon Mac with Xcode, Rust, CMake and GitHub CLI. The login keychain must contain a Developer ID Application signing identity, a notarytool profile and the Sparkle EdDSA signing key matching the public key in `macos/Info.plist`. Set `SIGN` if multiple Developer ID identities are available. The profile defaults to `notary-tool` and can be selected with `NOTARY_PROFILE`. Keep private keys and credentials in the keychain.

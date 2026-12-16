@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 struct TransferWindow: View {
     @ObservedObject var model: TransferModel
-    let updates: SPUUpdater
+    let updates: SPUUpdater?
     @State private var options = false
     @State private var settings = false
     @State private var exclude = ""
@@ -295,7 +295,7 @@ struct LocationPane: View {
 }
 
 struct UpdateSettings: View {
-    let updates: SPUUpdater
+    let updates: SPUUpdater?
     @State private var automatic = true
     @State private var available = false
     var body: some View {
@@ -303,16 +303,19 @@ struct UpdateSettings: View {
             WhiskBadge(size: 94)
             Text("Whisk " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""))
                 .font(.headline)
-            if Bundle.main.bundleIdentifier?.hasSuffix(".dev") == true {
-                Text("Preview build · Updates check public releases only.")
+            if let updates {
+                Group {
+                    Toggle("Automatically check for updates", isOn: $automatic)
+                        .onChange(of: automatic) { updates.automaticallyChecksForUpdates = $0 }
+                    Button("Check for Updates…") { updates.checkForUpdates() }.disabled(!available)
+                }
+                .onReceive(updates.publisher(for: \.canCheckForUpdates)) { available = $0 }
+                .onReceive(updates.publisher(for: \.automaticallyChecksForUpdates)) { automatic = $0 }
+            } else {
+                Text("Updates are disabled in preview builds.")
                     .font(.callout).foregroundStyle(.secondary)
             }
-            Toggle("Automatically check for updates", isOn: $automatic)
-                .onChange(of: automatic) { updates.automaticallyChecksForUpdates = $0 }
-            Button("Check for Updates…") { updates.checkForUpdates() }.disabled(!available)
             Link("View the guide", destination: URL(string: "https://shreeve.github.io/whisk/")!)
         }.padding(22)
-        .onReceive(updates.publisher(for: \.canCheckForUpdates)) { available = $0 }
-        .onReceive(updates.publisher(for: \.automaticallyChecksForUpdates)) { automatic = $0 }
     }
 }

@@ -2,6 +2,21 @@ import XCTest
 @testable import WhiskUpdater
 
 final class TransferTests: XCTestCase {
+    @MainActor
+    func testOnlyDistributionBuildsEnableSparkle() throws {
+        let plist = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Info.plist")
+        let metadata = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil)
+        var info = try XCTUnwrap(metadata as? [String: Any])
+        XCTAssertTrue(AppDelegate.supportsUpdates(info))
+        var preview = info
+        preview["CFBundleIdentifier"] = "com.github.shreeve.whisk.dev"
+        XCTAssertFalse(AppDelegate.supportsUpdates(preview))
+        info.removeValue(forKey: "SUFeedURL")
+        XCTAssertFalse(AppDelegate.supportsUpdates(info))
+        XCTAssertFalse(AppDelegate.supportsUpdates([:]))
+    }
+
     func testArgumentsAreLiteral() {
         var request = CopyRequest(source: Location(path: "/tmp/it's mine"),
                                   destination: Location(remote:true, host:"studio", path:"backups/"))

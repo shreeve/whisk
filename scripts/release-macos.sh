@@ -5,25 +5,44 @@ cd "$(dirname "$0")/.."
 [[ "$(uname -m)" == arm64 ]] || { echo "Build on an Apple silicon Mac" >&2; exit 1; }
 version=$(awk -F'"' '/^version = / {print $2;exit}' Cargo.toml)
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+preview=false
+timestamp=--timestamp
+bundle_version="$version"
+if (( $# )); then
+  if [[ $# != 2 || "$1" != --preview || ! "${2:-}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Usage: $0 [--preview NUMBER]" >&2
+    exit 2
+  fi
+  preview=true
+  timestamp=--timestamp=none
+  bundle_version="$version-dev.$2"
+fi
 identity="$(security find-identity -v -p codesigning | awk '/"Developer ID Application:/ {print $2}')"
 if [[ -n "${SIGN:-}" ]]; then identity="${SIGN:-}"; fi
 [[ -n "$identity" && "$identity" != *$'\n'* ]] || { echo "Specify one Developer ID Application via SIGN" >&2; exit 1; }
 profile="${NOTARY_PROFILE:-notary-tool}"
-xcrun notarytool history --keychain-profile "$profile" >/dev/null
+if ! $preview; then xcrun notarytool history --keychain-profile "$profile" >/dev/null; fi
 cargo build --locked --release --bin whisk --target-dir target
 swift build -c release --package-path macos --disable-automatic-resolution
 swift_bin="$(swift build -c release --package-path macos --show-bin-path)"
 sparkle="$PWD/macos/.build/artifacts/sparkle/Sparkle"
-[[ "$("$sparkle/bin/generate_keys" -p)" == "$(plutil -extract SUPublicEDKey raw macos/Info.plist)" ]]
-out=$(mktemp -d "$PWD/target/whisk-$version.XXXXXXXX")
-echo "Release directory: $out"
+if ! $preview; then
+  [[ "$("$sparkle/bin/generate_keys" -p)" == "$(plutil -extract SUPublicEDKey raw macos/Info.plist)" ]]
+fi
+out=$(mktemp -d "$PWD/target/whisk-$bundle_version.XXXXXXXX")
+echo "Build directory: $out"
 app="$out/Whisk.app"
 contents="$app/Contents"
 mkdir -p "$contents"/{MacOS,Frameworks,Resources} "$out/feed"
 cp macos/Info.plist "$contents/"
 for field in CFBundleVersion CFBundleShortVersionString; do
-  plutil -replace "$field" -string "$version" "$contents/Info.plist"
+  plutil -replace "$field" -string "$bundle_version" "$contents/Info.plist"
 done
+if $preview; then
+  plutil -replace CFBundleIdentifier -string com.github.shreeve.whisk.dev "$contents/Info.plist"
+  plutil -remove SUFeedURL "$contents/Info.plist"
+  plutil -replace SUEnableAutomaticChecks -bool false "$contents/Info.plist"
+fi
 cp "$swift_bin/WhiskUpdater" target/release/whisk "$contents/MacOS/"
 [[ "$("$contents/MacOS/whisk" --version)" == "whisk $version" ]]
 # Compile the white tile and transparent mark together. A bare mark gets
@@ -38,7 +57,7 @@ done
 cp "$sparkle/LICENSE" "$contents/Resources/Sparkle-LICENSE.txt"
 framework="$contents/Frameworks/Sparkle.framework"
 ditto "$sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework" "$framework"
-sign() { codesign --force --options runtime --sign "$identity" --timestamp "$@"; }
+sign() { codesign --force --options runtime --sign "$identity" "$timestamp" "$@"; }
 sign "$framework/Versions/B/XPCServices/Installer.xpc"
 sign --preserve-metadata=entitlements "$framework/Versions/B/XPCServices/Downloader.xpc"
 sign "$framework/Versions/B/Autoupdate"
@@ -47,6 +66,10 @@ sign "$framework"
 sign --identifier com.github.shreeve.whisk.cli "$contents/MacOS/whisk"
 sign "$app"
 codesign --verify --deep --strict "$app"
+if $preview; then
+  ditto -c -k --keepParent "$app" "$out/Whisk-preview.zip"
+  exit 0
+fi
 ditto -c -k --keepParent "$app" "$out/notarize.zip"
 xcrun notarytool submit "$out/notarize.zip" --keychain-profile "$profile" --wait --output-format json >"$out/notary.json"
 [[ "$(plutil -extract status raw "$out/notary.json")" == Accepted ]] || { echo "Check $out/notary.json" >&2; exit 1; }

@@ -7,13 +7,15 @@ struct WhiskApp: App {
 
     var body: some Scene {
         Window("Whisk", id: "whisk") {
-            TransferWindow(model: delegate.model, updates: delegate.updates.updater)
+            TransferWindow(model: delegate.model, updates: delegate.updates?.updater)
         }
         .windowResizability(.contentSize)
         .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(after: .appInfo) {
-                Button("Check for Updates…") { delegate.check() }
+                if delegate.updates != nil {
+                    Button("Check for Updates…") { delegate.check() }
+                }
             }
         }
     }
@@ -22,14 +24,23 @@ struct WhiskApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, SPUUpdaterDelegate {
     let model = TransferModel()
-    lazy var updates = SPUStandardUpdaterController(
-        startingUpdater: false, updaterDelegate: self, userDriverDelegate: nil
-    )
+    static func supportsUpdates(_ info: [String: Any]) -> Bool {
+        guard info["CFBundleIdentifier"] as? String == "com.github.shreeve.whisk",
+              let feed = info["SUFeedURL"] as? String else { return false }
+        return !feed.isEmpty
+    }
+
+    lazy var updates: SPUStandardUpdaterController? = {
+        guard Self.supportsUpdates(Bundle.main.infoDictionary ?? [:]) else { return nil }
+        return SPUStandardUpdaterController(
+            startingUpdater: false, updaterDelegate: self, userDriverDelegate: nil
+        )
+    }()
     func applicationDidFinishLaunching(_ notification: Notification) {
-        updates.startUpdater()
+        updates?.startUpdater()
     }
     func check() {
-        if !model.running { updates.updater.checkForUpdates() }
+        if !model.running { updates?.updater.checkForUpdates() }
     }
     func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,
                  untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
