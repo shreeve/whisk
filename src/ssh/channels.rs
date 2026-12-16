@@ -131,12 +131,22 @@ pub struct Login {
 }
 
 impl Login {
-    pub fn open(host: &str, multi: bool) -> io::Result<(Self, Session)> {
+    pub fn open(host: &str, multi: bool, control: Option<&Path>) -> io::Result<(Self, Session)> {
         use std::io::IsTerminal;
         // Keep both Unix socket paths under the macOS length limit.
         let dir = multi.then(private_dir).transpose()?;
         let mut cmd = command();
-        if let Some(tmp) = &dir {
+        if let Some(path) = control {
+            if !path.is_absolute() || multi || path.as_os_str().as_bytes().contains(&b'%') {
+                return Err(io::Error::other("invalid SSH control socket"));
+            }
+            // Refuse a new login if the pinned master went away.
+            cmd.args(["-F", "/dev/null", "-S"]).arg(path).args([
+                "-oControlMaster=no",
+                "-oBatchMode=yes",
+                "-oProxyCommand=/usr/bin/false",
+            ]);
+        } else if let Some(tmp) = &dir {
             cmd.args(["-M", "-S"]).arg(tmp.path().join("master"));
         }
         if !io::stdin().is_terminal() {

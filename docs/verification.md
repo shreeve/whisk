@@ -25,6 +25,14 @@ The same suite forces direct TLS on loopback and checks the selected transport. 
 
 If a push loses its final acknowledgment, inspect the requested target before retrying. The remote receiver may already have published it. A pull waits for a clean remote exit before publishing locally.
 
+## Check progress and Thunderbolt routing
+
+After a release build, run `python3 -B scripts/check-json.py` for JSON output, pinned file identities, missing control sockets, cancellation and conflicts on disposable fixtures.
+
+With a trusted Mac connected by Thunderbolt and configured for SSH, run `python3 -B scripts/check-bridge.py HOSTNAME`. This sends and returns a 1 GiB test file five times. It checks SHA-256 and interface counters independently, and tests the small file threshold and forced SSH. Temporary paths are removed on exit. The normal remote helper installation applies.
+
+On macOS run `swift test --package-path macos -c release` to test the transfer model. Set `WHISK_TEST_PEER=HOSTNAME` for its additional push and pull test over the cable.
+
 ## Verify a compressed benchmark archive
 
 Use only a trusted archive, work as an unprivileged user, and keep the original tree. Stop writers before capture and comparison. A live database can change during a walk, even when each individual read succeeds.

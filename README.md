@@ -31,6 +31,12 @@ whisk --version
 
 The cask installs Whisk in Applications and links its command into Homebrew’s bin directory. Open **Whisk → Check for Updates…** to update both through Sparkle. Automatic checks run while the app is open. If you also have a standalone copy, `command -v whisk` shows which one your shell runs.
 
+### Copy with the Mac app
+
+In Whisk 0.2, drag a file or folder onto **Source** and a folder onto **Destination**. Or choose **SSH** on either side and enter a known host and path. The app needs an SSH login that works without prompting. The command line still supports interactive SSH.
+
+Check the proposed destination before clicking **Copy**. **Options** accepts exact names to exclude and lets you preserve unsafe symlinks for a trusted source. **Copy Command** copies an equivalent shell command. The window shows the selected route, elapsed time and throughput, including after the copy completes.
+
 ## Build from source
 
 Build with Rust, Cargo, a C compiler and CMake on macOS or Linux. Whisk is one executable. Local copies require no external tools. Remote copies use the system SSH client.
@@ -51,6 +57,10 @@ diff -r "$demo/photos" "$demo/backup/photos"
 ```
 
 Use `-q` for warnings and errors only or `-v` for paths and local queue or remote transport details. Progress goes to the terminal on stderr. The final summary counts regular file data once per hard-link group. Use `--` before names starting with a dash and `./` before local names like `./a:b`.
+
+### Read progress from another program
+
+Run `whisk --json SOURCE DESTINATION` for one JSON object per line on stdout. Keep stderr open for SSH diagnostics and warnings. See [transfer events](docs/design.md#transfer-events) for the fields and completion rules.
 
 ## What gets copied
 
@@ -83,15 +93,17 @@ Whisk installs or reuses `~/.local/bin/whisk` on the remote host. The account mu
 
 ### Direct transfers over Thunderbolt
 
-Use the other Mac’s Thunderbolt Bridge IPv4 address as the SSH host. Whisk automatically tries direct TLS 1.3 for directories and files of at least 8 MiB on IPv4 link-local connections. SSH handles setup and confirms the result. Use `-v` to see which transport ran.
+Use the other Mac’s normal SSH name, such as `whisk -v photos studio.local:photos`. Whisk looks for an active Thunderbolt Bridge on both Macs, verifies the routes and binds the encrypted data connection to the cable. SSH keeps the original login. You can also specify a bridge IPv4 address. Whisk automatically tries direct TLS 1.3 for directories and files of at least 8 MiB on IPv4 link-local connections. SSH handles setup and confirms the result. Use `-v` to see which transport ran.
 
 ```sh
 whisk -v photos 169.254.10.20:backup/
 ```
 
-With `WHISK_TRANSPORT=auto` (the default), Whisk can fall back to SSH before sending data. Set `WHISK_TRANSPORT=ssh` for SSH only, or `WHISK_TRANSPORT=direct` to require direct TLS on a link-local, private or loopback IPv4 address. The remote host must allow an incoming TCP connection on a temporary port. See [benchmarks](docs/benchmarks.md#direct-tls-versus-ssh-over-thunderbolt) and [how it works](docs/design.md#direct-tls-data-path).
+With `WHISK_TRANSPORT=auto` (the default), Whisk can fall back to SSH before sending data. Set `WHISK_TRANSPORT=ssh` for SSH only, or `WHISK_TRANSPORT=direct` to require direct TLS on a link-local, private or loopback IPv4 address. The remote host must allow an incoming TCP connection on a temporary port. See [benchmarks](docs/benchmarks.md#automatic-thunderbolt-selection-by-hostname) and [how it works](docs/design.md#direct-tls-data-path).
 
-Automatic interface selection when SSH uses Wi-Fi, remote-to-remote copies and ignore files are planned.
+If the Mac app reports SSH while the command uses Thunderbolt, check **Warnings**. For a local network error, check **System Settings → Privacy & Security → Local Network** for the app that started the copy. macOS can apply different [local network permissions](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) to an app and to a Terminal command.
+
+Remote-to-remote copies and ignore files are planned.
 
 ## Development
 

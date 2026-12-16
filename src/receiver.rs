@@ -256,6 +256,7 @@ fn decode(
 
     let mut buf = vec![0u8; crate::MIB];
     for item in archive.entries()? {
+        crate::check_cancelled()?;
         let mut entry = item?;
         let name = entry.path()?.into_owned();
         let path = stage.join(member(&name)?);
@@ -278,6 +279,7 @@ fn decode(
                 let mut file = create(&path).map_err(|e| at(&name, e))?;
                 let mut left = size;
                 while left > 0 {
+                    crate::check_cancelled()?;
                     let n = left.min(buf.len() as u64) as usize;
                     entry.read_exact(&mut buf[..n])?;
                     file.write_all(&buf[..n]).map_err(|e| at(&name, e))?;

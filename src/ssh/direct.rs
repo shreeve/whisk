@@ -1,5 +1,6 @@
 //! A single-use TLS 1.3 payload connection bound to the authenticated SSH
 //! session. SSH supplies the trust anchor and verifies the TLS exporter.
+use super::bridge::Bridge;
 use super::*;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::{
@@ -58,6 +59,7 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 pub struct Pipe {
     tls: Connection,
     socket: TcpStream,
+    bridge: bool,
 }
 
 impl Pipe {
@@ -84,10 +86,31 @@ impl Pipe {
         socket.set_read_timeout(Some(IDLE))?;
         socket.set_write_timeout(Some(IDLE))?;
         tls.set_buffer_limit(Some(MIB));
-        Ok((Self { tls, socket }, binding))
+        Ok((
+            Self {
+                tls,
+                socket,
+                bridge: false,
+            },
+            binding,
+        ))
     }
 
-    fn connect(addr: SocketAddr, cert: Vec<u8>) -> io::Result<(Self, [u8; 32])> {
+    pub fn transport(&self) -> io::Result<Transport> {
+        Ok(if self.bridge {
+            Transport::Thunderbolt(
+                self.socket.local_addr()?.ip(),
+                self.socket.peer_addr()?.ip(),
+            )
+        } else {
+            Transport::Direct
+        })
+    }
+    fn connect(
+        addr: SocketAddr,
+        cert: Vec<u8>,
+        bridge: Option<&Bridge>,
+    ) -> io::Result<(Self, [u8; 32])> {
         let mut roots = RootCertStore::empty();
         roots
             .add(CertificateDer::from(cert))
@@ -99,7 +122,13 @@ impl Pipe {
             .with_no_client_auth();
         let tls = ClientConnection::new(Arc::new(config), NAME.try_into().unwrap())
             .map_err(io::Error::other)?;
-        Self::handshake(tls.into(), TcpStream::connect_timeout(&addr, SETUP)?)
+        let socket = match bridge {
+            Some(b) => b.connect(addr, SETUP)?,
+            None => TcpStream::connect_timeout(&addr, SETUP)?,
+        };
+        let (mut pipe, id) = Self::handshake(tls.into(), socket)?;
+        pipe.bridge = bridge.is_some();
+        Ok((pipe, id))
     }
 }
 
@@ -134,13 +163,16 @@ impl Write for Pipe {
 
 struct Offer {
     listener: TcpListener,
+    expected: Option<Ipv4Addr>,
     config: Arc<ServerConfig>,
     cert: CertificateDer<'static>,
 }
 
 impl Offer {
     fn new(ip: Ipv4Addr) -> io::Result<Self> {
-        let listener = TcpListener::bind((ip, 0))?;
+        Self::from_listener(TcpListener::bind((ip, 0))?, None)
+    }
+    fn from_listener(listener: TcpListener, expected: Option<Ipv4Addr>) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
         let id =
             rcgen::generate_simple_self_signed(vec![NAME.to_owned()]).map_err(io::Error::other)?;
@@ -155,6 +187,7 @@ impl Offer {
         config.send_tls13_tickets = 0;
         Ok(Self {
             listener,
+            expected,
             config: Arc::new(config),
             cert,
         })
@@ -164,7 +197,10 @@ impl Offer {
         let deadline = Instant::now() + SETUP;
         loop {
             match self.listener.accept() {
-                Ok((socket, _)) => {
+                Ok((socket, addr)) => {
+                    if self.expected.is_some_and(|ip| addr.ip() != ip) {
+                        return Err(io::Error::other("unexpected Thunderbolt peer"));
+                    }
                     let tls = ServerConnection::new(self.config).map_err(io::Error::other)?;
                     return Pipe::handshake(tls.into(), socket);
                 }
@@ -185,6 +221,15 @@ pub fn server(
 ) -> io::Result<Option<Pipe>> {
     if mode == Mode::Ssh {
         return Ok(None);
+    }
+    let client_ip = Ipv4Addr::from(wire::read::<4>(input)?);
+    if !client_ip.is_unspecified() && (mode == Mode::Direct || large) {
+        if let Some(offer) = Bridge::discover(None)
+            .filter(|b| b.reaches(client_ip))
+            .and_then(|b| Offer::from_listener(b.listen().ok()?, Some(client_ip)).ok())
+        {
+            return negotiate(input, out, Some(offer));
+        }
     }
     let ip = env::var("SSH_CONNECTION")
         .ok()
@@ -209,6 +254,7 @@ fn negotiate(
     };
     out.write_all(&addr.port().to_be_bytes())?;
     out.write_all(&addr.ip().octets())?;
+    out.write_all(&[u8::from(offer.expected.is_some())])?;
     out.write_all(&(offer.cert.len() as u16).to_be_bytes())?;
     out.write_all(&offer.cert)?;
     out.flush()?;
@@ -231,7 +277,12 @@ fn negotiate(
     Ok(pipe)
 }
 
-pub fn client(ssh: &mut (impl Read + Write), mode: Mode, host: &str) -> io::Result<Option<Pipe>> {
+pub fn client(
+    ssh: &mut (impl Read + Write),
+    mode: Mode,
+    host: &str,
+    bridge: Option<&Bridge>,
+) -> io::Result<Option<Pipe>> {
     if mode == Mode::Ssh {
         return Ok(None);
     }
@@ -241,21 +292,27 @@ pub fn client(ssh: &mut (impl Read + Write), mode: Mode, host: &str) -> io::Resu
     }
     let ip = Ipv4Addr::from(wire::read::<4>(ssh)?);
     let addr = SocketAddr::from((ip, port));
+    let kind = wire::read::<1>(ssh)?[0];
     let mut cert = vec![0; u16::from_be_bytes(wire::read(ssh)?) as usize];
     ssh.read_exact(&mut cert)?;
     // Do not let the remote helper redirect us to a different machine.
     let target = host.rsplit('@').next().unwrap();
-    if port < 1024
-        || !mode.eligible(ip)
-        || !(target, port)
-            .to_socket_addrs()
-            .is_ok_and(|mut ips| ips.any(|a| a == addr))
-    {
+    let allowed = match kind {
+        0 => {
+            mode.eligible(ip)
+                && (target, port)
+                    .to_socket_addrs()
+                    .is_ok_and(|mut ips| ips.any(|a| a == addr))
+        }
+        1 => bridge.is_some_and(|b| b.reaches(ip)),
+        _ => false,
+    };
+    if port < 1024 || !allowed {
         ssh.write_all(&[0])?;
         return Ok(None);
     }
     ssh.write_all(&[1])?;
-    let result = Pipe::connect(addr, cert);
+    let result = Pipe::connect(addr, cert, bridge.filter(|_| kind == 1));
     ssh.write_all(&[u8::from(result.is_ok())])?;
     if let Ok((_, binding)) = &result {
         ssh.write_all(binding)?;
@@ -264,6 +321,10 @@ pub fn client(ssh: &mut (impl Read + Write), mode: Mode, host: &str) -> io::Resu
     match result {
         Ok((pipe, _)) if accepted => Ok(Some(pipe)),
         Err(e) if mode == Mode::Direct => Err(e),
+        Err(e) if kind == 1 => {
+            eprintln!("whisk: Thunderbolt connection failed ({e}), using SSH");
+            Ok(None)
+        }
         _ => Ok(None),
     }
 }
@@ -362,7 +423,7 @@ mod tests {
         let mut offer = Offer::new(Ipv4Addr::LOCALHOST).unwrap();
         offer.cert = Offer::new(Ipv4Addr::LOCALHOST).unwrap().cert;
         assert!(!exchange(offer, |mut ssh| {
-            assert!(client(&mut ssh, Mode::Direct, "127.0.0.1").is_err());
+            assert!(client(&mut ssh, Mode::Direct, "127.0.0.1", None).is_err());
         }));
     }
 
@@ -370,7 +431,7 @@ mod tests {
     fn mismatched_destination_never_dials_the_offered_address() {
         let offer = Offer::new(Ipv4Addr::LOCALHOST).unwrap();
         assert!(!exchange(offer, |mut ssh| {
-            assert!(client(&mut ssh, Mode::Direct, "127.0.0.2")
+            assert!(client(&mut ssh, Mode::Direct, "127.0.0.2", None)
                 .unwrap()
                 .is_none());
         }));
@@ -382,10 +443,11 @@ mod tests {
         assert!(!exchange(offer, |mut ssh| {
             let port = u16::from_be_bytes(wire::read(&mut ssh).unwrap());
             let ip = Ipv4Addr::from(wire::read::<4>(&mut ssh).unwrap());
+            assert_eq!(wire::read::<1>(&mut ssh).unwrap(), [0]);
             let mut cert = vec![0; u16::from_be_bytes(wire::read(&mut ssh).unwrap()) as usize];
             ssh.read_exact(&mut cert).unwrap();
             ssh.write_all(&[1]).unwrap();
-            let (_pipe, mut binding) = Pipe::connect((ip, port).into(), cert).unwrap();
+            let (_pipe, mut binding) = Pipe::connect((ip, port).into(), cert, None).unwrap();
             binding[0] ^= 1;
             ssh.write_all(&[1]).unwrap();
             ssh.write_all(&binding).unwrap();
@@ -403,7 +465,7 @@ mod tests {
         let cert = offer.cert.to_vec();
         thread::scope(|scope| {
             let reader = scope.spawn(move || offer.accept().unwrap());
-            let (mut client, id) = Pipe::connect(addr, cert).unwrap();
+            let (mut client, id) = Pipe::connect(addr, cert, None).unwrap();
             let (server, peer) = reader.join().unwrap();
             assert_eq!(id, peer);
             let source = Source {

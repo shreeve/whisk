@@ -12,6 +12,7 @@ let package = Package(
             name: "WhiskUpdater",
             dependencies: [.product(name: "Sparkle", package: "Sparkle")],
             linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]
-        )
+        ),
+        .testTarget(name: "WhiskTests", dependencies: ["WhiskUpdater"])
     ]
 )

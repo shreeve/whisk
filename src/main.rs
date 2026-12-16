@@ -1,4 +1,6 @@
+use serde_json::json;
 use std::env;
+use std::io::Write;
 use std::io::{self, IsTerminal};
 use std::os::unix::ffi::OsStrExt;
 use std::process::ExitCode;
@@ -16,18 +18,26 @@ The enclosing directory must exist. Existing targets are never replaced.
 
   -q, --quiet     Report warnings and errors only
   -v, --verbose   Show paths, buffer waits, and transfer totals
+  --json          Emit newline-delimited transfer events on stdout
   --unsafe-links  Preserve absolute or escaping symlinks (default skips and warns)
   --exclude NAME  Skip this exact name at any depth, repeatable
   -h, --help      Print help
   -V, --version   Print version";
 
-fn run() -> io::Result<()> {
+fn emit(value: serde_json::Value) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{value}");
+    let _ = out.flush();
+}
+
+fn run(structured: &mut bool) -> io::Result<()> {
     if let Some(mode) = env::args_os().nth(1) {
         if env::args_os().len() == 2 && mode.as_bytes().starts_with(b"--whisk-") {
             return whisk::helper(&mode);
         }
     }
     let mut filters = Filters::default();
+    let mut control = None;
     let mut quiet = false;
     let mut verbose = false;
     let mut options = true;
@@ -47,6 +57,30 @@ fn run() -> io::Result<()> {
                 Some("-V" | "--version") => {
                     println!("whisk {}", env!("CARGO_PKG_VERSION"));
                     return Ok(());
+                }
+                Some("--json") => {
+                    *structured = true;
+                    continue;
+                }
+                // PairSync can pin a reviewed file and an authenticated SSH master.
+                Some("--ssh-control") => {
+                    control = Some(std::path::PathBuf::from(
+                        args.next()
+                            .ok_or_else(|| io::Error::other("missing control socket"))?,
+                    ));
+                    continue;
+                }
+                Some("--expect-file") => {
+                    let bad = || io::Error::other("expected device:inode:size");
+                    let value = args.next().ok_or_else(bad)?;
+                    let fields = value
+                        .to_str()
+                        .ok_or_else(bad)?
+                        .split(':')
+                        .map(|s| s.parse::<u64>().map_err(|_| bad()))
+                        .collect::<io::Result<Vec<_>>>()?;
+                    filters.expected_file = Some(fields.try_into().map_err(|_| bad())?);
+                    continue;
                 }
                 Some("--unsafe-links") => {
                     filters.unsafe_links = true;
@@ -82,6 +116,7 @@ fn run() -> io::Result<()> {
         operands.try_into().map_err(|_| io::Error::other(HELP))?;
     let mut plan = Plan::new(src, dst)?;
     plan.filters = filters;
+    plan.ssh_control = control;
     if verbose {
         eprintln!(
             "whisk: {:?}  {:?} -> {:?}",
@@ -90,11 +125,42 @@ fn run() -> io::Result<()> {
             plan.destination.path
         );
     }
+    let json = *structured;
+    if json {
+        whisk::enable_cancellation()?;
+    }
     let start = Instant::now();
     let mut last = start;
-    let interactive = !quiet && io::stderr().is_terminal();
-    let result = whisk::copy(&plan, |bytes| {
-        if interactive && last.elapsed() >= Duration::from_secs(1) {
+    let interactive = !json && !quiet && io::stderr().is_terminal();
+    let unit = if plan.destination.host.is_some() {
+        "archive"
+    } else {
+        "file"
+    };
+    let route = |transport| {
+        if !json {
+            return;
+        }
+        let event = match transport {
+            Transport::Local => json!({"event":"route","transport":"local"}),
+            Transport::Ssh(n) => json!({"event":"route","transport":"ssh","channels":n}),
+            Transport::Direct => json!({"event":"route","transport":"direct"}),
+            Transport::Thunderbolt(local, peer) => {
+                json!({"event":"route","transport":"thunderbolt","local":local,"peer":peer})
+            }
+        };
+        emit(event);
+    };
+    let sample = |bytes: u64| {
+        emit(
+            json!({"event":"progress","bytes":bytes,"kind":unit,"elapsed_ms":start.elapsed().as_millis()}),
+        )
+    };
+    let result = whisk::copy_with_route(&plan, route, |bytes| {
+        if json && last.elapsed() >= Duration::from_millis(100) {
+            last = Instant::now();
+            sample(bytes);
+        } else if interactive && last.elapsed() >= Duration::from_secs(1) {
             last = Instant::now();
             eprint!(
                 "\rwhisk: {:.1} MB copied, {:.1} MB/s    ",
@@ -103,13 +169,27 @@ fn run() -> io::Result<()> {
             );
         }
     });
-    if last != start {
+    if interactive && last != start {
         eprintln!();
     }
     let report = result?;
+    if json {
+        sample(if unit == "archive" {
+            report.stream_bytes
+        } else {
+            report.bytes
+        });
+        emit(
+            json!({"event":"complete","entries":report.entries,"bytes":report.bytes,
+            "archive_bytes":report.stream_bytes,"target":report.target.to_string_lossy(),
+            "elapsed_ms":start.elapsed().as_millis()}),
+        );
+        return Ok(());
+    }
     if verbose {
         let bytes = report.stream_bytes;
         match report.transport {
+            Transport::Thunderbolt(local,remote) => eprintln!("whisk: {bytes} archive bytes over direct TLS 1.3 (AES-128-GCM), Thunderbolt Bridge {local} ↔ {remote}, SSH control"),
             Transport::Direct => eprintln!("whisk: {bytes} archive bytes over direct TLS 1.3 (AES-128-GCM), SSH control"),
             Transport::Ssh(n) => eprintln!("whisk: {bytes} archive bytes over {n} SSH channel(s)"),
             Transport::Local => eprintln!(
@@ -139,9 +219,13 @@ fn run() -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let mut structured = false;
+    match run(&mut structured) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
+            if structured {
+                emit(json!({"event":"error","message":err.to_string()}));
+            }
             eprintln!("whisk: {err}");
             ExitCode::FAILURE
         }

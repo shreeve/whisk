@@ -29,7 +29,7 @@ Two Apple silicon Macs connected by a Thunderbolt cable copied random files over
 | 512 MiB | ChaCha20-Poly1305 | 1 | 443.9 | 429.2 |
 | 512 MiB | ChaCha20-Poly1305 | 4 | 432.5 | 411.8 |
 
-The test explicitly bound SSH to the Thunderbolt Bridge, used the peer's link-local IPv4 address with its existing host key, and checked the route and interface counters. Whisk does not yet pick the network interface. The [30 hardware trials](thunderbolt-trials.csv) record the counter deltas as evidence of traffic on the bridge. Rates use file bytes divided by elapsed time, since interface counters can include duplicate accounting and unrelated traffic.
+The test explicitly bound SSH to the Thunderbolt Bridge, used the peer's link-local IPv4 address with its existing host key, and checked the route and interface counters. That earlier build required manual interface selection. The [30 hardware trials](thunderbolt-trials.csv) record the counter deltas as evidence of traffic on the bridge. Rates use file bytes divided by elapsed time, since interface counters can include duplicate accounting and unrelated traffic.
 
 For each pair, push to a fresh temporary path on the peer, verify SHA-256 there, pull to a new local path and verify SHA-256 again. All 30 copies matched. Timing includes a fresh login through CLI exit with a previously installed temporary helper. It excludes initial provisioning and checksum verification. Reads may come from cache and publication does not force a durable flush. These are application transfer rates for these machines and files.
 
@@ -239,3 +239,32 @@ A separate two-Mac experiment used system tar and a single uncompressed TCP stre
 | System tar and socat, Mac to Mac | 96.67 GB counted by the sender interface in about 53 active seconds, approximately 1.82 GB/s |
 
 The interface counts include other traffic and exclude idle samples outside the transfer window. The reported rsync dry run matched in the forward direction. The raw TCP experiment offered neither authentication nor encryption. See the [design](design.md) for the proposed SSH path.
+
+## Automatic Thunderbolt selection by hostname
+
+Two Apple silicon Macs, December 16, 2026. SSH chose a separate IPv6 interface for the hostname. Whisk bound both sides of the TLS payload to the physical Thunderbolt Bridge using IPv4. Each row is a fresh CLI invocation in each direction, including login and receiver acknowledgment, reusing a compatible helper. The 1 GiB input repeats a random 1 MiB block. These are warm-cache end-to-end rates in decimal GB/s, with no compression. Each transfer was verified separately with SHA-256 and interface counter deltas. The bridge may count outgoing bytes more than once, so rates use file length and wall time.
+
+| Trial | Push | Pull |
+| --- | ---: | ---: |
+| 1 | 2.359 | 2.024 |
+| 2 | 2.339 | 2.131 |
+| 3 | 2.293 | 2.203 |
+| 4 | 2.294 | 2.085 |
+| 5 | 2.353 | 2.212 |
+| Median | **2.339** | **2.131** |
+
+These are the final protocol 5 runs. Two earlier development runs using the same fixture had medians of 2.396 and 2.444 GB/s on push and 2.355 and 1.981 GB/s on pull. Different data, storage or cache conditions may give different results.
+
+Reproduce with `cargo build --release --locked` and `python3 -B scripts/check-bridge.py HOSTNAME` on Macs with SSH configured, an active cable and sufficient temporary storage. This also exercises small files, forced SSH, the 8 MiB boundary, and conflicts. The normal SSH helper installation or upgrade applies.
+
+## PairSync Update over Thunderbolt
+
+On the same two Macs, each new folder contained one 256 MiB file made from a repeated random 1 MiB block plus a small file. Each cell is the median of three runs. The timer includes rechecking the preview, staging the large file, exclusive publication and the remaining rsync work. Initial preview, recovery preparation and final checksum verification ran outside the timer. Each run passed verification and the test also exercised Undo.
+
+| Engine | Push time | Pull time |
+| --- | ---: | ---: |
+| Four SFTP connections | 0.705 s | 0.693 s |
+| Whisk with direct TLS | 0.428 s | 0.412 s |
+| Speedup | **1.65×** | **1.68×** |
+
+These numbers describe the transfer step within PairSync. The standalone CLI table measures a different workload.

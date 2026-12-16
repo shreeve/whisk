@@ -64,6 +64,7 @@ pub enum Placement {
 #[derive(Debug, Default)]
 pub struct Filters {
     pub unsafe_links: bool,
+    pub expected_file: Option<[u64; 3]>,
     pub(crate) excluded: Vec<OsString>,
 }
 
@@ -87,6 +88,7 @@ pub struct Plan {
     pub source: Endpoint,
     pub destination: Endpoint,
     pub filters: Filters,
+    pub ssh_control: Option<PathBuf>,
 }
 
 impl Plan {
@@ -95,6 +97,7 @@ impl Plan {
             source: Endpoint::parse(source)?,
             destination: Endpoint::parse(destination)?,
             filters: Filters::default(),
+            ssh_control: None,
         })
     }
 

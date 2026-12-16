@@ -308,6 +308,11 @@ impl Sink for Producer {
 fn entry(source: &Source, w: &mut Producer, p: &Path, nanos: bool) -> io::Result<()> {
     let disk = source.resolve(p);
     let m = fs::symlink_metadata(&disk)?;
+    if let Some(expected) = source.filters.and_then(|f| f.expected_file) {
+        if !m.is_file() || [m.dev(), m.ino(), m.len()] != expected || p != source.member {
+            return Err(error("reviewed source file changed"));
+        }
+    }
     if m.is_dir() {
         header(w, p, &m, b'5', None, nanos)
     } else if m.is_symlink() {
@@ -362,6 +367,7 @@ fn merge(
     let mut bytes = 0u64;
     let mut i = 0;
     while !lanes.is_empty() {
+        crate::check_cancelled()?;
         if i >= lanes.len() {
             i = 0;
         }
@@ -404,6 +410,7 @@ fn merge(
 struct Counter<'a, W>(&'a mut W, u64);
 impl<W: Write> Write for Counter<'_, W> {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        crate::check_cancelled()?;
         let n = self.0.write(b)?;
         self.1 += n as u64;
         Ok(n)
@@ -476,6 +483,9 @@ impl Encoder {
         let is_dir = fs::symlink_metadata(source.disk)
             .map_err(|e| at(source.disk, e))?
             .is_dir();
+        if is_dir && source.filters.is_some_and(|f| f.expected_file.is_some()) {
+            return Err(error("reviewed file became a directory"));
+        }
         let root = source.member.to_owned();
         thread::scope(|scope| {
             let mut lanes = Vec::new();

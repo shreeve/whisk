@@ -16,7 +16,30 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, OnceLock,
+};
 use std::thread;
+
+static CANCELLED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+
+/// Called by the CLI when a GUI may stop it. Let staging guards and SSH
+/// sessions unwind on SIGTERM instead of abandoning a partial transfer.
+pub fn enable_cancellation() -> io::Result<()> {
+    let flag = CANCELLED.get_or_init(|| Arc::new(AtomicBool::new(false)));
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, flag.clone())?;
+    Ok(())
+}
+
+fn check_cancelled() -> io::Result<()> {
+    if CANCELLED.get().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        Err(io::Error::other("Copy stopped"))
+    } else {
+        Ok(())
+    }
+}
+
 use std::time::Duration;
 
 const ROOT: &str = "root";
@@ -29,6 +52,7 @@ pub enum Transport {
     Local,
     Ssh(usize),
     Direct,
+    Thunderbolt(std::net::IpAddr, std::net::IpAddr),
 }
 
 #[derive(Debug)]
@@ -134,9 +158,21 @@ fn publish(staged: &Path, target: &Path) -> io::Result<()> {
 }
 
 pub fn copy(plan: &Plan, progress: impl FnMut(u64)) -> io::Result<Report> {
+    copy_with_route(plan, |_| {}, progress)
+}
+
+pub fn copy_with_route(
+    plan: &Plan,
+    route: impl FnOnce(Transport),
+    progress: impl FnMut(u64),
+) -> io::Result<Report> {
+    check_cancelled()?;
     match plan.placement() {
-        Placement::Local => copy_local(plan, WRITERS, BLOCKS, progress),
-        Placement::Push | Placement::Pull => ssh::copy(plan, progress),
+        Placement::Local => {
+            route(Transport::Local);
+            copy_local(plan, WRITERS, BLOCKS, progress)
+        }
+        Placement::Push | Placement::Pull => ssh::copy(plan, route, progress),
         Placement::RemoteToRemote => Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "remote-to-remote copies are not implemented",
@@ -158,6 +194,7 @@ fn staging(target: &Path) -> io::Result<tempfile::TempDir> {
 }
 
 fn commit(stage: &Path, target: &Path, received: &receiver::Prepared) -> io::Result<()> {
+    check_cancelled()?;
     let result = received
         .finish_directories()
         .and_then(|_| publish(&stage.join(ROOT), target));

@@ -94,15 +94,34 @@ Whisk borrows Transfer's OpenSSH connection sharing and large-file striping. Tra
 
 ### Direct TLS data path
 
-The [direct transport](../src/ssh/direct.rs) uses SSH for startup, authentication, source and destination instructions, count verification, commit and acknowledgment. Only the ordered archive crosses a separate TCP connection. Protocol version 3 adds link policy and pull exclusions. The bootstrap replaces older Whisk helpers during setup. A failed receiver sends its diagnostic on the SSH control stream before staging cleanup. If the data socket closes first, the sender waits up to two seconds for this explanation.
+The [direct transport](../src/ssh/direct.rs) uses SSH for startup, authentication, source and destination instructions, count verification, commit and acknowledgment. Only the ordered archive crosses a separate TCP connection. Protocol version 5 supports pinned file identities and Thunderbolt negotiation alongside link policy and pull exclusions. The bootstrap replaces older Whisk helpers during setup. A failed receiver sends its diagnostic on the SSH control stream before staging cleanup. If the data socket closes first, the sender waits up to two seconds for this explanation.
 
-1. In `auto` mode, directories and regular files of at least 8 MiB qualify on IPv4 link-local SSH connections. An explicit SSH channel count selects the SSH data path in auto mode. Set `WHISK_TRANSPORT=ssh` to keep all data on SSH. Set `WHISK_TRANSPORT=direct` to require TLS and allow private or loopback IPv4 addresses as well.
-2. The remote helper binds one temporary listener on the server IP from `SSH_CONNECTION`. It sends the chosen port, address and a fresh self-signed certificate over SSH. The client checks the target address against the supplied hostname or literal IP. SSH-only aliases that cannot be independently resolved can still use the SSH data path.
+1. In `auto` mode, directories and regular files of at least 8 MiB qualify on verified Thunderbolt routes or IPv4 link-local SSH connections. An explicit SSH channel count selects the SSH data path in auto mode. Set `WHISK_TRANSPORT=ssh` to keep all data on SSH. Set `WHISK_TRANSPORT=direct` to require TLS and allow private or loopback IPv4 addresses as well.
+2. On macOS an eligible named host triggers [bridge discovery](../src/ssh/bridge.rs). Respect SSH proxy, binding, address family and nonstandard port configuration. Each Mac looks up the active Thunderbolt hardware port and checks the subnet and actual route to the other bridge address. The client and listener bind to the checked interface index and address. The server checks the incoming peer IP. The authenticated SSH helper itself owns the ephemeral TLS key and validates the binding, so no second SSH login or host-key alias is needed. Without a bridge offer, the remote helper may bind one temporary listener on the server IP from `SSH_CONNECTION`. It sends the chosen port, address and a fresh self-signed certificate over SSH. For that ordinary offer the client checks the target address against the supplied hostname or literal IP. SSH-only aliases that cannot be independently resolved can still use the SSH data path.
 3. The client connects for both push and pull. Rustls uses TLS 1.3 with AES-128-GCM and the certificate supplied by SSH as its only trust anchor. The client sends its [TLS exporter channel binding](https://www.rfc-editor.org/rfc/rfc9266#section-2) through SSH. The server checks the same binding and acknowledges it over SSH before either side streams any data. An unexpected connection cannot authorize a transfer. The private key remains in memory.
 4. The listener closes after setup. Connection and handshake attempts have bounded timeouts. Auto mode can fall back to SSH during setup. Once data begins, any interruption aborts the copy. A stalled data socket has a 120-second I/O timeout.
 5. A network reader decrypts into eight reusable 256 KiB blocks while the existing receiver processes files. The receiver requires the tar terminator, authenticated TLS closure and matching source counts over SSH. Publication follows the same rules for both paths.
 
-The [hardware results](benchmarks.md#direct-tls-versus-ssh-over-thunderbolt) use the bridge address explicitly. This phase does not discover a separate cable when SSH uses Wi-Fi.
+The [hardware results](benchmarks.md#direct-tls-versus-ssh-over-thunderbolt) use the bridge address explicitly. The hostname trials verify discovery while SSH uses a separate network interface.
+
+## Transfer events
+
+The CLI handles validation, transport and publication for both the terminal and the SwiftUI app. The app launches the bundled binary with an argument array and reads both pipes concurrently. It never runs the displayed shell command.
+
+With `--json`, stdout carries newline-delimited JSON. A failure can occur before the first route event. Warnings and OpenSSH diagnostics still go to stderr.
+
+| Event | Meaning |
+| --- | --- |
+| `route` | `transport` is `local`, `ssh` with `channels`, `direct`, or `thunderbolt` with `local` and `peer` IPv4 addresses. |
+| `progress` | Cumulative `bytes` and `elapsed_ms` from the start of the copy. The `kind` is `archive` on push and `file` on pull and local copies. Samples are spaced about 100 ms apart, plus a final sample. |
+| `complete` | After publication and acknowledgment, report `entries`, regular file `bytes`, `archive_bytes`, `target` and `elapsed_ms`. |
+| `error` | A diagnostic in `message`, followed by a failing exit status. |
+
+Require both a complete event and exit status zero. A progress count is never proof of publication. In JSON mode SIGTERM requests cancellation. The engine checks for cancellation while copying and before committing. If a connection is lost after commit authorization, inspect the destination before retrying.
+
+### PairSync integration
+
+PairSync owns the preview, destination policy, checksums and Undo. For an eligible new large file it can invoke Whisk for a single private staging path on the destination volume. The integration supplies the verified SSH control socket and bridge address, requires direct TLS and pins the source device, inode and length. It fails if the authenticated master is gone. PairSync checks the staged file, revalidates the preview and publishes exclusively. Only the staging step is eligible for fallback.
 
 ## Choose the data path separately
 
@@ -114,7 +133,7 @@ The **control plane** carries setup, route negotiation, progress, errors, cancel
 
 SSH access from B to both hosts does not guarantee a network route between them. If neither endpoint can reach the other, report the failed route and stop. Never silently relay a remote-to-remote copy through B. Show the selected route to the user.
 
-## Planned automatic route selection
+## Future comparison of multiple routes
 
 **Select the fastest safe data path between the source and destination, independently of how the controller reached them.** If two laptops can communicate over Wi-Fi and a faster Thunderbolt cable connects them, Whisk should use Thunderbolt for the files. SSH can stay on Wi-Fi. The user should never have to look up an IP address, change the default route, or name an interface.
 

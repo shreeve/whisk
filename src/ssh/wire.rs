@@ -31,7 +31,22 @@ pub fn path(w: &mut impl Write, name: &OsStr) -> io::Result<()> {
 }
 
 pub fn get_path(r: &mut impl Read) -> io::Result<PathBuf> {
-    let len = u32::from_be_bytes(read(r)?) as usize;
+    let prefix = read(r)?;
+    path_body(r, prefix)
+}
+
+// A failure before route negotiation replaces the first length-prefixed
+// response. FAIL cannot be confused with a legal path length.
+pub fn initial_path(r: &mut impl Read) -> io::Result<PathBuf> {
+    let prefix = read(r)?;
+    if &prefix == b"FAIL" {
+        return Err(io::Error::other(get_path(r)?.display().to_string()));
+    }
+    path_body(r, prefix)
+}
+
+fn path_body(r: &mut impl Read, prefix: [u8; 4]) -> io::Result<PathBuf> {
+    let len = u32::from_be_bytes(prefix) as usize;
     if len > MAX_PATH {
         return Err(io::Error::other("oversized path from peer"));
     }

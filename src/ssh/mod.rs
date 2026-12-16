@@ -1,5 +1,6 @@
 //! SSH authenticates and starts Whisk. Only the fixed bootstrap command is
 //! interpreted by a shell. Paths and control stay on SSH with either data path.
+mod bridge;
 mod channels;
 mod direct;
 use direct::Mode;
@@ -47,9 +48,9 @@ fn bootstrap(session: &mut Session) -> io::Result<()> {
         }
         hello = line(session)?;
     }
-    if hello != "WHISK-3\n" {
+    if hello != "WHISK-5\n" {
         return Err(io::Error::other(
-            "SSH setup failed: expected WHISK-3 (check SSH access and remote shell output)",
+            "SSH setup failed: expected WHISK-5 (check SSH access and remote shell output)",
         ));
     }
     Ok(())
@@ -80,7 +81,11 @@ fn report(
     }
 }
 
-pub(super) fn copy(plan: &Plan, progress: impl FnMut(u64)) -> io::Result<Report> {
+pub(super) fn copy(
+    plan: &Plan,
+    route: impl FnOnce(Transport),
+    progress: impl FnMut(u64),
+) -> io::Result<Report> {
     let endpoint = if plan.source.host.is_some() {
         &plan.source
     } else {
@@ -103,11 +108,16 @@ pub(super) fn copy(plan: &Plan, progress: impl FnMut(u64)) -> io::Result<Report>
     {
         return Err(io::Error::other("invalid SSH host or user"));
     }
-    transfer(plan, &format!("{user}{name}"), progress)
+    transfer(plan, &format!("{user}{name}"), route, progress)
         .map_err(|e| io::Error::new(e.kind(), format!("{host}: {e}")))
 }
 
-fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Report> {
+fn transfer(
+    plan: &Plan,
+    host: &str,
+    route: impl FnOnce(Transport),
+    progress: impl FnMut(u64),
+) -> io::Result<Report> {
     let push = plan.destination.host.is_some();
     let src = if push {
         source_path(&plan.source.path)?
@@ -135,8 +145,18 @@ fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Re
     if mode == Mode::Auto && (!multi || requested.is_some()) {
         mode = Mode::Ssh;
     }
+    if plan.ssh_control.is_some() {
+        if mode == Mode::Ssh || requested.is_some() {
+            return Err(io::Error::other("pinned SSH control requires direct TLS"));
+        }
+        mode = Mode::Direct;
+    }
     let multi = multi && mode != Mode::Direct;
-    let (login, mut ssh) = Login::open(host, multi)?;
+    let (login, mut ssh) = Login::open(host, multi, plan.ssh_control.as_deref())?;
+    let bridge = (mode != Mode::Ssh).then(|| {
+        let host = host.to_owned();
+        thread::spawn(move || bridge::Bridge::discover(Some(&host)))
+    });
     bootstrap(&mut ssh)?;
     let start = Instant::now();
     ssh.write_all(&[
@@ -144,19 +164,25 @@ fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Re
         u8::from(multi),
         u8::from(requested.is_some()),
         mode as u8,
-        u8::from(plan.filters.unsafe_links),
+        u8::from(plan.filters.unsafe_links)
+            | (u8::from(!push && plan.filters.expected_file.is_some()) << 1),
     ])?;
     if push {
         wire::path(&mut ssh, dst.as_os_str())?;
         wire::path(&mut ssh, src.file_name().unwrap_or_default())?;
     } else {
         wire::path(&mut ssh, src.as_os_str())?;
+        if let Some(expected) = plan.filters.expected_file {
+            for field in expected {
+                ssh.write_all(&field.to_be_bytes())?;
+            }
+        }
         ssh.write_all(&[plan.filters.excluded.len() as u8])?;
         for name in &plan.filters.excluded {
             wire::path(&mut ssh, name)?;
         }
     }
-    let name = wire::get_path(&mut ssh)?;
+    let name = wire::initial_path(&mut ssh)?;
     if !push
         && plan.destination.trailing_slash
         && src.file_name().is_some_and(|part| part != name.as_os_str())
@@ -165,7 +191,11 @@ fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Re
     }
     let socket = wire::get_path(&mut ssh)?;
     let setup_time = start.elapsed();
-    let pipe = direct::client(&mut ssh, mode, host)?;
+    let bridge = bridge.and_then(|t| t.join().ok().flatten());
+    if mode != Mode::Ssh {
+        ssh.write_all(&bridge.as_ref().map_or([0; 4], |b| b.ip.octets()))?;
+    }
+    let pipe = direct::client(&mut ssh, mode, host, bridge.as_ref())?;
     if mode == Mode::Direct && pipe.is_none() {
         return Err(io::Error::other(
             "direct TLS connection unavailable or not authenticated",
@@ -186,11 +216,13 @@ fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Re
     };
     let width = if pipe.is_some() { 0 } else { extra.len() + 1 };
     // Width zero is reserved for the authenticated direct connection.
-    let transport = if width == 0 {
-        Transport::Direct
+    let transport = if let Some(data) = &pipe {
+        data.transport()?
     } else {
         Transport::Ssh(width)
     };
+    check_cancelled()?;
+    route(transport);
     ssh.write_all(&[width as u8])?;
     if push {
         let input = Source::for_copy(&src, &name, &plan.filters);
@@ -207,6 +239,7 @@ fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Re
         }
         wire::verify(&mut ssh, sent.entries, sent.bytes)?;
         let bytes = u64::from_be_bytes(wire::read(&mut ssh)?);
+        check_cancelled()?;
         ssh.write_all(b"CMIT")?;
         let unknown = |e| {
             io::Error::other(format!(
@@ -261,7 +294,7 @@ fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Re
 pub fn helper(mode: &OsStr) -> io::Result<()> {
     match mode.to_str() {
         Some("--whisk-protocol") => {
-            println!("WHISK-3");
+            println!("WHISK-5");
             Ok(())
         }
         Some("--whisk-peer") => peer(io::stdin().lock(), io::stdout().lock()),
@@ -298,20 +331,24 @@ fn ready(
 }
 
 fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
-    out.write_all(b"WHISK-3\n")?;
+    out.write_all(b"WHISK-5\n")?;
     out.flush()?;
     let [push, multi, force, transport, links] = wire::read(&mut input)?;
-    if links > 1 {
+    if links > 3 || (push == 1 && links > 1) {
         return Err(io::Error::other("invalid link policy"));
     }
-    let unsafe_links = links == 1;
+    let unsafe_links = links & 1 == 1;
     let mode = Mode::parse(transport)?;
     let path = wire::get_path(&mut input)?;
     match push {
         1 => {
             let basename = wire::get_path(&mut input)?;
-            let target = target_path(&path, basename.as_os_str())?;
-            let stage = staging(&target)?;
+            let (target, stage) = match target_path(&path, basename.as_os_str())
+                .and_then(|target| staging(&target).map(|stage| (target, stage)))
+            {
+                Ok(pair) => pair,
+                Err(e) => return wire::fail(&mut out, &e),
+            };
             let (pipe, mut extra) = ready(
                 &mut out,
                 &mut input,
@@ -350,10 +387,25 @@ fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
                 unsafe_links,
                 ..Default::default()
             };
+            if links & 2 != 0 {
+                let mut expected = [0; 3];
+                for field in &mut expected {
+                    *field = u64::from_be_bytes(wire::read(&mut input)?);
+                }
+                filters.expected_file = Some(expected);
+            }
             for _ in 0..wire::read::<1>(&mut input)?[0] {
                 filters.exclude(wire::get_path(&mut input)?.into_os_string())?;
             }
-            let source = source_path(&path)?;
+            let source = match source_path(&path) {
+                Ok(source) => source,
+                Err(e) => {
+                    return wire::fail(
+                        &mut out,
+                        &io::Error::new(e.kind(), format!("source {path:?}: {e}")),
+                    )
+                }
+            };
             let (pipe, mut extra) = ready(
                 &mut out,
                 &mut input,

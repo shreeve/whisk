@@ -11,6 +11,7 @@
     <key>CFBundleVersion</key><string>0.0.0</string>
     <key>CFBundleShortVersionString</key><string>0.0.0</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Whisk uses SSH and encrypted connections to copy files between Macs you choose on your local network.</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>SUEnableAutomaticChecks</key><true/>
     <key>SUFeedURL</key><string>https://github.com/shreeve/whisk/releases/latest/download/appcast.xml</string>
