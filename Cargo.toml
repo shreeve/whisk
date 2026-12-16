@@ -1,0 +1,8 @@
+[package]
+name = "whisk"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Parallel tar generation and buffered streaming for fast directory transfers"
+repository = "https://github.com/shreeve/whisk"
+publish = false
