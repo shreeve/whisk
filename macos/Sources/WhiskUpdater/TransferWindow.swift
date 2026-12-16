@@ -91,9 +91,11 @@ struct TransferWindow: View {
                     }.foregroundStyle(.secondary)
                     Spacer()
                     Button(action: model.start) {
-                        HStack { Text("Copy"); Image(systemName: "arrow.right") }.frame(width: 94)
-                    }.buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
-                        .disabled(model.request.arguments == nil || !exclude.isEmpty)
+                        HStack { Text("Copy"); Image(systemName: "arrow.right") }
+                    }
+                    .buttonStyle(CopyButtonStyle())
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(model.request.arguments == nil || !exclude.isEmpty)
                 }
             }.padding(.horizontal, 22).frame(height: 70).background(.bar)
             if !model.running && !model.status.isEmpty {
@@ -124,6 +126,22 @@ struct TransferWindow: View {
         guard CopyRequest.validName(exclude) else { return }
         if !model.request.exclusions.contains(exclude) { model.request.exclusions.append(exclude) }
         exclude = ""
+    }
+}
+
+private struct CopyButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .fontWeight(.medium)
+            .foregroundStyle(.white)
+            .frame(width: 110, height: 28)
+            .background(Color.blue.gradient, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(Rectangle())
+            .brightness(configuration.isPressed ? -0.1 : 0)
+            .compositingGroup()
+            .opacity(enabled ? 1 : 0.55)
     }
 }
 
