@@ -1,0 +1,287 @@
+use filetime::{set_file_mtime, FileTime};
+use std::fs::{self, File, Permissions};
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixListener;
+use std::path::Path;
+use std::process::Command;
+use tempfile::tempdir;
+use whisk::plan::Plan;
+
+fn cli(dir: &Path, args: &[&str], success: bool) -> String {
+    // No external utilities or installed helper are available to the child.
+    let out = Command::new(env!("CARGO_BIN_EXE_whisk"))
+        .current_dir(dir)
+        .env("PATH", "")
+        .args(args)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.success(), success, "{args:?}: {stderr}");
+    assert!(out.stdout.is_empty());
+    if !success {
+        assert!(!stderr.is_empty());
+    }
+    no_staging(dir);
+    stderr
+}
+
+fn no_staging(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
+        assert!(!entry
+            .unwrap()
+            .file_name()
+            .as_bytes()
+            .starts_with(b".whisk-"));
+    }
+}
+
+#[test]
+fn slash_and_rename_with_links_metadata_and_pax() {
+    let tmp = tempdir().unwrap();
+    let p = tmp.path();
+    let src = p.join("photos");
+    fs::create_dir_all(src.join("sub/empty")).unwrap();
+    fs::create_dir(p.join("out")).unwrap();
+    let long = "a".repeat(150);
+    let original = src.join(&long);
+    fs::write(&original, b"linked").unwrap();
+    fs::set_permissions(&original, Permissions::from_mode(0o751)).unwrap();
+    fs::hard_link(&original, src.join("sub/second")).unwrap();
+    symlink(format!("../{long}"), src.join("sub/link")).unwrap();
+    symlink("absent", src.join("dangling")).unwrap();
+    fs::write(src.join(".hidden"), b"secret").unwrap();
+    fs::write(src.join("λ\nwith spaces"), b"").unwrap();
+    let stamp = FileTime::from_unix_time(1_650_000_000, 123456789);
+    set_file_mtime(&original, stamp).unwrap();
+    set_file_mtime(&src, stamp).unwrap();
+    assert!(cli(p, &["-v", "photos/", "renamed"], true).contains("archive bytes"));
+    assert!(cli(p, &["-q", "photos", "out/"], true).is_empty());
+    for path in [p.join("renamed"), p.join("out/photos")] {
+        assert_eq!(fs::read(path.join(".hidden")).unwrap(), b"secret");
+        assert!(path.join("λ\nwith spaces").is_file());
+        assert!(path.join("sub/empty").is_dir());
+        assert_eq!(
+            fs::read_link(path.join("dangling")).unwrap(),
+            Path::new("absent")
+        );
+        assert_eq!(
+            fs::read_link(path.join("sub/link")).unwrap(),
+            Path::new(&format!("../{long}"))
+        );
+        assert_eq!(fs::read(path.join("sub/link")).unwrap(), b"linked");
+        let a = path.join(&long).metadata().unwrap();
+        assert_eq!(a.ino(), path.join("sub/second").metadata().unwrap().ino());
+        assert_ne!(a.ino(), original.metadata().unwrap().ino());
+        assert_eq!(a.mode() & 0o777, 0o751);
+        for name in [Path::new(""), Path::new(&long)] {
+            assert_eq!(
+                path.join(name).metadata().unwrap().modified().unwrap(),
+                src.join(name).metadata().unwrap().modified().unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn large_file_wraps_the_ring_and_preserves_tail() {
+    let tmp = tempdir().unwrap();
+    let p = tmp.path();
+    let block: Vec<_> = (0..65537).map(|i| (i % 251) as u8).collect();
+    let mut src = File::create(p.join("file")).unwrap();
+    for _ in 0..300 {
+        src.write_all(&block).unwrap();
+    }
+    drop(src);
+    fs::create_dir(p.join("dest")).unwrap();
+    cli(p, &["file", "dest/"], true);
+    let mut dst = File::open(p.join("dest/file")).unwrap();
+    let mut actual = vec![0; block.len()];
+    for _ in 0..300 {
+        dst.read_exact(&mut actual).unwrap();
+        assert_eq!(actual, block);
+    }
+    assert_eq!(dst.read(&mut actual).unwrap(), 0);
+}
+
+#[test]
+fn explicit_operands_and_dot_source() {
+    let tmp = tempdir().unwrap();
+    let p = tmp.path();
+    fs::create_dir(p.join("src")).unwrap();
+    fs::create_dir(p.join("dest")).unwrap();
+    fs::write(p.join("src/-file"), b"").unwrap();
+    cli(&p.join("src"), &["--", "-file", "./a:b"], true);
+    cli(&p.join("src"), &[".", "../dest/"], true);
+    assert!(p.join("dest/src/a:b").is_file());
+    assert_eq!(fs::read(p.join("dest/src/-file")).unwrap(), b"");
+}
+
+#[test]
+fn reject_conflicts_including_dangling_links_and_aliases() {
+    let tmp = tempdir().unwrap();
+    let p = tmp.path();
+    fs::create_dir_all(p.join("tree/sub")).unwrap();
+    symlink("tree/sub", p.join("alias")).unwrap();
+    symlink("missing", p.join("broken")).unwrap();
+    fs::write(p.join("existing"), b"keep").unwrap();
+    for dst in [
+        "tree",
+        "tree/out",
+        "alias/",
+        "tree/sub/nested",
+        "existing",
+        "broken",
+        "missing/out",
+        "missing/",
+        "tree/.",
+    ] {
+        cli(p, &["tree", dst], false);
+    }
+    for src in ["alias", "alias/", "existing/", "missing"] {
+        cli(p, &[src, "out"], false);
+    }
+    assert_eq!(fs::read(p.join("existing")).unwrap(), b"keep");
+    assert_eq!(
+        fs::read_link(p.join("broken")).unwrap(),
+        Path::new("missing")
+    );
+    assert!(!p.join("out").exists());
+    assert!(fs::read_dir(p.join("tree/sub")).unwrap().next().is_none());
+}
+
+#[test]
+fn unsupported_operands_never_create_local_lookalikes() {
+    let tmp = tempdir().unwrap();
+    let p = tmp.path();
+    fs::write(p.join("x"), b"data").unwrap();
+    for args in [
+        &["x", "host:out"][..],
+        &["host:x", "out"],
+        &["a:x", "b:out"],
+        &["x", "host:"],
+        &["x", ""],
+        &["x"],
+        &["-q", "-v", "x", "y"],
+        &["--bad", "x", "y"],
+    ] {
+        cli(p, args, false);
+    }
+    assert_eq!(fs::read_dir(p).unwrap().count(), 1);
+}
+
+#[test]
+fn sender_failures_leave_nothing_visible() {
+    // Unix socket paths have a small platform-specific length limit.
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let p = tmp.path();
+    let src = p.join("src");
+    fs::create_dir(&src).unwrap();
+    let _socket = UnixListener::bind(src.join("socket")).unwrap();
+    assert!(cli(p, &["src", "out"], false).contains("special file"));
+
+    assert!(!p.join("out").exists());
+}
+
+#[test]
+fn receiver_rejection_unblocks_busy_sender() {
+    let tmp = tempdir().unwrap();
+    let p = tmp.path();
+    let src = p.join("src");
+    fs::create_dir(&src).unwrap();
+    File::create(src.join("z"))
+        .unwrap()
+        .set_len(40 * 1024 * 1024)
+        .unwrap();
+    for target in ["../outside", "/absolute", "a/../../escape"] {
+        symlink(target, src.join("a")).unwrap();
+        assert!(cli(p, &["src", "out"], false).contains("unsafe symlink"));
+        assert!(!p.join("out").exists());
+        fs::remove_file(src.join("a")).unwrap();
+    }
+}
+
+#[test]
+fn late_collisions_never_replace_a_file_or_empty_directory() {
+    let tmp = tempdir().unwrap();
+    let p = tmp.path();
+    for directory in [false, true] {
+        let src = p.join(if directory { "tree" } else { "single" });
+        let dst = p.join(if directory { "outdir" } else { "outfile" });
+        if directory {
+            fs::create_dir(&src).unwrap();
+            fs::write(src.join("child"), b"data").unwrap();
+        } else {
+            fs::write(&src, b"data").unwrap();
+        }
+        let plan = Plan::new(src.into_os_string(), dst.clone().into_os_string()).unwrap();
+        let err = whisk::copy(&plan, |_| {
+            assert!(!dst.exists());
+            if directory {
+                fs::create_dir(&dst).unwrap();
+            } else {
+                fs::write(&dst, b"keep").unwrap();
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        if directory {
+            assert!(fs::read_dir(&dst).unwrap().next().is_none());
+        } else {
+            assert_eq!(fs::read(&dst).unwrap(), b"keep");
+        }
+        no_staging(p);
+    }
+}
+
+#[test]
+fn changing_an_open_source_file_discards_the_staged_copy() {
+    let tmp = tempdir().unwrap();
+    let p = tmp.path();
+    let src = p.join("growing");
+    let dst = p.join("target");
+    let file = File::create(&src).unwrap();
+    // More than the combined read-ahead and ring capacity. The sender still
+    // has the file open when the receiver reports its first written block.
+    let len = 48 * 1024 * 1024;
+    file.set_len(len).unwrap();
+    let plan = Plan::new(src.into_os_string(), dst.clone().into_os_string()).unwrap();
+    let mut changed = false;
+    let err = whisk::copy(&plan, |_| {
+        if !changed {
+            file.set_len(len + 1).unwrap();
+            changed = true;
+        }
+    })
+    .unwrap_err();
+    assert!(changed);
+    assert!(err.to_string().contains("changed during read"), "{err}");
+    assert!(!dst.exists());
+    no_staging(p);
+}
+
+#[test]
+fn hard_links_survive_multiple_batches_and_worker_wraparound() {
+    let tmp = tempdir().unwrap();
+    let p = tmp.path();
+    let src = p.join("input");
+    fs::create_dir(&src).unwrap();
+    for n in 0..550 {
+        fs::write(src.join(format!("{n:03}")), n.to_string()).unwrap();
+    }
+    fs::hard_link(src.join("000"), src.join("z")).unwrap();
+    let dst = p.join("output");
+    cli(p, &["input", "output"], true);
+    assert_eq!(fs::read_dir(&dst).unwrap().count(), 551);
+    for n in 0..550 {
+        assert_eq!(
+            fs::read_to_string(dst.join(format!("{n:03}"))).unwrap(),
+            n.to_string()
+        );
+    }
+    assert_eq!(
+        dst.join("000").metadata().unwrap().ino(),
+        dst.join("z").metadata().unwrap().ino()
+    );
+}

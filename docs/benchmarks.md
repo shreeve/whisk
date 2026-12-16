@@ -1,8 +1,28 @@
 # Benchmarks
 
-These macOS measurements come from one workload on December 16, 2026. GB and MB use powers of 1,000. GiB and MiB use powers of 1,024. The source tree and machine-specific settings are private. The commands below run the same stages on your own data.
+GB and MB use powers of 1,000. GiB and MiB use powers of 1,024. Timings are specific to the machine, fixture, cache state, and build.
 
-## Run a comparison
+## Local integration check
+
+On Apple silicon running macOS, compare the original binaries from commit `6c0b7e9` with the shared Rust implementation. Both builds used `cargo build --release --locked --bins`. Warm up each command once, then run ten trials per binary, alternating the order of each pair. These are wall-clock medians including process startup, with output sent to the null device. Lower times are better.
+
+| Workload | Original | Shared implementation | Change |
+| --- | ---: | ---: | ---: |
+| `ptar -j 8`, small files | 73.38 ms | 71.11 ms | −3.1% |
+| `ptar -j 8`, mixed tree | 78.41 ms | 78.99 ms | +0.7% |
+| `ring -b 1m -m 16m`, 256 MiB file | 20.55 ms | 20.98 ms | +2.1% |
+
+The ranges of the paired runs overlap for all three workloads. These short tests show similar performance on this fixture. Longer trials on representative disks are needed to resolve differences of a few percent. A separate comparison of the two mixed-tree tar outputs found identical bytes.
+
+To recreate the workload, make a disposable `tree/small` with 64 numbered directories. In each directory, write 128 numbered files of 1,024 plus the zero-based file index in bytes. The mixed tree adds a 256 MiB file, one hard link to the first small file, and a relative symlink to another small file. Use a repeating sequence of bytes from 0 to 255. Run both builds on the same unchanged fixture.
+
+Three local `whisk` copies of the mixed tree (8,261 entries and 277,344,256 file bytes) took **0.774, 0.751, and 0.611 seconds** through publication. The median was **0.751 seconds**. Each run used a fresh target on the same filesystem. A recursive comparison, hard-link identity check, and symlink target check passed after every run. These checks and durable media flushes are outside the transfer timing.
+
+## External SSD and transport experiments
+
+The following macOS measurements come from a separate workload on December 16, 2026. Use the commands below to run the same stages on your own data.
+
+### Run a comparison
 
 Use a stable directory outside the checkout. Set `PTAR_TREE` relative to `PTAR_BASE`, which defaults to the working directory. The first two modes discard output. The backup mode needs a separate existing output directory with enough room for an archive. It allocates a 2 GiB ring.
 

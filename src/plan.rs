@@ -1,0 +1,110 @@
+//! The controller parses both operands without opening either path.
+use std::ffi::OsString;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+
+#[derive(Debug, PartialEq)]
+pub struct Endpoint {
+    pub host: Option<String>,
+    pub path: PathBuf,
+    pub trailing_slash: bool,
+}
+
+impl Endpoint {
+    fn parse(raw: OsString) -> io::Result<Self> {
+        let bytes = raw.as_bytes();
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected PATH or [USER@]HOST:PATH",
+            )
+        };
+        let colon = if let Some(open) = bytes.iter().position(|&b| b == b'[') {
+            // A bracketed IPv6 address can itself contain colons.
+            if (open == 0 || bytes[open - 1] == b'@') && !bytes[..open].contains(&b'/') {
+                bytes.windows(2).position(|w| w == b"]:").map(|i| i + 1)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let colon = colon
+            .or_else(|| bytes.iter().position(|&b| b == b':'))
+            .filter(|&i| !bytes[..i].contains(&b'/'));
+        let (host, path) = if let Some(i) = colon {
+            let host = std::str::from_utf8(&bytes[..i]).map_err(|_| invalid())?;
+            if host.is_empty() || host.starts_with('-') || host.chars().any(char::is_whitespace) {
+                return Err(invalid());
+            }
+            (Some(host.into()), &bytes[i + 1..])
+        } else {
+            (None, bytes)
+        };
+        if path.is_empty() {
+            return Err(invalid());
+        }
+        Ok(Self {
+            host,
+            path: std::ffi::OsStr::from_bytes(path).into(),
+            trailing_slash: path.ends_with(b"/"),
+        })
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Placement {
+    Local,
+    Push,
+    Pull,
+    RemoteToRemote,
+}
+
+#[derive(Debug)]
+pub struct Plan {
+    pub source: Endpoint,
+    pub destination: Endpoint,
+}
+
+impl Plan {
+    pub fn new(source: OsString, destination: OsString) -> io::Result<Self> {
+        Ok(Self {
+            source: Endpoint::parse(source)?,
+            destination: Endpoint::parse(destination)?,
+        })
+    }
+
+    pub fn placement(&self) -> Placement {
+        match (self.source.host.is_some(), self.destination.host.is_some()) {
+            (false, false) => Placement::Local,
+            (false, true) => Placement::Push,
+            (true, false) => Placement::Pull,
+            (true, true) => Placement::RemoteToRemote,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn endpoints_are_independent() {
+        for (a, b, placement) in [
+            ("./a:b", "path/to:c/", Placement::Local),
+            ("a", "user@studio:path/", Placement::Push),
+            ("[::1]:a", "out/", Placement::Pull),
+            ("A:photos", "user@C:/incoming/", Placement::RemoteToRemote),
+        ] {
+            let p = Plan::new(a.into(), b.into()).unwrap();
+            assert_eq!(p.placement(), placement);
+            assert!(p.destination.trailing_slash);
+        }
+        let p = Plan::new("[::1]:./photos/".into(), "alias:dir".into()).unwrap();
+        assert_eq!(p.source.host.as_deref(), Some("[::1]"));
+        assert_eq!(p.source.path, PathBuf::from("./photos"));
+        assert!(p.source.trailing_slash);
+        assert!(!p.destination.trailing_slash);
+        assert_eq!(p.destination.host.as_deref(), Some("alias"));
+    }
+}

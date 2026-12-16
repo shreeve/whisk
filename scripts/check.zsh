@@ -34,4 +34,9 @@ diff -r "$tmp/tree" "$tmp/out/tree"
 # Exercise block recycling and the final partial write without compression.
 "$bin/ring" -m 2m -b 1m < "$tmp/4.tar" > "$tmp/relay.tar"
 cmp "$tmp/4.tar" "$tmp/relay.tar"
-echo 'PASS: identical tar streams, compressed restore, links, and buffered relay.'
+# The copy engine must work without any executables on PATH.
+PATH='' "$bin/whisk" -q "$tmp/tree" "$tmp/local"
+diff -r "$tmp/tree" "$tmp/local"
+[[ "$tmp/local/a file" -ef "$tmp/local/z hardlink" ]]
+[[ -L "$tmp/local/link" && -d "$tmp/local/empty" ]]
+echo 'PASS: identical tar streams, compressed restore, buffered relay, and native copy.'
