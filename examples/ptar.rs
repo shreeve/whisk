@@ -68,6 +68,7 @@ fn run() -> io::Result<()> {
         disk: &base.join(&root),
         member: &root,
         staging_name: None,
+        filters: None,
     };
     let start = Instant::now();
     let Sent { bytes, entries } = Encoder { jobs, batch, nanos }.send(&source, out)?;

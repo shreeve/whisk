@@ -3,7 +3,7 @@ use std::io::{self, IsTerminal};
 use std::os::unix::ffi::OsStrExt;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use whisk::plan::Plan;
+use whisk::plan::{Filters, Plan};
 use whisk::Transport;
 
 const HELP: &str = "Usage: whisk [OPTIONS] [--] SOURCE DESTINATION
@@ -14,8 +14,10 @@ WHISK_TRANSPORT=auto|ssh|direct selects the remote data path (default auto).
 A final / on DESTINATION appends the source name.
 The enclosing directory must exist. Existing targets are never replaced.
 
-  -q, --quiet     Report errors only
+  -q, --quiet     Report warnings and errors only
   -v, --verbose   Show paths, buffer waits, and transfer totals
+  --unsafe-links  Preserve absolute or escaping symlinks (default skips and warns)
+  --exclude NAME  Skip this exact name at any depth, repeatable
   -h, --help      Print help
   -V, --version   Print version";
 
@@ -25,11 +27,13 @@ fn run() -> io::Result<()> {
             return whisk::helper(&mode);
         }
     }
+    let mut filters = Filters::default();
     let mut quiet = false;
     let mut verbose = false;
     let mut options = true;
     let mut operands = Vec::new();
-    for arg in env::args_os().skip(1) {
+    let mut args = env::args_os().skip(1);
+    while let Some(arg) = args.next() {
         if options {
             match arg.to_str() {
                 Some("--") => {
@@ -43,6 +47,17 @@ fn run() -> io::Result<()> {
                 Some("-V" | "--version") => {
                     println!("whisk {}", env!("CARGO_PKG_VERSION"));
                     return Ok(());
+                }
+                Some("--unsafe-links") => {
+                    filters.unsafe_links = true;
+                    continue;
+                }
+                Some("--exclude") => {
+                    filters.exclude(
+                        args.next()
+                            .ok_or_else(|| io::Error::other("--exclude requires a name"))?,
+                    )?;
+                    continue;
                 }
                 Some("-q" | "--quiet") => {
                     quiet = true;
@@ -65,7 +80,8 @@ fn run() -> io::Result<()> {
     }
     let [src, dst]: [std::ffi::OsString; 2] =
         operands.try_into().map_err(|_| io::Error::other(HELP))?;
-    let plan = Plan::new(src, dst)?;
+    let mut plan = Plan::new(src, dst)?;
+    plan.filters = filters;
     if verbose {
         eprintln!(
             "whisk: {:?}  {:?} -> {:?}",

@@ -88,6 +88,7 @@ fn receiver_matrix() -> io::Result<()> {
                 disk: &src,
                 member: Path::new(ROOT),
                 staging_name: None,
+                filters: None,
             },
             &mut bytes,
         )?;
@@ -116,7 +117,8 @@ fn receiver_matrix() -> io::Result<()> {
                     let start = Instant::now();
                     let (entries, body) = if mode == "receive" {
                         let stage = tempfile::tempdir_in(dest.path())?;
-                        let output = receive(bytes.as_slice(), stage.path(), writers, |_| {})?;
+                        let output =
+                            receive(bytes.as_slice(), stage.path(), writers, false, |_| {})?;
                         output.finish_directories()?;
                         publish(&stage.path().join(ROOT), &target)?;
                         (output.entries, output.bytes)

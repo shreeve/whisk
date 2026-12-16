@@ -49,6 +49,39 @@ impl Session {
         })
     }
 
+    // On a failed push, SSH can still carry the receiver's explanation.
+    // Bound the read even if the remote helper is hung or disconnected.
+    pub fn push_error(&mut self, original: io::Error) -> io::Error {
+        use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, WouldBlock};
+        use rustix::fs::{fcntl_setfl, OFlags};
+        if !matches!(
+            original.kind(),
+            BrokenPipe | ConnectionAborted | ConnectionReset
+        ) || fcntl_setfl(&self.rx, OFlags::NONBLOCK).is_err()
+        {
+            return original;
+        }
+        self.tx.take();
+        let until = Instant::now() + Duration::from_secs(2);
+        struct Reply<'a>(&'a mut ChildStdout, Instant);
+        impl Read for Reply<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                loop {
+                    match self.0.read(buf) {
+                        Err(e) if e.kind() == WouldBlock && Instant::now() < self.1 => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        result => return result,
+                    }
+                }
+            }
+        }
+        let mut reply = Reply(&mut self.rx, until);
+        wire::expect(&mut reply, b"FAIL")
+            .and_then(|_| wire::failure(&mut reply))
+            .unwrap_or(original)
+    }
+
     pub fn finish(mut self) -> io::Result<()> {
         self.tx.take();
         if self.rx.read(&mut [0])? != 0 {
@@ -65,6 +98,12 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.tx.take();
+        // A failed data socket can close before ssh delivers the remote
+        // diagnostic on stderr. Give it a bounded chance to drain on error.
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -183,7 +222,15 @@ pub fn relay() -> io::Result<()> {
     output.write_all(b"JOIN")?;
     output.flush()?;
     if push == 1 {
-        io::copy(&mut input, &mut socket)?;
+        // The main session reports the receiver's reason for closing a lane.
+        if let Err(e) = io::copy(&mut input, &mut socket) {
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            ) {
+                return Err(e);
+            }
+        }
     } else {
         io::copy(&mut socket, &mut output)?;
         output.flush()?;

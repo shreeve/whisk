@@ -1,7 +1,7 @@
 //! Parallel, ordered tar producer for macOS and Linux.
 //! Use a stable source tree. See docs/verification.md for metadata limits.
+use crate::plan::Filters;
 use std::collections::HashMap;
-
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
@@ -18,10 +18,20 @@ const DEPTH: usize = 8;
 pub struct Source<'a> {
     pub disk: &'a Path,
     pub member: &'a Path,
+    pub filters: Option<&'a Filters>,
     pub staging_name: Option<&'a OsStr>,
 }
 
-impl Source<'_> {
+impl<'a> Source<'a> {
+    pub(crate) fn for_copy(disk: &'a Path, stage: &'a Path, filters: &'a Filters) -> Self {
+        Self {
+            disk,
+            member: Path::new(crate::ROOT),
+            staging_name: stage.file_name(),
+            filters: Some(filters),
+        }
+    }
+
     fn resolve(&self, name: &Path) -> PathBuf {
         let tail = name
             .strip_prefix(self.member)
@@ -37,8 +47,14 @@ impl Source<'_> {
         if self.staging_name.is_some() && name.file_name() == self.staging_name {
             return Err(error("destination staging area encountered in source"));
         }
-        // Apply future include/exclude rules here, before batching or reading.
-        Ok(true)
+        // The synthetic archive root is never subject to basename filters.
+        Ok(name == self.member
+            || !self.filters.is_some_and(|filters| {
+                filters
+                    .excluded
+                    .iter()
+                    .any(|n| name.file_name() == Some(n.as_os_str()))
+            }))
     }
 }
 
@@ -60,7 +76,7 @@ fn cancelled() -> io::Error {
     error("transfer cancelled")
 }
 fn at(p: &Path, e: io::Error) -> io::Error {
-    error(format!("{}: {e}", p.display()))
+    io::Error::new(e.kind(), format!("{p:?}: {e}"))
 }
 
 // POSIX ustar header, with per-entry pax records for fields that do not fit.
@@ -231,6 +247,7 @@ struct Slot {
 enum Piece {
     Data(Slot),
     Link(PathBuf, Metadata),
+    Skipped,
     EndBatch,
     Done,
     Failed(io::Error),
@@ -295,6 +312,12 @@ fn entry(source: &Source, w: &mut Producer, p: &Path, nanos: bool) -> io::Result
         header(w, p, &m, b'5', None, nanos)
     } else if m.is_symlink() {
         let target = fs::read_link(&disk)?;
+        if source.filters.is_some_and(|f| !f.unsafe_links)
+            && crate::receiver::check_link(p, &target).is_err()
+        {
+            eprintln!("whisk: skipping unsafe symlink {disk:?} -> {target:?}");
+            return w.send(Piece::Skipped);
+        }
         header(w, p, &m, b'2', Some(&target), nanos)
     } else if !m.is_file() {
         Err(error("unsupported special file (socket, FIFO or device)"))
@@ -331,7 +354,8 @@ fn merge(
     out: &mut impl Write,
     mut lanes: Vec<Lane>,
     nanos: bool,
-) -> io::Result<u64> {
+) -> io::Result<(u64, u64)> {
+    let mut skipped = 0;
     let mut w = BufWriter::with_capacity(MIB, out);
     let mut links = HashMap::<(u64, u64), PathBuf>::new();
 
@@ -366,6 +390,7 @@ fn merge(
                 }
                 bytes += counted.1;
             }
+            Piece::Skipped => skipped += 1,
             Piece::EndBatch => i += 1,
             Piece::Done => {
                 lanes.remove(i);
@@ -374,7 +399,7 @@ fn merge(
         }
     }
     w.flush()?;
-    Ok(bytes)
+    Ok((bytes, skipped))
 }
 struct Counter<'a, W>(&'a mut W, u64);
 impl<W: Write> Write for Counter<'_, W> {
@@ -497,7 +522,7 @@ impl Encoder {
 
             // On failure dropping the lanes disconnects every blocked producer.
             // Scoped threads must all finish before the caller receives a result.
-            let bytes = merge(source, &mut out, lanes, nanos)?;
+            let (bytes, skipped) = merge(source, &mut out, lanes, nanos)?;
             for h in handles {
                 h.join().map_err(|_| error("reader panicked"))??;
             }
@@ -507,7 +532,7 @@ impl Encoder {
             out.write_all(&[0u8; 1024])?;
             out.flush()?;
             Ok(Sent {
-                entries,
+                entries: entries - skipped,
                 bytes: bytes + 1024,
             })
         })
@@ -572,6 +597,7 @@ mod stream_tests {
             disk: file.path(),
             member: Path::new(OsStr::from_bytes(b"\xff")),
             staging_name: None,
+            filters: None,
         };
         let mut bytes = Vec::new();
         let err = Encoder {
@@ -593,6 +619,7 @@ mod stream_tests {
             disk: tmp.path(),
             member: Path::new("root"),
             staging_name: Some(OsStr::new(".whisk-test")),
+            filters: None,
         };
         let err = Encoder {
             jobs: 2,

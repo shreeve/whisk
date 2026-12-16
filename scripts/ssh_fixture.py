@@ -79,10 +79,10 @@ ForceCommand {root}/run
             process.wait(timeout=5)
 
 
-def run(root, src, dst, width='auto', ok=True, compression='no', port=None, expect=None, transport='ssh'):
+def run(root, src, dst, width='auto', ok=True, compression='no', port=None, expect=None, transport='ssh', options=()):
     env = dict(os.environ, PATH=f'{root}:' + os.environ['PATH'], WHISK_SSH_CHANNELS=str(width),
                WHISK_TRANSPORT=transport, TEST_COMPRESSION=compression, TEST_PORT=str(port or ''))
-    args = [BIN, '-v', src, dst]
+    args = [BIN, '-v', *options, src, dst]
     result = sp.run(args, stdin=sp.DEVNULL, capture_output=True, cwd=root, env=env, timeout=45)
     log = result.stderr.decode(errors='replace')
     assert (result.returncode == 0) == ok and not result.stdout, (args, result.returncode, log)

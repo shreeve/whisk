@@ -47,9 +47,9 @@ fn bootstrap(session: &mut Session) -> io::Result<()> {
         }
         hello = line(session)?;
     }
-    if hello != "WHISK-2\n" {
+    if hello != "WHISK-3\n" {
         return Err(io::Error::other(
-            "SSH setup failed: expected WHISK-2 (check SSH access and remote shell output)",
+            "SSH setup failed: expected WHISK-3 (check SSH access and remote shell output)",
         ));
     }
     Ok(())
@@ -144,12 +144,17 @@ fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Re
         u8::from(multi),
         u8::from(requested.is_some()),
         mode as u8,
+        u8::from(plan.filters.unsafe_links),
     ])?;
     if push {
         wire::path(&mut ssh, dst.as_os_str())?;
         wire::path(&mut ssh, src.file_name().unwrap_or_default())?;
     } else {
         wire::path(&mut ssh, src.as_os_str())?;
+        ssh.write_all(&[plan.filters.excluded.len() as u8])?;
+        for name in &plan.filters.excluded {
+            wire::path(&mut ssh, name)?;
+        }
     }
     let name = wire::get_path(&mut ssh)?;
     if !push
@@ -188,14 +193,18 @@ fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Re
     };
     ssh.write_all(&[width as u8])?;
     if push {
+        let input = Source::for_copy(&src, &name, &plan.filters);
         let sent = match pipe {
-            Some(data) => data.transmit(&src, &name, &mut ssh, progress)?,
-            None => wire::transmit(&src, &name, &mut ssh, &mut extra, progress)?,
-        };
-        for lane in extra {
-            lane.finish()?;
+            Some(data) => data.transmit(&input, &mut ssh, progress),
+            None => wire::transmit(&input, &mut ssh, &mut extra, progress),
         }
-        wire::expect(&mut ssh, b"PREP")?;
+        .map_err(|e| ssh.push_error(e))?;
+        let lanes = extra.into_iter().try_for_each(Session::finish);
+        match &wire::read::<4>(&mut ssh)? {
+            b"PREP" => lanes?,
+            b"FAIL" => return Err(wire::failure(&mut ssh)?),
+            _ => return Err(io::Error::other("unexpected receiver response")),
+        }
         wire::verify(&mut ssh, sent.entries, sent.bytes)?;
         let bytes = u64::from_be_bytes(wire::read(&mut ssh)?);
         ssh.write_all(b"CMIT")?;
@@ -206,7 +215,7 @@ fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Re
         };
         let reply = wire::read::<4>(&mut ssh).map_err(unknown)?;
         if &reply == b"FAIL" {
-            return Err(io::Error::other("remote publication failed"));
+            return Err(wire::failure(&mut ssh)?);
         }
         if &reply != b"DONE" {
             return Err(unknown(io::Error::other("missing acknowledgment")));
@@ -223,8 +232,16 @@ fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Re
         let stage = staging(&target)?;
         wire::path(&mut ssh, stage.path().file_name().unwrap())?;
         let (received, bytes) = match pipe {
-            Some(data) => data.prepare(stage.path(), &mut ssh, progress)?,
-            None => wire::prepare(&mut ssh, &mut extra, stage.path(), progress)?,
+            Some(data) => {
+                data.prepare(stage.path(), &mut ssh, plan.filters.unsafe_links, progress)?
+            }
+            None => wire::prepare(
+                &mut ssh,
+                &mut extra,
+                stage.path(),
+                plan.filters.unsafe_links,
+                progress,
+            )?,
         };
         for lane in extra {
             lane.finish()?;
@@ -244,7 +261,7 @@ fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Re
 pub fn helper(mode: &OsStr) -> io::Result<()> {
     match mode.to_str() {
         Some("--whisk-protocol") => {
-            println!("WHISK-2");
+            println!("WHISK-3");
             Ok(())
         }
         Some("--whisk-peer") => peer(io::stdin().lock(), io::stdout().lock()),
@@ -281,9 +298,13 @@ fn ready(
 }
 
 fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
-    out.write_all(b"WHISK-2\n")?;
+    out.write_all(b"WHISK-3\n")?;
     out.flush()?;
-    let [push, multi, force, transport] = wire::read(&mut input)?;
+    let [push, multi, force, transport, links] = wire::read(&mut input)?;
+    if links > 1 {
+        return Err(io::Error::other("invalid link policy"));
+    }
+    let unsafe_links = links == 1;
     let mode = Mode::parse(transport)?;
     let path = wire::get_path(&mut input)?;
     match push {
@@ -298,9 +319,19 @@ fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
                 multi == 1,
                 mode,
             )?;
-            let (received, bytes) = match pipe {
-                Some(data) => data.prepare(stage.path(), &mut input, |_| {})?,
-                None => wire::prepare(&mut input, &mut extra, stage.path(), |_| {})?,
+            let result = match pipe {
+                Some(data) => data.prepare(stage.path(), &mut input, unsafe_links, |_| {}),
+                None => wire::prepare(&mut input, &mut extra, stage.path(), unsafe_links, |_| {}),
+            };
+            // Send the cause before a large staging directory starts cleanup.
+            let (received, bytes) = match result {
+                Ok(prepared) => prepared,
+                Err(e) => {
+                    return wire::fail(
+                        &mut out,
+                        &io::Error::new(e.kind(), format!("writing {path:?}: {e}")),
+                    )
+                }
             };
             drop(extra);
             out.write_all(b"PREP")?;
@@ -309,14 +340,19 @@ fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
             out.flush()?;
             wire::expect(&mut input, b"CMIT")?;
             if let Err(e) = commit(stage.path(), &target, &received) {
-                out.write_all(b"FAIL")?;
-                out.flush()?;
-                return Err(e);
+                return wire::fail(&mut out, &e);
             }
             out.write_all(b"DONE")?;
             out.flush()
         }
         0 => {
+            let mut filters = plan::Filters {
+                unsafe_links,
+                ..Default::default()
+            };
+            for _ in 0..wire::read::<1>(&mut input)?[0] {
+                filters.exclude(wire::get_path(&mut input)?.into_os_string())?;
+            }
             let source = source_path(&path)?;
             let (pipe, mut extra) = ready(
                 &mut out,
@@ -326,9 +362,10 @@ fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
                 mode,
             )?;
             let stage = wire::get_path(&mut input)?;
+            let source = Source::for_copy(&source, &stage, &filters);
             match pipe {
-                Some(data) => data.transmit(&source, &stage, &mut out, |_| {})?,
-                None => wire::transmit(&source, &stage, &mut out, &mut extra, |_| {})?,
+                Some(data) => data.transmit(&source, &mut out, |_| {})?,
+                None => wire::transmit(&source, &mut out, &mut extra, |_| {})?,
             };
             Ok(())
         }
@@ -346,12 +383,18 @@ mod tests {
         let src = tmp.path().join("input");
         let dst = tmp.path().join("output");
         fs::write(&src, b"sample").unwrap();
-        let mut request = vec![1, 0, 0, 0];
+        let mut request = vec![1, 0, 0, 0, 0];
         wire::path(&mut request, dst.as_os_str()).unwrap();
         wire::path(&mut request, OsStr::new("input")).unwrap();
         request.push(1);
         let mut extra: [Vec<u8>; 0] = [];
-        wire::transmit(&src, Path::new("stage"), &mut request, &mut extra, |_| {}).unwrap();
+        wire::transmit(
+            &Source::for_copy(&src, Path::new("stage"), &plan::Filters::default()),
+            &mut request,
+            &mut extra,
+            |_| {},
+        )
+        .unwrap();
         let mut response = Vec::new();
         assert!(peer(&request[..], &mut response).is_err());
         assert!(response.windows(4).any(|w| w == b"PREP"));

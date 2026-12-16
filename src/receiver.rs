@@ -21,7 +21,7 @@ fn member(path: &Path) -> io::Result<&Path> {
 }
 
 // Allow leading ../ within the tree. A later .. could backtrack through a link.
-fn check_link(name: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn check_link(name: &Path, target: &Path) -> io::Result<()> {
     let mut depth = name.components().count().saturating_sub(2);
     let mut normal = false;
     for c in target.components() {
@@ -137,6 +137,10 @@ struct Job {
     data: Vec<u8>,
 }
 
+fn at(path: &Path, err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), format!("{path:?}: {err}"))
+}
+
 fn create(path: &Path) -> io::Result<File> {
     File::options().write(true).create_new(true).open(path)
 }
@@ -149,9 +153,9 @@ fn finish(mut file: File, attrs: &Attributes) -> io::Result<()> {
 
 impl Job {
     fn write(self, written: &AtomicU64) -> io::Result<()> {
-        let mut file = create(&self.path)?;
-        file.write_all(&self.data)?;
-        finish(file, &self.attrs)?;
+        let mut file = create(&self.path).map_err(|e| at(&self.path, e))?;
+        file.write_all(&self.data).map_err(|e| at(&self.path, e))?;
+        finish(file, &self.attrs).map_err(|e| at(&self.path, e))?;
         written.fetch_add(self.data.len() as u64, Relaxed);
         Ok(())
     }
@@ -207,6 +211,7 @@ pub(crate) fn receive(
     input: impl Read,
     stage: &Path,
     writers: usize,
+    unsafe_links: bool,
     mut progress: impl FnMut(u64),
 ) -> io::Result<Prepared> {
     let written = AtomicU64::new(0);
@@ -227,7 +232,7 @@ pub(crate) fn receive(
             next: 0,
             written: &written,
         };
-        let parsed = decode(input, stage, &mut pool, &mut report);
+        let parsed = decode(input, stage, &mut pool, unsafe_links, &mut report);
         pool.join()?;
         parsed
     })?;
@@ -243,6 +248,7 @@ fn decode(
     input: impl Read,
     stage: &Path,
     pool: &mut Writers<'_, '_>,
+    unsafe_links: bool,
     mut report: impl FnMut(),
 ) -> io::Result<Prepared> {
     let mut result = Prepared::default();
@@ -259,7 +265,7 @@ fn decode(
         }
         let attrs = Attributes::read(&mut entry)?;
         if kind.is_dir() {
-            fs::create_dir(&path)?;
+            fs::create_dir(&path).map_err(|e| at(&name, e))?;
             result.directories.push((path, attrs));
         } else if kind.is_file() {
             let size = entry.size();
@@ -269,17 +275,17 @@ fn decode(
                 pool.submit(Job { path, attrs, data })?;
                 report();
             } else {
-                let mut file = create(&path)?;
+                let mut file = create(&path).map_err(|e| at(&name, e))?;
                 let mut left = size;
                 while left > 0 {
                     let n = left.min(buf.len() as u64) as usize;
                     entry.read_exact(&mut buf[..n])?;
-                    file.write_all(&buf[..n])?;
+                    file.write_all(&buf[..n]).map_err(|e| at(&name, e))?;
                     pool.written.fetch_add(n as u64, Relaxed);
                     report();
                     left -= n as u64;
                 }
-                finish(file, &attrs)?;
+                finish(file, &attrs).map_err(|e| at(&name, e))?;
             }
             result.bytes += size;
         } else if kind.is_hard_link() || kind.is_symlink() {
@@ -291,9 +297,11 @@ fn decode(
                 let first = stage.join(member(&target)?);
                 result.hard_links.push((path, first));
             } else {
-                check_link(&name, &target).map_err(|e| {
-                    io::Error::new(e.kind(), format!("{e}: {name:?} -> {target:?}"))
-                })?;
+                if !unsafe_links {
+                    check_link(&name, &target).map_err(|e| {
+                        io::Error::new(e.kind(), format!("{e}: {name:?} -> {target:?}"))
+                    })?;
+                }
                 // No symlinks exist while writing files or resolving hard links.
                 if !path.parent().is_some_and(Path::is_dir) {
                     return Err(invalid("missing symlink parent"));
@@ -345,7 +353,7 @@ mod tests {
         let bytes = archive.into_inner().unwrap();
         for writers in [1, 2, 4, 8] {
             let dir = tempfile::tempdir().unwrap();
-            let err = receive(bytes.as_slice(), dir.path(), writers, |_| {})
+            let err = receive(bytes.as_slice(), dir.path(), writers, false, |_| {})
                 .err()
                 .expect("duplicate member");
             assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
@@ -372,6 +380,7 @@ mod tests {
             disk: &src,
             member: Path::new(ROOT),
             staging_name: None,
+            filters: None,
         };
         Encoder {
             jobs: 4,
@@ -384,7 +393,7 @@ mod tests {
         for writers in [1, 2, 4, 8] {
             let dest = tempfile::tempdir().unwrap();
             let mut last = 0;
-            let received = receive(bytes.as_slice(), dest.path(), writers, |n| {
+            let received = receive(bytes.as_slice(), dest.path(), writers, false, |n| {
                 assert!(n > last && n <= expected);
                 last = n;
             })
@@ -415,6 +424,7 @@ mod tests {
             disk: src.path(),
             member: Path::new(ROOT),
             staging_name: None,
+            filters: None,
         };
         Encoder {
             jobs: 1,
@@ -425,7 +435,7 @@ mod tests {
         .unwrap();
         let check = |data: &[u8]| {
             let dir = tempfile::tempdir().unwrap();
-            receive(data, dir.path(), 4, |_| {}).is_ok()
+            receive(data, dir.path(), 4, false, |_| {}).is_ok()
         };
         assert!(check(&bytes));
         for size in [

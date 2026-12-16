@@ -272,17 +272,11 @@ pub fn client(ssh: &mut (impl Read + Write), mode: Mode, host: &str) -> io::Resu
 impl Pipe {
     pub fn transmit(
         mut self,
-        src: &Path,
-        stage: &Path,
+        source: &Source,
         control: &mut impl Write,
         progress: impl FnMut(u64),
     ) -> io::Result<sender::Sent> {
-        let source = Source {
-            disk: src,
-            member: Path::new(ROOT),
-            staging_name: stage.file_name(),
-        };
-        let sent = ENCODER.send(&source, Progress(&mut self, 0, progress))?;
+        let sent = ENCODER.send(source, Progress(&mut self, 0, progress))?;
         self.tls.send_close_notify();
         self.flush()?;
         wire::counts(control, sent.entries, sent.bytes)?;
@@ -294,6 +288,7 @@ impl Pipe {
         self,
         stage: &Path,
         control: &mut impl Read,
+        unsafe_links: bool,
         progress: impl FnMut(u64),
     ) -> io::Result<(receiver::Prepared, u64)> {
         // Decrypt the next blocks while the receiver writes the current one.
@@ -302,7 +297,7 @@ impl Pipe {
         let (tx, mut rx) = ring::pipe(8, 256 * 1024);
         let (received, bytes) = thread::scope(|scope| -> io::Result<_> {
             let reader = scope.spawn(move || tx.pump(self));
-            let prepared = receiver::receive(&mut rx, stage, WRITERS, progress);
+            let prepared = receiver::receive(&mut rx, stage, WRITERS, unsafe_links, progress);
             let bytes = rx.bytes;
             drop(rx);
             if prepared.is_err() {
@@ -415,13 +410,14 @@ mod tests {
                 disk: &file,
                 member: Path::new(ROOT),
                 staging_name: None,
+                filters: None,
             };
             let sent = ENCODER.send(&source, &mut client).unwrap();
             drop(client);
             let mut counts = Vec::new();
             wire::counts(&mut counts, sent.entries, sent.bytes).unwrap();
             assert!(server
-                .prepare(tmp.path(), &mut counts.as_slice(), |_| {})
+                .prepare(tmp.path(), &mut counts.as_slice(), false, |_| {})
                 .is_err());
         });
     }

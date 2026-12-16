@@ -96,23 +96,53 @@ def check(root):
         run(root, src, dst, ok=False)
     assert filecmp.cmp(home / 'copy1', root / 'backcopy1', shallow=False)
     for base in (root, home):
-        (base / 'bad').mkdir()
-        (base / 'bad/a').symlink_to('../escape')
-        os.link(fixture / 'file', base / 'bad/z')
+        links = base / 'links'
+        (links / 'sub/.rip').mkdir(parents=True)
+        (links / 'a').symlink_to('/outside/whisk-test')
+        (links / 'b').symlink_to('../escape')
+        (links / 'sub/safe').symlink_to('../z')
+        (links / 'sub/.rip/generated').write_bytes(b'hidden')
+        os.link(fixture / 'file', links / 'z')
         (base / 'pipe').mkdir()
         os.mkfifo(base / 'pipe/fifo')
-    for width in (1, 4):
-        for src in ['bad', 'pipe']:
-            run(root, src, 'loop:nope', width, ok=False)
-            run(root, 'loop:' + src, 'nope', width, ok=False)
+    for mode, width in [('ssh', 1), ('ssh', 4), ('direct', 'auto')]:
+        for src, dst in [('pipe', '127.0.0.1:nope'), ('127.0.0.1:pipe', 'nope')]:
+            log = run(root, src, dst, width, ok=False, transport=mode)
+            assert 'special file' in log and 'fifo' in log, log
             assert not (home / 'nope').exists() and not (root / 'nope').exists()
             clean(root)
-    for src in ('bad', 'pipe'):
-        run(root, src, '127.0.0.1:nope', ok=False, transport='direct')
-        run(root, '127.0.0.1:' + src, 'nope', ok=False, transport='direct')
-        assert not (home / 'nope').exists() and not (root / 'nope').exists()
-        clean(root)
-    print('PASS  conflicts, missing paths, invalid links, special files and cleanup', flush=True)
+        for keep in (False, True):
+            name = f'links-{mode}-{width}-{keep}'
+            opts = ('--unsafe-links', '--exclude', '.rip') if keep else ()
+            for src, dst, output in [('links', '127.0.0.1:' + name, home / name),
+                                     ('127.0.0.1:links', name, root / name)]:
+                log = run(root, src, dst, width, transport=mode, options=opts)
+                assert log.count('skipping unsafe symlink') == (0 if keep else 2), log
+                assert filecmp.cmp(fixture / 'file', output / 'z', shallow=False)
+                assert os.readlink(output / 'sub/safe') == '../z'
+                if keep:
+                    assert os.readlink(output / 'a') == '/outside/whisk-test'
+                    assert os.readlink(output / 'b') == '../escape'
+                    assert not (output / 'sub/.rip').exists()
+                else:
+                    assert not (output / 'a').is_symlink() and not (output / 'b').is_symlink()
+                    assert (output / 'sub/.rip/generated').read_bytes() == b'hidden'
+    print('PASS  diagnostics, cleanup, link policy and exclusions on SSH and TLS push and pull', flush=True)
+
+    # Limit only the disposable receiver process. Force the data socket to
+    # close mid-stream while the SSH control session returns the real cause.
+    script = root / 'run'
+    original = script.read_text()
+    try:
+        executable(script, original.replace('exec /bin/sh', 'trap "" XFSZ\nulimit -f 64\nexec /bin/sh'))
+        for mode, width in [('direct', 'auto'), ('ssh', 1), ('ssh', 4)]:
+            log = run(root, 'local/file', '127.0.0.1:limit', width, ok=False, transport=mode)
+            assert 'remote receiver' in log and 'limit' in log and 'os error 27' in log and 'Broken pipe' not in log, log
+            assert not (home / 'limit').exists()
+            clean(root)
+    finally:
+        script.write_text(original)
+    print('PASS  receiver sends filesystem errors over SSH after mid-stream failure', flush=True)
 
     helper.unlink()
     helper.write_text('unrelated')

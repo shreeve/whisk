@@ -175,11 +175,7 @@ fn copy_local(
 ) -> io::Result<Report> {
     let (source, target) = local_paths(plan)?;
     let stage = staging(&target)?;
-    let input = Source {
-        disk: &source,
-        member: Path::new(ROOT),
-        staging_name: stage.path().file_name(),
-    };
+    let input = Source::for_copy(&source, stage.path(), &plan.filters);
     let (mut tx, mut rx) = ring::pipe(blocks, MIB);
     let (sent, received, peak, sender_wait, receiver_wait, bytes) =
         thread::scope(|scope| -> io::Result<_> {
@@ -187,7 +183,13 @@ fn copy_local(
                 let result = ENCODER.send(&input, &mut tx);
                 (result, tx.peak, tx.wait.time)
             });
-            let prepared = receiver::receive(&mut rx, stage.path(), writers, progress);
+            let prepared = receiver::receive(
+                &mut rx,
+                stage.path(),
+                writers,
+                plan.filters.unsafe_links,
+                progress,
+            );
             let (wait, bytes) = (rx.wait.time, rx.bytes);
             // Unblock a full producer on any receiver failure before joining it.
             drop(rx);

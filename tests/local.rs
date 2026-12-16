@@ -185,20 +185,57 @@ fn sender_failures_leave_nothing_visible() {
 }
 
 #[test]
-fn receiver_rejection_unblocks_busy_sender() {
+fn link_policy_skips_with_diagnostics_or_preserves_verbatim() {
     let tmp = tempdir().unwrap();
     let p = tmp.path();
     let src = p.join("src");
     fs::create_dir(&src).unwrap();
     File::create(src.join("z"))
         .unwrap()
-        .set_len(40 * 1024 * 1024)
+        .set_len(17 * 1024 * 1024)
         .unwrap();
-    for target in ["../outside", "/absolute", "a/../../escape"] {
-        symlink(target, src.join("a")).unwrap();
-        assert!(cli(p, &["src", "out"], false).contains("unsafe symlink"));
-        assert!(!p.join("out").exists());
-        fs::remove_file(src.join("a")).unwrap();
+    symlink("z", src.join("safe")).unwrap();
+    for (i, target) in ["../outside", "/absolute", "a/../../escape"]
+        .iter()
+        .enumerate()
+    {
+        symlink(target, src.join(i.to_string())).unwrap();
+    }
+    let log = cli(p, &["src", "out"], true);
+    assert_eq!(log.matches("skipping unsafe symlink").count(), 3);
+    assert!(log.contains("3 entries"));
+    assert_eq!(fs::read_link(p.join("out/safe")).unwrap(), Path::new("z"));
+    cli(p, &["--unsafe-links", "src", "all"], true);
+    for i in ["0", "1", "2"] {
+        assert!(fs::symlink_metadata(p.join("out").join(i)).is_err());
+        assert_eq!(
+            fs::read_link(p.join("all").join(i)).unwrap(),
+            fs::read_link(src.join(i)).unwrap()
+        );
+    }
+}
+
+#[test]
+fn exclude_prunes_nested_names_before_reading() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    let p = tmp.path();
+    fs::create_dir_all(p.join("src/sub/.rip")).unwrap();
+    let _socket = UnixListener::bind(p.join("src/sub/.rip/socket")).unwrap();
+    fs::write(p.join("src/.rip"), b"excluded").unwrap();
+    fs::write(p.join("src/sub/drop"), b"excluded").unwrap();
+    fs::write(p.join("src/sub/.rip2"), b"keep").unwrap();
+    cli(
+        p,
+        &["--exclude", ".rip", "--exclude", "drop", "src", "out"],
+        true,
+    );
+    assert!(!p.join("out/.rip").exists());
+    assert!(!p.join("out/sub/.rip").exists());
+    assert!(!p.join("out/sub/drop").exists());
+    assert_eq!(fs::read(p.join("out/sub/.rip2")).unwrap(), b"keep");
+    for bad in [".", "..", "a/b", "", "/"] {
+        cli(p, &["--exclude", bad, "src", "bad"], false);
+        assert!(!p.join("bad").exists());
     }
 }
 

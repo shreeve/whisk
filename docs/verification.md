@@ -11,7 +11,7 @@ rsync -rlHnci backup/photos/ photos/
 
 For a single file, use `cmp original copy`. Check metadata and hard-link groups separately. Whisk copies ordinary permission bits and modification times, including fractional seconds. It leaves ownership to the destination account and drops setuid, setgid, and sticky bits. The archive limits below also apply to local copies.
 
-Whisk rejects absolute link targets and relative symlinks that climb outside the tree. Parent components must precede ordinary path components in a link target. A link like `../photo` in a subdirectory is allowed. A link like `sub/../photo` is rejected because an intermediate link could change the meaning of `..`.
+Whisk warns and skips absolute link targets and relative symlinks that climb outside the tree. Parent components must precede ordinary path components in a link target. A link like `../photo` in a subdirectory is allowed. A link like `sub/../photo` is skipped because an intermediate link could change the meaning of `..`. For a trusted tree, `--unsafe-links` preserves such links verbatim. Check skipped links and deliberate exclusions separately when comparing the source and destination.
 
 Ordinary errors discard staging. A crash or forced termination can leave a private `.whisk-*` directory beside the target. Check that no transfer is using it before cleanup. If the process stopped during publication, inspect the target before retrying.
 

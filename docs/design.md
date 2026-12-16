@@ -16,7 +16,7 @@ new target ← no-replace rename ← staged copy ← Rust receiver
 2. [Prepare a private staging directory](../src/lib.rs) beside the final target. The walker aborts if it encounters this staging name inside the source. The source name determines the external layout. The stream uses a fixed `root` member for both files and directories, including all hard-link references.
 3. [Read in parallel](../src/sender.rs) in batches of 32. Encode fractional modification times with PAX. Eight workers each have eight 1 MiB payload blocks. A single coordinator emits the ordered stream into a [recycling pipe](../src/ring.rs) with sixteen 1 MiB blocks. The sender flushes the last partial block explicitly. Payload capacity is bounded. Directory lists, metadata, and link maps use additional memory.
 4. [Decode in order](../src/receiver.rs) with the Rust `tar` crate. Dispatch independent small files to at most three background writers. The decoder is the fourth writer. It streams large files and handles overflow. Close the input on failure to unblock the sender.
-5. Validate the archive terminator, join the writers, and compare completed file bytes with declared sizes. Resolve hard links after their files exist. Create symlinks last.
+5. Validate the archive terminator, join the writers, and compare completed file bytes with declared sizes. Resolve hard links after their files exist. Create symlinks last. By default the sender warns and skips absolute or potentially escaping links. The receiver independently rejects unsafe targets unless the caller chose `--unsafe-links`. This option preserves the link text and never relaxes validation of member paths or hard links.
 6. Join the sender, require success at both ends, and compare entry and stream byte counts. Apply directory metadata from children to parents. Publish with an atomic no-replace rename. Any target created during the copy wins the race. Record elapsed time through publication and measure independent verification separately.
 
 The `ptar` and `ring` Cargo examples exercise the same code. `ptar` accepts a user-selected archive root and `ring` relays raw bytes. The integrated copy never starts either program or writes an intermediate archive.
@@ -29,7 +29,7 @@ Each writer creates its file exclusively and uses the open descriptor to set its
 
 ### File selection
 
-The source walker includes every supported entry, including dotfiles. Its selection step runs before batch assignment, file reads, and hard-link tracking. Future extension rules and per-directory `.whiskignore` files should decide separately whether to include an entry and whether to descend into a directory. A file extension allowlist must still reach matching descendants. Whisk does not read `.gitignore`.
+The source walker includes dotfiles. Each `--exclude NAME` prunes an exact file or directory basename at any depth below the selected root. The controller sends the exclusions to the remote sender on a pull. Its selection step runs before batch assignment, file reads, and hard-link tracking. Future extension rules and per-directory `.whiskignore` files should decide separately whether to include an entry and whether to descend into a directory. A file extension allowlist must still reach matching descendants. Whisk does not read `.gitignore`.
 
 ## Three roles, one command
 
@@ -94,7 +94,7 @@ Whisk borrows Transfer's OpenSSH connection sharing and large-file striping. Tra
 
 ### Direct TLS data path
 
-The [direct transport](../src/ssh/direct.rs) uses SSH for startup, authentication, source and destination instructions, count verification, commit and acknowledgment. Only the ordered archive crosses a separate TCP connection. Protocol version 2 replaces an older helper during setup.
+The [direct transport](../src/ssh/direct.rs) uses SSH for startup, authentication, source and destination instructions, count verification, commit and acknowledgment. Only the ordered archive crosses a separate TCP connection. Protocol version 3 adds link policy and pull exclusions. The bootstrap replaces older Whisk helpers during setup. A failed receiver sends its diagnostic on the SSH control stream before staging cleanup. If the data socket closes first, the sender waits up to two seconds for this explanation.
 
 1. In `auto` mode, directories and regular files of at least 8 MiB qualify on IPv4 link-local SSH connections. An explicit SSH channel count selects the SSH data path in auto mode. Set `WHISK_TRANSPORT=ssh` to keep all data on SSH. Set `WHISK_TRANSPORT=direct` to require TLS and allow private or loopback IPv4 addresses as well.
 2. The remote helper binds one temporary listener on the server IP from `SSH_CONNECTION`. It sends the chosen port, address and a fresh self-signed certificate over SSH. The client checks the target address against the supplied hostname or literal IP. SSH-only aliases that cannot be independently resolved can still use the SSH data path.

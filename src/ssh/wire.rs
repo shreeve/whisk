@@ -40,6 +40,20 @@ pub fn get_path(r: &mut impl Read) -> io::Result<PathBuf> {
     Ok(OsString::from_vec(bytes).into())
 }
 
+pub fn fail(w: &mut impl Write, err: &io::Error) -> io::Result<()> {
+    w.write_all(b"FAIL")?;
+    path(w, OsStr::new(&err.to_string()))?;
+    w.flush()
+}
+
+pub fn failure(r: &mut impl Read) -> io::Result<io::Error> {
+    let detail = get_path(r)?;
+    Ok(io::Error::other(format!(
+        "remote receiver: {}",
+        detail.display()
+    )))
+}
+
 pub fn counts(w: &mut impl Write, entries: u64, bytes: u64) -> io::Result<()> {
     w.write_all(&entries.to_be_bytes())?;
     w.write_all(&bytes.to_be_bytes())
@@ -86,17 +100,11 @@ impl<W: Write, A: Write, F: FnMut(u64)> Write for Output<'_, W, A, F> {
 }
 
 pub fn transmit(
-    source: &Path,
-    stage: &Path,
+    source: &Source,
     main: &mut impl Write,
     extra: &mut [impl Write],
     progress: impl FnMut(u64),
 ) -> io::Result<Sent> {
-    let input = Source {
-        disk: source,
-        member: Path::new(ROOT),
-        staging_name: stage.file_name(),
-    };
     let mut out = Output {
         main,
         extra,
@@ -104,7 +112,7 @@ pub fn transmit(
         total: 0,
         progress,
     };
-    let sent = ENCODER.send(&input, &mut out)?;
+    let sent = ENCODER.send(source, &mut out)?;
     // A zero frame on every channel detects truncation even on an idle lane.
     for w in extra {
         w.write_all(&[0; 4])?;
@@ -170,6 +178,7 @@ pub fn prepare(
     main: &mut impl Read,
     extra: &mut [impl Read],
     stage: &Path,
+    unsafe_links: bool,
     progress: impl FnMut(u64),
 ) -> io::Result<(receiver::Prepared, u64)> {
     let mut input = Input {
@@ -184,6 +193,7 @@ pub fn prepare(
         io::BufReader::with_capacity(BLOCK, &mut input),
         stage,
         WRITERS,
+        unsafe_links,
         progress,
     )?;
     let bytes = input.total;
@@ -203,7 +213,13 @@ mod tests {
         fs::write(&src, &data).unwrap();
         let mut main = Vec::new();
         let mut extra = [Vec::new(), Vec::new(), Vec::new()];
-        let sent = transmit(&src, Path::new("stage"), &mut main, &mut extra, |_| {}).unwrap();
+        let sent = transmit(
+            &Source::for_copy(&src, Path::new("stage"), &plan::Filters::default()),
+            &mut main,
+            &mut extra,
+            |_| {},
+        )
+        .unwrap();
         struct Short<'a>(&'a [u8]);
         impl Read for Short<'_> {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -214,7 +230,7 @@ mod tests {
         let decode = |main: &[u8], extra: &[Vec<u8>], valid: bool| {
             let stage = tempfile::tempdir().unwrap();
             let mut channels: Vec<_> = extra.iter().map(|data| Short(data)).collect();
-            let result = prepare(&mut Short(main), &mut channels, stage.path(), |_| {});
+            let result = prepare(&mut Short(main), &mut channels, stage.path(), false, |_| {});
             if valid {
                 assert_eq!(result.unwrap().1, sent.bytes);
                 assert_eq!(fs::read(stage.path().join(ROOT)).unwrap(), data);

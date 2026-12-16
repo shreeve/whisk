@@ -61,10 +61,32 @@ pub enum Placement {
     RemoteToRemote,
 }
 
+#[derive(Debug, Default)]
+pub struct Filters {
+    pub unsafe_links: bool,
+    pub(crate) excluded: Vec<OsString>,
+}
+
+impl Filters {
+    pub fn exclude(&mut self, name: OsString) -> io::Result<()> {
+        if std::path::Path::new(&name).file_name() != Some(name.as_os_str()) {
+            return Err(io::Error::other(
+                "--exclude requires a single file or directory name",
+            ));
+        }
+        if self.excluded.len() >= 255 {
+            return Err(io::Error::other("too many exclusions (maximum 255)"));
+        }
+        self.excluded.push(name);
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct Plan {
     pub source: Endpoint,
     pub destination: Endpoint,
+    pub filters: Filters,
 }
 
 impl Plan {
@@ -72,6 +94,7 @@ impl Plan {
         Ok(Self {
             source: Endpoint::parse(source)?,
             destination: Endpoint::parse(destination)?,
+            filters: Filters::default(),
         })
     }
 
