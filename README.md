@@ -35,7 +35,11 @@ The cask installs Whisk in Applications and links its command into Homebrew’s 
 
 In Whisk 0.2, drag a file or folder onto **Source** and a folder onto **Destination**. Or choose **SSH** on either side and enter a known host and path. The app needs an SSH login that works without prompting. The command line still supports interactive SSH.
 
-Check the proposed destination before clicking **Copy**. **Options** accepts exact names to exclude and lets you preserve unsafe symlinks for a trusted source. **Copy Command** copies an equivalent shell command. The window shows the selected route, elapsed time and throughput, including after the copy completes.
+SSH paths default to **Home**. Enter `Photos/` or `~/Photos/` for a folder under the remote account’s home. Select **Absolute** before entering a path like `/Volumes/Backup/`. A trailing slash copies into an existing folder. Without it, Whisk creates the exact name you entered.
+
+Click **Review** to check both machines and the full path Whisk will create. Whisk checks local paths at review time. It connects and checks remote paths only after you choose **Copy**. Existing targets are never replaced.
+
+**Options** accepts exact names to exclude and lets you preserve unsafe symlinks for a trusted source. **Copy Command** copies an equivalent shell command. The window shows the selected route, elapsed time and throughput, including after the copy completes.
 
 ## Build from source
 

@@ -34,8 +34,10 @@ final class TransferModel: ObservableObject {
     private var completion: TransferEvent?
     private var failure: String?
 
-    func start() {
-        guard let binary = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("whisk") else { return }
+    func start(reviewed: CopyRequest) {
+        guard reviewed.arguments == request.arguments,
+              let binary = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("whisk")
+        else { return }
         start(binary: binary)
     }
     func start(binary: URL) {
@@ -78,7 +80,8 @@ final class TransferModel: ObservableObject {
                 if code == 0, let final = completion {
                     success = true
                     let count = final.entries ?? 0
-                    status = "Copied \(count) \(count == 1 ? "item" : "items") to \(request.target)"
+                    let target = request.destination.remote ? request.target : (final.target ?? request.target)
+                    status = "Copied \(count) \(count == 1 ? "item" : "items") to \(target)"
                     progress = route + "   ·   " + Self.metrics(final)
                 } else {
                     status = failure ?? log.split(separator: "\n").last.map(String.init) ?? (stopping ? "Stopped" : "Copy failed")

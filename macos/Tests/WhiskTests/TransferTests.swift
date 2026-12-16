@@ -6,16 +6,90 @@ final class TransferTests: XCTestCase {
         var request = CopyRequest(source: Location(path: "/tmp/it's mine"),
                                   destination: Location(remote:true, host:"studio", path:"backups/"))
         request.exclusions = [".rip", "x y"]
-        XCTAssertEqual(request.target, "studio:backups/it's mine")
+        XCTAssertEqual(request.target, "studio:~/backups/it's mine")
         XCTAssertEqual(request.arguments, ["--exclude",".rip","--exclude","x y","--","/tmp/it's mine","studio:backups/"])
         XCTAssertTrue(request.command!.contains("'\\''"))
         request.source.remote = true
         request.source.host = "elsewhere"
         XCTAssertNil(request.arguments)
         request.destination = Location(path:"/tmp/foo")
+        XCTAssertNil(request.arguments)
+        request.source.absolute = true
         XCTAssertEqual(request.arguments?.suffix(2),["elsewhere:/tmp/it's mine","/tmp/foo"])
         request.source.host = "-oProxyCommand"
         XCTAssertNil(request.arguments)
+    }
+
+    func testRemotePathBase() {
+        var remote = Location(remote: true, host: "studio")
+        XCTAssertNil(remote.operand)
+        for path in ["tmp/", "~/tmp/", "~//tmp/"] {
+            remote.path = path
+            XCTAssertEqual(remote.operand, "studio:tmp/")
+        }
+        remote.path = "~/"
+        XCTAssertEqual(remote.operand, "studio:./")
+        for path in ["/tmp/", "/", "../folder", "~/../folder", "~someone"] {
+            remote.path = path
+            XCTAssertNil(remote.operand)
+        }
+        remote.absolute = true
+        for path in ["tmp/", "/", "//", "/./", "/tmp/.."] {
+            remote.path = path
+            XCTAssertNil(remote.operand)
+        }
+        remote.path = "/tmp/"
+        XCTAssertEqual(remote.operand, "studio:/tmp/")
+    }
+
+    func testReviewMatchesOperands() {
+        var request = CopyRequest(source: Location(remote: true, host: "studio", path: "~/project/"),
+                                  destination: Location(path: "~/Downloads/"))
+        let downloads = NSHomeDirectory() + "/Downloads/"
+        XCTAssertEqual(request.target, downloads + "project")
+        XCTAssertEqual(request.arguments, ["--", "studio:project/", downloads])
+        for path in ["/", "/tmp/", "~", "~/", "~//", ".", "./", "~/./", "folder/.", "folder/..", "one\ntwo"] {
+            request.source.path = path
+            XCTAssertNil(request.arguments, path)
+        }
+        request.source = Location(remote: true, host: "studio", path: "/tmp/", absolute: true)
+        XCTAssertEqual(request.target, downloads + "tmp")
+        XCTAssertEqual(request.arguments, ["--", "studio:/tmp/", downloads])
+        request.source = Location(path: "/tmp/project")
+        request.destination = Location(remote: true, host: "studio", path: "~/")
+        XCTAssertEqual(request.target, "studio:~/project")
+        XCTAssertEqual(request.arguments, ["--", "/tmp/project", "studio:./"])
+        request.destination.path = "/tmp/"
+        XCTAssertNil(request.arguments)
+        request.destination.absolute = true
+        XCTAssertEqual(request.target, "studio:/tmp/project")
+        XCTAssertEqual(request.arguments, ["--", "/tmp/project", "studio:/tmp/"])
+        request.source.path = "/"
+        XCTAssertNil(request.arguments)
+    }
+
+    func testReviewRejectsMissingSourceAndConflicts() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: root) }
+        let src = root.appendingPathComponent("example")
+        let dst = root.appendingPathComponent("copy")
+        var request = CopyRequest(source: Location(path: src.path), destination: Location(path: dst.path))
+        XCTAssertNotNil(request.localIssue)
+        try Data([42]).write(to: src)
+        XCTAssertNil(request.localIssue)
+        request.destination.path += "/"
+        XCTAssertNotNil(request.localIssue)
+        try files.createDirectory(at: dst, withIntermediateDirectories: false)
+        XCTAssertNil(request.localIssue)
+        try files.createSymbolicLink(atPath: request.targetPath, withDestinationPath: "missing")
+        XCTAssertNotNil(request.localIssue)
+        request.destination.path = dst.path
+        XCTAssertNotNil(request.localIssue)
+        request.destination.path += "-new"
+        request.source.path = dst.appendingPathComponent("example").path + "/"
+        XCTAssertNotNil(request.localIssue)
     }
 
     @MainActor
@@ -30,7 +104,7 @@ final class TransferTests: XCTestCase {
         let dst = root.appendingPathComponent("restored")
         let payload = Data(repeating: 53, count: 16 << 20)
         try payload.write(to: src)
-        let remote = Location(remote: true, host: host, path: "/private/tmp/whisk-ui-" + UUID().uuidString)
+        let remote = Location(remote: true, host: host, path: "/private/tmp/whisk-ui-" + UUID().uuidString, absolute: true)
         let model = TransferModel()
         let binary = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("target/release/whisk")

@@ -9,6 +9,7 @@ struct TransferWindow: View {
     @State private var settings = false
     @State private var exclude = ""
     @State private var details = false
+    @State private var review: CopyReview?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -90,11 +91,10 @@ struct TransferWindow: View {
                         }
                     }.foregroundStyle(.secondary)
                     Spacer()
-                    Button(action: model.start) {
-                        HStack { Text("Copy"); Image(systemName: "arrow.right") }
+                    Button { review = CopyReview(request: model.request) } label: {
+                        HStack { Text("Review"); Image(systemName: "arrow.right") }
                     }
                     .buttonStyle(CopyButtonStyle())
-                    .keyboardShortcut(.defaultAction)
                     .disabled(model.request.arguments == nil || !exclude.isEmpty)
                 }
             }.padding(.horizontal, 22).frame(height: 70).background(.bar)
@@ -120,12 +120,90 @@ struct TransferWindow: View {
                 }.padding(14)
             }
         }.frame(width: 680).fixedSize(horizontal: false, vertical: true)
+        .sheet(item: $review) { snapshot in
+            ReviewSheet(review: snapshot) {
+                review = nil
+                model.start(reviewed: snapshot.request)
+            }
+        }
         .onChange(of: options) { open in if !open { exclude = "" } }
     }
     func addExclusion() {
         guard CopyRequest.validName(exclude) else { return }
         if !model.request.exclusions.contains(exclude) { model.request.exclusions.append(exclude) }
         exclude = ""
+    }
+}
+
+private struct CopyReview: Identifiable {
+    let id = UUID()
+    let request: CopyRequest
+    let issue: String?
+
+    init(request: CopyRequest) {
+        self.request = request
+        issue = request.localIssue
+    }
+}
+
+private struct ReviewSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let review: CopyReview
+    let copy: () -> Void
+
+    var body: some View {
+        let request = review.request
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Review copy").font(.title2.bold())
+            ViewThatFits(in: .vertical) {
+                summary(request)
+                ScrollView { summary(request) }.frame(height: 310)
+            }.frame(maxHeight: 310).fixedSize(horizontal: false, vertical: true)
+            Divider()
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(action: copy) {
+                    HStack { Text("Copy"); Image(systemName: "arrow.right") }
+                }.buttonStyle(CopyButtonStyle()).disabled(review.issue != nil)
+            }
+        }
+        .padding(24).frame(width: 500)
+    }
+
+    private func summary(_ request: CopyRequest) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            endpoint("From", request.source, request.source.displayPath)
+            endpoint("Create on", request.destination, request.targetPath)
+            if let issue = review.issue {
+                Label(issue, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            } else {
+                Text("Whisk stops if the destination already exists.").foregroundStyle(.secondary)
+            }
+            if request.source.remote || request.destination.remote {
+                Text("Whisk checks remote paths after you click Copy. It may install or update ~/.local/bin/whisk on the SSH host.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            if !request.exclusions.isEmpty {
+                Text("Exclude " + request.exclusions.joined(separator: ", "))
+            }
+            if request.unsafeLinks {
+                Label("Preserved symlinks may point outside the copy.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .textSelection(.enabled)
+    }
+
+    private func endpoint(_ title: String, _ location: Location, _ path: String) -> some View {
+        let machine = location.remote ? location.host + (location.absolute ? " · Absolute" : " · Home") : "This Mac"
+        return VStack(alignment: .leading, spacing: 5) {
+            Label(title + " " + machine, systemImage: location.remote ? "terminal" : "laptopcomputer")
+                .font(.headline)
+            Text(verbatim: path).font(.system(.body, design: .monospaced))
+        }
     }
 }
 
@@ -167,9 +245,19 @@ struct LocationPane: View {
             Spacer(minLength: 0)
             if location.remote {
                 TextField("SSH host or user@host", text: $location.host).accessibilityLabel(title + " SSH host")
-                TextField("Remote path", text: $location.path).accessibilityLabel(title + " path")
-                Text(isSource ? "Relative paths start in the remote home folder." : "End with / to copy into an existing folder.")
-                    .font(.callout).foregroundStyle(.secondary)
+                Picker("Remote path", selection: $location.absolute) {
+                    Text("Home (~/)").tag(false)
+                    Text("Absolute (/)").tag(true)
+                }.labelsHidden().pickerStyle(.segmented).accessibilityLabel(title + " path base")
+                TextField(location.absolute ? "/path/to/folder" : "Path in remote home", text: $location.path)
+                    .accessibilityLabel(title + " path")
+                if let issue = location.pathIssue(isSource: isSource) {
+                    Text(issue).font(.callout).foregroundStyle(.orange)
+                } else {
+                    Text(isSource ? (location.absolute ? "Starts at the remote filesystem root." : "Starts in the SSH account’s home folder.") :
+                            "End with / to copy into an existing folder.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
             } else {
                 Image(nsImage: location.path.isEmpty ? NSWorkspace.shared.icon(for: .folder) :
                         NSWorkspace.shared.icon(forFile: (location.path as NSString).expandingTildeInPath))
@@ -215,10 +303,14 @@ struct UpdateSettings: View {
             WhiskBadge(size: 94)
             Text("Whisk " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""))
                 .font(.headline)
+            if Bundle.main.bundleIdentifier?.hasSuffix(".dev") == true {
+                Text("Preview build · Updates check public releases only.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             Toggle("Automatically check for updates", isOn: $automatic)
                 .onChange(of: automatic) { updates.automaticallyChecksForUpdates = $0 }
             Button("Check for Updates…") { updates.checkForUpdates() }.disabled(!available)
-            Link("View the guide", destination: URL(string: "https://github.com/shreeve/whisk#readme")!)
+            Link("View the guide", destination: URL(string: "https://shreeve.github.io/whisk/")!)
         }.padding(22)
         .onReceive(updates.publisher(for: \.canCheckForUpdates)) { available = $0 }
         .onReceive(updates.publisher(for: \.automaticallyChecksForUpdates)) { automatic = $0 }
