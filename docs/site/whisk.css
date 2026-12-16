@@ -1,0 +1,233 @@
+@font-face {
+  font-family: Inter;
+  src: url(inter.woff2) format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+:root {
+  color-scheme: light;
+  --page: #fff;
+  --ink: #0c1936;
+  --body: #405271;
+  --secondary: #536681;
+  --link: #055def;
+  --end: #009bfc;
+  --line: #dbe4f1;
+  --glass: #ffffffdc;
+  --mist: #f5f9ff;
+  --switch: #e5eefbbf;
+  --selected: white;
+  --border: #263d6b22;
+  --ambient: 0 10px 32px -10px #1b458723, 0 2px 5px #17449109;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+:root[data-theme=dark] {
+  color-scheme: dark;
+  --page: #070e1d;
+  --ink: #f4f8ff;
+  --body: #bdcde6;
+  --secondary: #9eafcb;
+  --link: #63a9ff;
+  --end: #54daff;
+  --line: #202e46;
+  --glass: #101f38eb;
+  --mist: #0c1629;
+  --switch: #0a152bd9;
+  --selected: #233e64;
+  --border: #accaff30;
+  --ambient: 0 12px 32px -12px #0004, 0 1px 4px #0002;
+}
+html {
+  background: var(--page);
+  color: var(--ink);
+  font: 16px/1.5 Inter, system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -webkit-text-size-adjust: 100%;
+  scroll-behavior: smooth;
+}
+.shell { width: min(1140px, 90%); margin-inline: auto }
+#fallback { padding-block: 10vh; animation: wait 1.5s step-end }
+#fallback a, details a { color: var(--link); text-decoration: underline }
+@keyframes wait { from {opacity:0} to {opacity:1} }
+button, summary { cursor: pointer }
+button, a { -webkit-tap-highlight-color: transparent; transition: background-color .15s, color .15s, box-shadow .15s, transform .15s }
+:focus-visible { outline: 3px solid var(--link); outline-offset: 4px }
+code, pre { font-family: var(--mono) }
+.sky {
+  background:
+    radial-gradient(ellipse at 15% 68%, #c2e0ff88, transparent 45%),
+    radial-gradient(ellipse at 86% 64%, #d4dbff99, transparent 48%),
+    linear-gradient(#f7fbff, #f3f8ff 52%, #e7f3ff 82%, #f9fbff);
+  border-bottom: 1px solid var(--line);
+}
+[data-theme=dark] .sky {
+  background:
+    radial-gradient(ellipse at 14% 69%, #0063ef3b, transparent 43%),
+    radial-gradient(ellipse at 87% 68%, #344ffe38, transparent 47%),
+    linear-gradient(#081020, #091632 67%, #081124);
+}
+header { height: 94px }
+.brand { font-weight: 740; font-size: 27px; letter-spacing: -.055em }
+.brand img { width: 63px; margin: 0 8px 0 -3px }
+nav, footer { font-size: 15px; font-weight: 540; letter-spacing: -.018em; color: var(--body) }
+nav { gap: 34px }
+nav a:hover, footer a:not(.brand):hover, summary:hover { color: var(--link) }
+.separator { width: 1px; height: 20px; background: var(--border); margin-inline: -8px }
+.theme {
+  width: 42px; height: 42px; border-radius: 50%; background: var(--glass);
+  color: var(--ink); border: 1px solid var(--border); box-shadow: 0 2px 4px #10276008;
+}
+[data-theme=dark] .moon, [data-theme=light] .sun { display: none }
+.hero { padding: clamp(32px, 4vw, 72px) 0 64px }
+h1, h2, h3 { text-wrap: balance }
+h1 { font-size: clamp(52px, 6.55vw, 94px); font-weight: 710; letter-spacing: -.06em; line-height: 1.09 }
+h1 span { color: transparent; background: linear-gradient(106deg, var(--link) 8%, var(--end)); background-clip: text; padding-right: .05em }
+.intro {
+  max-width: 690px; margin-top: 22px; color: var(--body);
+  font-size: clamp(18px, 1.55vw, 21px); line-height: 1.52; letter-spacing: -.023em; text-wrap: balance;
+}
+.actions { margin-top: 30px; position: relative; z-index: 1 }
+.action {
+  display: inline-flex; justify-content: center; align-items: center; gap: 10px; padding: 0 23px;
+  height: 52px; font-weight: 610; letter-spacing: -.02em; border-radius: 14px;
+  border: 1px solid var(--border); box-shadow: 0 2px 4px #1b458711; background: var(--glass);
+}
+.primary {
+  color: white; background: linear-gradient(#197fff, #055ae7); border-color: #005de6;
+  box-shadow: inset 0 1px #ffffff40, 0 5px 14px #0063f535, 0 1px 3px #003fa924;
+}
+.action:hover, .theme:hover { transform: translateY(-2px); box-shadow: var(--ambient) }
+.primary:hover { box-shadow: 0 6px 20px #0063f557 }
+.action:active, .theme:active { transform: translateY(0) }
+.flight { width: min(1190px, 97%); margin-top: -13px }
+.flight img { pointer-events: none; user-select: none }
+.demo { margin-top: max(-131px, -10.7vw); width: min(476px, 93%) }
+.modes, .selector {
+  border-radius: 13px; background: var(--switch); padding: 4px;
+  border: 1px solid var(--border); color: var(--body); font-size: 14px; font-weight: 550;
+}
+.modes button, .selector button { border-radius: 9px; min-height: 35px; letter-spacing: -.012em }
+.modes button { width: 101px }
+.selector { width: 100% }
+.selector button { flex: 1 }
+.chart .selector button:last-child { flex: 1.2 }
+[aria-pressed=true] { background: var(--selected); box-shadow: 0 1px 5px #14356721, 0 1px 2px #14356711; color: var(--link) }
+[aria-pressed=false]:hover { color: var(--link) }
+.command {
+  margin-top: 14px; background: var(--glass); border: 1px solid var(--border); border-radius: 16px;
+  padding: 12px 13px 12px 22px; box-shadow: var(--ambient);
+}
+.prompt, .command code { font: 500 17px/1.6 var(--mono); letter-spacing: -.025em; white-space: pre }
+.prompt, .copy { color: var(--secondary) }
+.command code span, .file-tree svg { color: var(--link) }
+.copy { width: 36px; height: 36px; border-radius: 8px }
+.copy:hover { color: var(--link); background: var(--switch) }
+.copy span:not(:empty) {
+  position: absolute; right: 0; bottom: 110%; font: 550 13px/1.5 Inter, sans-serif;
+  padding: 4px 9px; border-radius: 7px; color: var(--page); background: var(--ink); white-space: nowrap;
+}
+.result { font-size: 14px; letter-spacing: -.01em; margin-top: 14px; color: var(--secondary) }
+.result strong, .file-tree strong { font-weight: 590; color: var(--body) }
+
+/* The examples keep their footprint when switching commands and measurements. */
+.split { display: grid; grid-template-columns: .92fr 1.08fr; gap: 9%; align-items: center; padding-block: clamp(68px, 8vw, 120px) }
+.kicker { color: var(--link); font-size: 16px; font-weight: 640; letter-spacing: -.02em; margin-bottom: 14px }
+h2 { font-size: clamp(38px, 4vw, 58px); line-height: 1.05; letter-spacing: -.058em; font-weight: 680 }
+.lede { margin-top: 20px; font-size: 18px; letter-spacing: -.017em; line-height: 1.62; color: var(--body) }
+.text-link { color: var(--link); margin-top: 26px; font-weight: 570; display: inline-flex; align-items: center; gap: 8px; letter-spacing: -.02em }
+.text-link:hover { text-decoration: underline; text-underline-offset: .25em }
+.layout, .chart { border-radius: 24px; border: 1px solid var(--line); padding: clamp(24px, 3vw, 40px); background: var(--mist) }
+h3 { font-size: 23px; font-weight: 635; line-height: 1.27; letter-spacing: -.037em }
+.fine, details p { color: var(--secondary); font-size: 15px; line-height: 1.55; margin-top: 9px; letter-spacing: -.009em }
+.paths, .figures { margin-top: 25px }
+.paths .command { box-shadow: none; padding-block: 8px }
+.paths .fine { min-height: 3.1em }
+.file-tree { margin: 21px 0 16px 21px; font: 15px/1.8 var(--mono); color: var(--secondary) }
+.branch { padding: 3px 0 0 10px }
+.branch span { display: block; position: relative; padding-left: 26px }
+.branch span::before { content: ''; position: absolute; left: 0; top: -50%; width: 16px; height: 100%; border: solid var(--border); border-width: 0 0 1px 1px }
+.branch span:first-child::before { top: -5px; height: calc(50% + 5px) }
+.bench { background: var(--mist); border-block: 1px solid var(--line) }
+.explanations { display: grid }
+.explanations .lede { grid-area: 1 / 1 }
+.explanations [aria-hidden=true] { visibility: hidden }
+.chart { background: var(--page); box-shadow: var(--ambient) }
+.bars { min-height: 157px; display: grid; align-content: center; gap: 16px; margin-block: 15px 20px }
+.bar-row { font-size: 14px; font-weight: 500; letter-spacing: -.01em; font-variant-numeric: tabular-nums }
+.bar-row strong { font-weight: 640 }
+.track { height: 10px; overflow: hidden; border-radius: 9px; margin-top: 8px; background: var(--switch) }
+.bar { height: 100%; border-radius: inherit; background: linear-gradient(90deg,#0068fe,#27c3ff) }
+.bar-row:first-child .bar { background: #97aaca }
+.figures .fine:last-child { font-size: 14px; min-height: 6.2em }
+.terminal { background: #0a1830; border: 1px solid #213453; color: #f1f7ff; border-radius: 19px; padding: 14px 20px 24px 26px; box-shadow: var(--ambient); margin-bottom: 25px }
+.terminal > div { font-size: 14px; font-weight: 540; color: #a7bfdf; margin-bottom: 14px }
+.terminal .copy { color: inherit }
+.terminal .copy:hover { background: #203458 }
+pre { font-size: clamp(12px, 1.15vw, 15px); line-height: 1.85; white-space: pre-wrap; overflow-wrap: anywhere }
+details { border-bottom: 1px solid var(--line); padding: 18px 0 }
+summary { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-weight: 550; letter-spacing: -.02em; list-style: none }
+summary::-webkit-details-marker { display: none }
+summary::after { content: '+'; color: var(--secondary); font-size: 22px; font-weight: 400; line-height: 1 }
+details[open] summary::after { content: '−' }
+footer { border-top: 1px solid var(--line); padding-block: 30px }
+footer .brand { color: var(--ink); font-size: 22px }
+footer img { max-width: 50px }
+
+@media (max-width: 960px) {
+  .split { gap: 5% }
+  .demo { margin-top: -8vw }
+  .prompt, .command code { font-size: 15px }
+  .lede { font-size: 17px }
+  .terminal { padding-inline: 15px }
+  .selector { font-size: 13px }
+}
+@media (max-width: 800px) {
+  .split { grid-template-columns: 100%; gap: 36px; max-width: 590px }
+  header { height: 80px }
+  nav { gap: 24px }
+  .desktop { display: none }
+  .intro { max-width: 595px }
+  .hero { padding-block: 46px 56px }
+  .flight { margin-top: 6px }
+  .demo { margin-top: -4vw }
+  .layout, .chart { padding: 30px }
+  .terminal { padding-inline: 22px }
+  pre { font-size: 14px }
+}
+@media (max-width: 640px) {
+  .brand { font-size: 23px }
+  .brand img { width: 49px; margin-right: 5px }
+  .theme { width: 38px; height: 38px }
+  .hero { padding-block: 32px 44px }
+  h1 { font-size: clamp(46px, 13.7vw, 72px); line-height: 1.02 }
+  h1 span { display: block }
+  .intro { font-size: 17px; max-width: 440px; margin-top: 20px; text-wrap: pretty }
+  .actions { margin-top: 24px; gap: 9px }
+  .action { height: 47px; padding-inline: 16px; gap: 7px; font-size: 15px; border-radius: 12px }
+  .flight { margin-top: 14px; width: 99% }
+  .demo { margin-top: 9px; width: min(91%, 438px) }
+  .command { padding: 9px 8px 9px 14px; border-radius: 13px; gap: 6px }
+  .command code, .prompt { font-size: clamp(12px, 3.65vw, 16px) }
+  .result { font-size: 13px }
+  .modes button { width: 88px; min-height: 36px }
+  .selector button { min-height: 37px }
+  .split { padding-block: 58px }
+  .layout, .chart { padding: 22px 18px }
+  .paths .command { padding-left: 10px }
+  .terminal { padding-inline: 15px }
+  pre { font-size: clamp(12px, 3.1vw, 14px) }
+  .file-tree { margin-left: 10px }
+  footer { padding: 20px 0 40px; font-size: 14px; gap: 12px }
+  footer > div { gap: 16px }
+}
+@media (max-width: 375px) {
+  .action { padding-inline: 11px; font-size: 14px }
+  .intro { font-size: 16px }
+  .selector { font-size: 12px }
+  .chart .selector button:last-child { flex: 1.3 }
+  .layout, .chart { padding-inline: 12px }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto }
+  button, a { transition: none }
+}

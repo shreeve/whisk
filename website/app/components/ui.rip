@@ -1,0 +1,61 @@
+export Icon = component extends svg
+  @name: string
+  render
+    svg
+      viewBox: '0 0 24 24'
+      fill: 'none'
+      stroke: 'currentColor'
+      stroke-width: 1.8
+      stroke-linecap: 'round'
+      stroke-linejoin: 'round'
+      aria-hidden: 'true'
+      switch name
+        when 'moon'
+          path d: 'M20.5 15a9 9 0 0 1-11.4-11.4A9 9 0 1 0 20.5 15Z'
+        when 'sun'
+          circle cx: 12, cy: 12, r: 4
+          path d: 'M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M20 4l-2 2M6 18l-2 2'
+        when 'down'
+          path d: 'M12 3v15m-6-6 6 6 6-6'
+        when 'arrow'
+          path d: 'M3 12h17m-6-6 6 6-6 6'
+        when 'out'
+          path d: 'M5 19 19 5M6 5h13v13'
+        when 'copy'
+          rect x: 8, y: 8, width: 13, height: 13, rx: 3
+          path d: 'M15 4Q15 2 12 2H5Q2 2 2 5V12Q2 15 5 15'
+        when 'check'
+          path d: 'm4 12 5 5L20 6'
+        when 'mac'
+          rect x: 2, y: 4, width: 20, height: 14, rx: 2
+          path d: 'M8 21h8m-4-3v3'
+        when 'push'
+          path d: 'M12 16V3m-5 5 5-5 5 5M3 14v5q0 2 2 2h14q2 0 2-2v-5'
+        when 'pull'
+          path d: 'M12 3v13m-5-5 5 5 5-5M3 14v5q0 2 2 2h14q2 0 2-2v-5'
+        when 'folder'
+          path d: 'M2 7V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7ZM2 9h20'
+        when 'github'
+          path fill: 'currentColor', stroke: 'none', d: 'M12 .8a11.5 11.5 0 0 0-3.64 22.4c.57.1.78-.25.78-.55v-2.14c-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.72.08-.7.08-.7 1.16.08 1.76 1.18 1.76 1.18 1.03 1.75 2.69 1.25 3.35.95.1-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .96-.31 3.16 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.16-1.18 3.16-1.18.62 1.58.23 2.75.11 3.04.73.8 1.18 1.83 1.18 3.08 0 4.42-2.7 5.4-5.26 5.69.41.36.78 1.06.78 2.14v3.15c0 .3.21.66.79.55A11.5 11.5 0 0 0 12 .8Z'
+
+export Copy = component
+  @value: string
+  @label: string
+  status := ''
+  handle := 0
+
+  copy: ->
+    clearTimeout(handle)
+    try
+      navigator.clipboard.writeText!(value)
+      status = 'Copied'
+    catch
+      status = 'Select the command to copy'
+    handle = window.setTimeout((-> status = ''), 1800)
+
+  beforeUnmount: -> clearTimeout(handle)
+
+  render
+    button class: 'copy grid place-items-center relative shrink-0', type: 'button', title: label, aria-label: label, @click: copy
+      Icon name: (if status is 'Copied' then 'check' else 'copy'), class: 'size-[18px]'
+      span role: 'status', status

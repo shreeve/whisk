@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Whisk — Fast file transfers for macOS and Linux</title>
+  <meta name="description" content="Copy files and folders locally or over SSH with one command. Whisk reads in parallel, streams in order, and never replaces an existing destination.">
+  <link rel="canonical" href="https://shreeve.github.io/whisk/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Whisk — Big folders. Light work.">
+  <meta property="og:description" content="Fast file transfers for macOS and Linux. One command for local copies, SSH uploads, and downloads.">
+  <meta property="og:url" content="https://shreeve.github.io/whisk/">
+  <meta property="og:image" content="https://shreeve.github.io/whisk/assets/social-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="Whisk. Fast file transfers.">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#f7fbff">
+  <link rel="icon" type="image/png" href="assets/whisk.png">
+  <link rel="preload" as="font" href="site/inter.woff2" type="font/woff2" crossorigin>
+  <link rel="preload" as="image" href="site/flight.webp">
+  <script>
+    const preference = matchMedia('(prefers-color-scheme: dark)')
+    function applyTheme(choice) {
+      const mode = choice || (preference.matches ? 'dark' : 'light')
+      document.documentElement.dataset.theme = mode
+      document.querySelector('meta[name=theme-color]').content = mode === 'dark' ? '#081020' : '#f7fbff'
+    }
+    let saved
+    try { saved = localStorage.getItem('whisk.appearance') } catch {}
+    applyTheme(saved)
+    preference.addEventListener('change', () => { if (!saved) applyTheme() })
+    window.toggleWhiskTheme = () => {
+      saved = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'
+      applyTheme(saved)
+      try { localStorage.setItem('whisk.appearance', saved) } catch {}
+    }
+  </script>
+  <link rel="stylesheet" href="site/whisk.css">
+  <script src="site/tailwind.min.js"></script>
+</head>
+<body>
+  <div id="app"></div>
+  <div id="fallback" class="shell">
+    <img src="site/mark.webp" width="90" alt="">
+    <h1>Whisk</h1>
+    <p>Copy files and folders locally or over SSH on macOS and Linux.</p>
+    <a href="https://github.com/shreeve/whisk#readme">Get Whisk on GitHub →</a>
+  </div>
+  <script type="module">
+    import { bootApp } from './site/rip.min.js'
+    const base = location.pathname.startsWith('/whisk/') ? '/whisk' : ''
+    await bootApp({ url: new URL('site/bundle.json', document.baseURI).href, base })
+    document.getElementById('fallback').remove()
+    if (location.hash) {
+      await document.fonts.ready
+      requestAnimationFrame(() => document.getElementById(location.hash.slice(1))?.scrollIntoView({behavior:'instant'}))
+    }
+  </script>
+</body>
+</html>
