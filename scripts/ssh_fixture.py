@@ -47,7 +47,7 @@ MaxSessions {sessions}
 ForceCommand {root}/run
 ''')
     (root / 'known').write_text('testhost ' + (root / 'host.pub').read_text())
-    (root / 'config').write_text(f'''Host loop
+    (root / 'config').write_text(f'''Host loop 127.0.0.1
     HostName 127.0.0.1
     Port {port}
     HostKeyAlias testhost
@@ -79,13 +79,15 @@ ForceCommand {root}/run
             process.wait(timeout=5)
 
 
-def run(root, src, dst, width='auto', ok=True, compression='no', port=None, expect=None):
+def run(root, src, dst, width='auto', ok=True, compression='no', port=None, expect=None, transport='ssh'):
     env = dict(os.environ, PATH=f'{root}:' + os.environ['PATH'], WHISK_SSH_CHANNELS=str(width),
-               TEST_COMPRESSION=compression, TEST_PORT=str(port or ''))
+               WHISK_TRANSPORT=transport, TEST_COMPRESSION=compression, TEST_PORT=str(port or ''))
     args = [BIN, '-v', src, dst]
     result = sp.run(args, stdin=sp.DEVNULL, capture_output=True, cwd=root, env=env, timeout=45)
     log = result.stderr.decode(errors='replace')
     assert (result.returncode == 0) == ok and not result.stdout, (args, result.returncode, log)
-    if ok and width != 'auto':
+    if ok and transport == 'direct':
+        assert 'over direct TLS 1.3' in log, log
+    elif ok and width != 'auto':
         assert f'over {expect or width} SSH channel' in log, log
     return log

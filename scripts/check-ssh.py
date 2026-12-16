@@ -73,6 +73,21 @@ def check(root):
     assert not (root / 'zero').stat().st_size
     print('PASS  directories, destination slashes, shell characters, metadata, links and empty files', flush=True)
 
+    # Require the direct transport so SSH fallback cannot mask a broken TLS path.
+    run(root, 'local', '127.0.0.1:tls', transport='direct')
+    check_tree(fixture, home / 'tls')
+    run(root, '127.0.0.1:tls', 'received', transport='direct')
+    check_tree(fixture, root / 'received')
+    run(root, 'local/.hidden', '127.0.0.1:empty-tls', transport='direct')
+    run(root, '127.0.0.1:empty-tls', 'zero-tls', transport='direct')
+    assert (root / 'zero-tls').stat().st_size == 0
+    run(root, 'local/file', '127.0.0.1:tls', ok=False, transport='direct')
+    run(root, '127.0.0.1:tls', 'received', ok=False, transport='direct')
+    log = run(root, 'local/file', '127.0.0.1:auto', transport='auto')
+    assert 'SSH channel' in log
+    assert filecmp.cmp(fixture / 'file', home / 'auto', shallow=False)
+    print('PASS  direct TLS trees, empty files, conflicts and automatic SSH selection', flush=True)
+
     for src, dst in [('local/file', 'loop:copy1'), ('loop:copy1', 'backcopy1'),
                      ('local/file', 'loop:missing/out'), ('loop:copy1', 'missing/out'),
                      ('local/file/', 'loop:nope'), ('loop:copy1/', 'nope'),
@@ -92,6 +107,11 @@ def check(root):
             run(root, 'loop:' + src, 'nope', width, ok=False)
             assert not (home / 'nope').exists() and not (root / 'nope').exists()
             clean(root)
+    for src in ('bad', 'pipe'):
+        run(root, src, '127.0.0.1:nope', ok=False, transport='direct')
+        run(root, '127.0.0.1:' + src, 'nope', ok=False, transport='direct')
+        assert not (home / 'nope').exists() and not (root / 'nope').exists()
+        clean(root)
     print('PASS  conflicts, missing paths, invalid links, special files and cleanup', flush=True)
 
     helper.unlink()

@@ -1,6 +1,6 @@
 # How Whisk moves data
 
-`whisk SOURCE DESTINATION` copies files and directories locally or over SSH. One remote operand selects a push or pull. Two remote operands are recognized and rejected before either machine is contacted. Direct networking, route selection and three-machine transfers remain planned.
+`whisk SOURCE DESTINATION` copies files and directories locally or over SSH. One remote operand selects a push or pull. Two remote operands are recognized and rejected before either machine is contacted. SSH controls remote transfers. File data can travel over SSH or direct TLS. Automatic interface selection and three-machine transfers remain planned.
 
 ## Local pipeline
 
@@ -82,7 +82,7 @@ The [SSH controller](../src/ssh/mod.rs) invokes the system OpenSSH client. Use `
 3. Send exactly the binary length over SSH into a private temporary file in the install directory. Check its length and run its protocol probe before renaming it into place. Keep an existing helper on installation failure and refuse to replace symlinks or unrelated commands. Leave a successful installation available for future transfers.
 4. Start that same executable by absolute path. Use length-prefixed path bytes on the control stream. Shell expansions, including a literal tilde in a remote path, are never performed. The source sends its basename and the receiver shares the staging name so traversal can stop if it encounters its own output.
 
-### One login, one ordered archive
+### SSH data path
 
 Whisk borrows Transfer's OpenSSH connection sharing and large-file striping. Transfer issues concurrent SFTP operations at file offsets. Whisk can spread **one** tar/PAX stream across channels while retaining its existing ordered decoder. Multiple channel windows can keep more data in flight on a high-latency path. They still share a TCP connection and SSH encryption.
 
@@ -92,12 +92,24 @@ Whisk borrows Transfer's OpenSSH connection sharing and large-file striping. Tra
 - The [wire format](../src/ssh/wire.rs) assigns successive frames of up to 256 KiB to channels in rotation. The decoder reads in the same order. A zero-length frame ends each channel. A truncated frame, missing end marker or count mismatch aborts the transfer. After payload begins there is no silent retry or channel change.
 - OpenSSH handles optional transport compression according to the host's configuration. Whisk adds no compression of its own. Keep the default simple and measure before enabling compression for a particular link.
 
+### Direct TLS data path
+
+The [direct transport](../src/ssh/direct.rs) uses SSH for startup, authentication, source and destination instructions, count verification, commit and acknowledgment. Only the ordered archive crosses a separate TCP connection. Protocol version 2 replaces an older helper during setup.
+
+1. In `auto` mode, directories and regular files of at least 8 MiB qualify on IPv4 link-local SSH connections. An explicit SSH channel count selects the SSH data path in auto mode. Set `WHISK_TRANSPORT=ssh` to keep all data on SSH. Set `WHISK_TRANSPORT=direct` to require TLS and allow private or loopback IPv4 addresses as well.
+2. The remote helper binds one temporary listener on the server IP from `SSH_CONNECTION`. It sends the chosen port, address and a fresh self-signed certificate over SSH. The client checks the target address against the supplied hostname or literal IP. SSH-only aliases that cannot be independently resolved can still use the SSH data path.
+3. The client connects for both push and pull. Rustls uses TLS 1.3 with AES-128-GCM and the certificate supplied by SSH as its only trust anchor. The client sends its [TLS exporter channel binding](https://www.rfc-editor.org/rfc/rfc9266#section-2) through SSH. The server checks the same binding and acknowledges it over SSH before either side streams any data. An unexpected connection cannot authorize a transfer. The private key remains in memory.
+4. The listener closes after setup. Connection and handshake attempts have bounded timeouts. Auto mode can fall back to SSH during setup. Once data begins, any interruption aborts the copy. A stalled data socket has a 120-second I/O timeout.
+5. A network reader decrypts into eight reusable 256 KiB blocks while the existing receiver processes files. The receiver requires the tar terminator, authenticated TLS closure and matching source counts over SSH. Publication follows the same rules for both paths.
+
+The [hardware results](benchmarks.md#direct-tls-versus-ssh-over-thunderbolt) use the bridge address explicitly. This phase does not discover a separate cable when SSH uses Wi-Fi.
+
 ## Choose the data path separately
 
 The **control plane** carries setup, route negotiation, progress, errors, cancellation, and completion. The **data plane** carries file contents between source and destination. They can share an SSH connection while remaining separate in the implementation.
 
 - **Local copy.** Connect the sender and receiver with a bounded in-process stream.
-- **Push or pull.** Use one encrypted SSH connection with one or more channels today. In a future version, keep SSH for control and send data over a faster authenticated, encrypted direct connection when available. SSH remains a candidate when direct paths are unavailable.
+- **Push or pull.** Keep SSH for control. Use either the direct TLS stream or one or more channels on the authenticated SSH connection.
 - **Remote to remote.** B exchanges reachable addresses and short-lived session credentials with A and C over their respective SSH sessions. Either endpoint may initiate the connection. Authenticate both peers and encrypt the stream before sending file contents. File data always flows from A to C.
 
 SSH access from B to both hosts does not guarantee a network route between them. If neither endpoint can reach the other, report the failed route and stop. Never silently relay a remote-to-remote copy through B. Show the selected route to the user.

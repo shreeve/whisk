@@ -1,6 +1,8 @@
 //! SSH authenticates and starts Whisk. Only the fixed bootstrap command is
-//! interpreted by a shell. Paths, control messages and data use the pipes.
+//! interpreted by a shell. Paths and control stay on SSH with either data path.
 mod channels;
+mod direct;
+use direct::Mode;
 mod wire;
 
 use super::*;
@@ -45,9 +47,9 @@ fn bootstrap(session: &mut Session) -> io::Result<()> {
         }
         hello = line(session)?;
     }
-    if hello != "WHISK-1\n" {
+    if hello != "WHISK-2\n" {
         return Err(io::Error::other(
-            "SSH setup failed: expected WHISK-1 (check SSH access and remote shell output)",
+            "SSH setup failed: expected WHISK-2 (check SSH access and remote shell output)",
         ));
     }
     Ok(())
@@ -58,13 +60,19 @@ fn large(source: &Path) -> io::Result<bool> {
     Ok(meta.is_dir() || meta.len() >= 8 * MIB as u64)
 }
 
-fn report(target: PathBuf, entries: u64, bytes: u64, stream_bytes: u64, channels: usize) -> Report {
+fn report(
+    target: PathBuf,
+    entries: u64,
+    bytes: u64,
+    stream_bytes: u64,
+    transport: Transport,
+) -> Report {
     Report {
         target,
         entries,
         bytes,
         stream_bytes,
-        channels,
+        transport,
         peak: 0,
         capacity: 0,
         sender_wait: Duration::ZERO,
@@ -123,6 +131,11 @@ fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Re
         Some(n) => n > 1,
         None => !push || large(&src)?,
     };
+    let mut mode = Mode::configured()?;
+    if mode == Mode::Auto && (!multi || requested.is_some()) {
+        mode = Mode::Ssh;
+    }
+    let multi = multi && mode != Mode::Direct;
     let (login, mut ssh) = Login::open(host, multi)?;
     bootstrap(&mut ssh)?;
     let start = Instant::now();
@@ -130,6 +143,7 @@ fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Re
         u8::from(push),
         u8::from(multi),
         u8::from(requested.is_some()),
+        mode as u8,
     ])?;
     if push {
         wire::path(&mut ssh, dst.as_os_str())?;
@@ -145,8 +159,16 @@ fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Re
         return Err(io::Error::other("unexpected source basename from peer"));
     }
     let socket = wire::get_path(&mut ssh)?;
-    let parallel = !socket.as_os_str().is_empty()
-        && (requested.is_some() || start.elapsed() >= Duration::from_millis(8));
+    let setup_time = start.elapsed();
+    let pipe = direct::client(&mut ssh, mode, host)?;
+    if mode == Mode::Direct && pipe.is_none() {
+        return Err(io::Error::other(
+            "direct TLS connection unavailable or not authenticated",
+        ));
+    }
+    let parallel = pipe.is_none()
+        && !socket.as_os_str().is_empty()
+        && (requested.is_some() || setup_time >= Duration::from_millis(8));
     let mut extra = if parallel {
         login
             .join(&socket, push, requested.unwrap_or(4))
@@ -157,10 +179,19 @@ fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Re
     } else {
         Vec::new()
     };
-    let width = extra.len() + 1;
+    let width = if pipe.is_some() { 0 } else { extra.len() + 1 };
+    // Width zero is reserved for the authenticated direct connection.
+    let transport = if width == 0 {
+        Transport::Direct
+    } else {
+        Transport::Ssh(width)
+    };
     ssh.write_all(&[width as u8])?;
     if push {
-        let sent = wire::transmit(&src, &name, &mut ssh, &mut extra, progress)?;
+        let sent = match pipe {
+            Some(data) => data.transmit(&src, &name, &mut ssh, progress)?,
+            None => wire::transmit(&src, &name, &mut ssh, &mut extra, progress)?,
+        };
         for lane in extra {
             lane.finish()?;
         }
@@ -186,12 +217,15 @@ fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Re
         } else {
             dst.clone()
         };
-        Ok(report(target, sent.entries, bytes, sent.bytes, width))
+        Ok(report(target, sent.entries, bytes, sent.bytes, transport))
     } else {
         let target = target_path(dst, name.as_os_str())?;
         let stage = staging(&target)?;
         wire::path(&mut ssh, stage.path().file_name().unwrap())?;
-        let (received, bytes) = wire::prepare(&mut ssh, &mut extra, stage.path(), progress)?;
+        let (received, bytes) = match pipe {
+            Some(data) => data.prepare(stage.path(), &mut ssh, progress)?,
+            None => wire::prepare(&mut ssh, &mut extra, stage.path(), progress)?,
+        };
         for lane in extra {
             lane.finish()?;
         }
@@ -202,7 +236,7 @@ fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Re
             received.entries,
             received.bytes,
             bytes,
-            width,
+            transport,
         ))
     }
 }
@@ -210,7 +244,7 @@ fn transfer(plan: &Plan, host: &str, progress: impl FnMut(u64)) -> io::Result<Re
 pub fn helper(mode: &OsStr) -> io::Result<()> {
     match mode.to_str() {
         Some("--whisk-protocol") => {
-            println!("WHISK-1");
+            println!("WHISK-2");
             Ok(())
         }
         Some("--whisk-peer") => peer(io::stdin().lock(), io::stdout().lock()),
@@ -224,38 +258,50 @@ fn ready(
     input: &mut impl Read,
     name: &OsStr,
     offer: bool,
-) -> io::Result<Vec<std::os::unix::net::UnixStream>> {
+    mode: Mode,
+) -> io::Result<(Option<direct::Pipe>, Vec<std::os::unix::net::UnixStream>)> {
     let listener = if offer { Listener::open().ok() } else { None };
     wire::path(out, name)?;
     let socket = listener.as_ref().map(Listener::path).unwrap_or_default();
     wire::path(out, socket.as_os_str())?;
     out.flush()?;
-    match wire::read::<1>(input)?[0] {
-        1 => Ok(Vec::new()),
+    let pipe = direct::server(input, out, mode, offer)?;
+    let width = wire::read::<1>(input)?[0];
+    if pipe.is_some() != (width == 0) {
+        return Err(io::Error::other("transport disagreement"));
+    }
+    let extra = match width {
+        0 | 1 => Ok(Vec::new()),
         width @ 2..=MAX_WIDTH => listener
             .ok_or_else(|| io::Error::other("channels unavailable"))?
             .accept(width),
         _ => Err(io::Error::other("invalid SSH channel count")),
-    }
+    }?;
+    Ok((pipe, extra))
 }
 
 fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
-    out.write_all(b"WHISK-1\n")?;
+    out.write_all(b"WHISK-2\n")?;
     out.flush()?;
-    let [push, multi, force] = wire::read(&mut input)?;
+    let [push, multi, force, transport] = wire::read(&mut input)?;
+    let mode = Mode::parse(transport)?;
     let path = wire::get_path(&mut input)?;
     match push {
         1 => {
             let basename = wire::get_path(&mut input)?;
             let target = target_path(&path, basename.as_os_str())?;
             let stage = staging(&target)?;
-            let mut extra = ready(
+            let (pipe, mut extra) = ready(
                 &mut out,
                 &mut input,
                 stage.path().file_name().unwrap(),
                 multi == 1,
+                mode,
             )?;
-            let (received, bytes) = wire::prepare(&mut input, &mut extra, stage.path(), |_| {})?;
+            let (received, bytes) = match pipe {
+                Some(data) => data.prepare(stage.path(), &mut input, |_| {})?,
+                None => wire::prepare(&mut input, &mut extra, stage.path(), |_| {})?,
+            };
             drop(extra);
             out.write_all(b"PREP")?;
             wire::counts(&mut out, received.entries, bytes)?;
@@ -272,14 +318,18 @@ fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
         }
         0 => {
             let source = source_path(&path)?;
-            let mut extra = ready(
+            let (pipe, mut extra) = ready(
                 &mut out,
                 &mut input,
                 source.file_name().unwrap_or_default(),
                 multi == 1 && (force == 1 || large(&source)?),
+                mode,
             )?;
             let stage = wire::get_path(&mut input)?;
-            wire::transmit(&source, &stage, &mut out, &mut extra, |_| {})?;
+            match pipe {
+                Some(data) => data.transmit(&source, &stage, &mut out, |_| {})?,
+                None => wire::transmit(&source, &stage, &mut out, &mut extra, |_| {})?,
+            };
             Ok(())
         }
         _ => Err(io::Error::other("unknown SSH operation")),
@@ -296,7 +346,7 @@ mod tests {
         let src = tmp.path().join("input");
         let dst = tmp.path().join("output");
         fs::write(&src, b"sample").unwrap();
-        let mut request = vec![1, 0, 0];
+        let mut request = vec![1, 0, 0, 0];
         wire::path(&mut request, dst.as_os_str()).unwrap();
         wire::path(&mut request, OsStr::new("input")).unwrap();
         request.push(1);

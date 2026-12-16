@@ -21,6 +21,8 @@ Run `python3 -B scripts/check-ssh.py` after building the release binary. The [te
 
 The [integration suite](../scripts/check-ssh.py) checks installation in both directions, helper reuse, upgrades, alias resolution, host-key rejection, file and directory contents, links, metadata, unusual names, conflict handling, invalid members and fallback under a session limit. Rust protocol tests inject short reads, truncated channels and count mismatches. The [benchmark matrix](benchmarks.md#ssh-performance) covers compression, latency, channel counts and a bandwidth limit.
 
+The same suite forces direct TLS on loopback and checks the selected transport. Rust tests reject a substituted certificate, an unexpected IP address, a mismatched session binding, and a complete archive missing TLS closure. Check `-v` for the transport and validate the network interface separately on hardware.
+
 If a push loses its final acknowledgment, inspect the requested target before retrying. The remote receiver may already have published it. A pull waits for a clean remote exit before publishing locally.
 
 ## Verify a compressed benchmark archive

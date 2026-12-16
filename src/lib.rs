@@ -24,13 +24,20 @@ const BLOCKS: usize = 16;
 const WRITERS: usize = 4;
 const MIB: usize = 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Local,
+    Ssh(usize),
+    Direct,
+}
+
 #[derive(Debug)]
 pub struct Report {
     pub target: PathBuf,
     pub entries: u64,
     pub bytes: u64,
     pub stream_bytes: u64,
-    pub channels: usize,
+    pub transport: Transport,
     pub peak: usize,
     pub capacity: usize,
     pub sender_wait: Duration,
@@ -205,7 +212,7 @@ fn copy_local(
         entries: sent.entries,
         bytes: received.bytes,
         stream_bytes: sent.bytes,
-        channels: 0,
+        transport: Transport::Local,
         peak,
         capacity: blocks,
         sender_wait,

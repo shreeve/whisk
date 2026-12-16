@@ -2,6 +2,19 @@
 
 GB and MB use powers of 1,000. GiB and MiB use powers of 1,024. Timings are specific to the machine, fixture, cache state, and build.
 
+## Direct TLS versus SSH over Thunderbolt
+
+Two Apple silicon Macs connected by Thunderbolt Bridge copied the same **1 GiB random file**. The table shows medians of five complete CLI runs per direction and transport, using decimal GB/s. The baseline is the phase 5 release build from `737561f`. The phase 6 release build selected direct TLS automatically. Both modes used one SSH login and AES-128-GCM encryption.
+
+| Direction | SSH only | SSH control + direct TLS 1.3 | Speedup |
+| --- | ---: | ---: | ---: |
+| Push | 1.49 GB/s (720 ms) | **2.58 GB/s (416 ms)** | 1.73× |
+| Pull | 1.44 GB/s (747 ms) | **2.23 GB/s (481 ms)** | 1.55× |
+
+[All 20 trials](direct-trials.csv) passed SHA-256 verification. Direct pushes ranged from 2.41 to 2.62 GB/s and pulls from 1.70 to 2.44 GB/s. The runs measure buffered file copies on this pair of Macs. They include login, handshakes, copying, publication and exit. They exclude initial helper installation, checksum verification and durable flushing.
+
+To repeat, target the peer's link-local IPv4 address on the bridge. Check the route and interface byte counters. Use a separate disposable home for each build's helper, warm both installations and alternate which executable runs first each round. Push the fixture to a fresh target, compare SHA-256 remotely, pull it to another fresh target and compare locally. Time each invocation separately and check `-v` for the actual transport. Bridge counters can count outgoing traffic twice, so rates use file bytes. To compare both paths using just the current build, set `WHISK_TRANSPORT=ssh` or `WHISK_TRANSPORT=direct`.
+
 ## SSH performance
 
 ### Thunderbolt Bridge between two Macs

@@ -4,11 +4,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use whisk::plan::Plan;
+use whisk::Transport;
 
 const HELP: &str = "Usage: whisk [OPTIONS] [--] SOURCE DESTINATION
 
 Copy a file or directory into a new target. One end may be [USER@]HOST:PATH.
 SSH uses your normal OpenSSH config and starts ~/.local/bin/whisk on the host.
+WHISK_TRANSPORT=auto|ssh|direct selects the remote data path (default auto).
 A final / on DESTINATION appends the source name.
 The enclosing directory must exist. Existing targets are never replaced.
 
@@ -89,14 +91,16 @@ fn run() -> io::Result<()> {
         eprintln!();
     }
     let report = result?;
-    if verbose && report.capacity == 0 {
-        eprintln!(
-            "whisk: {} archive bytes over {} SSH channel(s)",
-            report.stream_bytes, report.channels
-        );
-    } else if verbose {
-        eprintln!("whisk: {} archive bytes, peak {}/{} blocks, sender waited {:.3}s, receiver waited {:.3}s",
-            report.stream_bytes,report.peak,report.capacity,report.sender_wait.as_secs_f64(),report.receiver_wait.as_secs_f64());
+    if verbose {
+        let bytes = report.stream_bytes;
+        match report.transport {
+            Transport::Direct => eprintln!("whisk: {bytes} archive bytes over direct TLS 1.3 (AES-128-GCM), SSH control"),
+            Transport::Ssh(n) => eprintln!("whisk: {bytes} archive bytes over {n} SSH channel(s)"),
+            Transport::Local => eprintln!(
+                "whisk: {bytes} archive bytes, peak {}/{} blocks, sender waited {:.3}s, receiver waited {:.3}s",
+                report.peak, report.capacity, report.sender_wait.as_secs_f64(), report.receiver_wait.as_secs_f64()
+            ),
+        }
     }
     if !quiet {
         let host = plan

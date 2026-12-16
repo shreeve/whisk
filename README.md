@@ -4,7 +4,7 @@
 
 <h1 align="center">Whisk</h1>
 
-<p align="center">Copy files and directories locally or over SSH.</p>
+<p align="center">Copy files and directories locally or between machines with SSH.</p>
 
 ```sh
 whisk photos backup/
@@ -22,7 +22,7 @@ The parent directory must exist. Whisk refuses to merge or overwrite an existing
 
 ## Try it
 
-Build with Rust and Cargo on macOS or Linux. Whisk is one executable. Local copies require no external tools. Remote copies use the system SSH client.
+Build with Rust, Cargo, a C compiler and CMake on macOS or Linux. Whisk is one executable. Local copies require no external tools. Remote copies use the system SSH client.
 
 ```sh
 cargo build --release --locked --bin whisk
@@ -39,7 +39,7 @@ echo 'hello' > "$demo/photos/note"
 diff -r "$demo/photos" "$demo/backup/photos"
 ```
 
-Use `-q` for errors only or `-v` for paths and local queue or SSH channel statistics. Progress goes to the terminal on stderr. The final summary counts regular file data once per hard-link group. Use `--` before names starting with a dash and `./` before local names like `./a:b`.
+Use `-q` for errors only or `-v` for paths and local queue or remote transport details. Progress goes to the terminal on stderr. The final summary counts regular file data once per hard-link group. Use `--` before names starting with a dash and `./` before local names like `./a:b`.
 
 ## What gets copied
 
@@ -61,7 +61,17 @@ OpenSSH handles authentication, prompts and host-key verification. Put custom se
 
 Whisk installs or reuses `~/.local/bin/whisk` on the remote host. The account must allow commands and execution of the helper. Matching systems reuse the local binary. For a different OS or CPU, provide a compatible build beside the local executable (for example, `whisk-linux-x86_64`) or install it on the host. See [SSH setup](docs/design.md#ssh-authentication-and-setup).
 
-Whisk can use several channels over one SSH connection. It follows the network route SSH uses. Automatic Thunderbolt selection, direct remote-to-remote copies and filtering are planned in the [design](docs/design.md).
+### Direct transfers over Thunderbolt
+
+Use the other Mac’s Thunderbolt Bridge IPv4 address as the SSH host. Whisk automatically tries direct TLS 1.3 for directories and files of at least 8 MiB on IPv4 link-local connections. SSH handles setup and confirms the result. Use `-v` to see which transport ran.
+
+```sh
+whisk -v photos 169.254.10.20:backup/
+```
+
+With `WHISK_TRANSPORT=auto` (the default), Whisk can fall back to SSH before sending data. Set `WHISK_TRANSPORT=ssh` for SSH only, or `WHISK_TRANSPORT=direct` to require direct TLS on a link-local, private or loopback IPv4 address. The remote host must allow an incoming TCP connection on a temporary port. See [benchmarks](docs/benchmarks.md#direct-tls-versus-ssh-over-thunderbolt) and [how it works](docs/design.md#direct-tls-data-path).
+
+Automatic interface selection when SSH uses Wi-Fi, remote-to-remote copies and filtering are planned.
 
 ## Development
 

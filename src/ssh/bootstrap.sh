@@ -4,7 +4,7 @@ cd "$HOME"
 dir="$HOME/.local/bin"
 bin="$dir/whisk"
 if [ -L "$bin" ] || [ -e "$bin" ]; then
-    if [ -x "$bin" ] && [ "$("$bin" --whisk-protocol </dev/null 2>/dev/null)" = WHISK-1 ]; then
+    if [ -x "$bin" ] && [ "$("$bin" --whisk-protocol </dev/null 2>/dev/null)" = WHISK-2 ]; then
         exec "$bin" --whisk-peer
     fi
     # Never replace a symlink, a directory or an unrelated command.
@@ -23,7 +23,7 @@ trap 'rm -f "$tmp"' EXIT
 head -c "$size" > "$tmp"
 [ "$(wc -c < "$tmp")" -eq "$size" ]
 chmod 700 "$tmp"
-if [ "$("$tmp" --whisk-protocol </dev/null)" != WHISK-1 ]; then
+if [ "$("$tmp" --whisk-protocol </dev/null)" != WHISK-2 ]; then
     echo "whisk: incompatible helper" >&2
     exit 1
 fi
