@@ -139,7 +139,13 @@ impl Bridge {
             return false;
         }
         #[cfg(target_os = "macos")]
-        return query("/sbin/route", &["-n", "get", &peer.to_string()]).is_some_and(|s| {
+        // Wi-Fi and other adapters can also have a 169.254/16 route.
+        // Ask about the same interface that the data socket binds to.
+        return query(
+            "/sbin/route",
+            &["-n", "get", "-ifscope", &self.device, &peer.to_string()],
+        )
+        .is_some_and(|s| {
             s.lines()
                 .any(|l| l.trim().strip_prefix("interface: ") == Some(self.device.as_str()))
         });
