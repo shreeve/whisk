@@ -1,0 +1,27 @@
+# Releasing Whisk for macOS
+
+Whisk ships as an Apple silicon app bundle for macOS 13 and later. Homebrew installs `Whisk.app` and links `Whisk.app/Contents/MacOS/whisk` into its binary directory. The Swift app handles Sparkle updates. A bundle replacement keeps the link valid and replaces both programs. A standalone CLI or remote helper does not run Sparkle.
+
+## Build and sign
+
+Use an Apple silicon Mac with Xcode, Rust, CMake and GitHub CLI. The login keychain must contain a Developer ID Application signing identity, a notarytool profile and the Sparkle EdDSA signing key matching the public key in `macos/Info.plist`. Set `SIGN` if multiple Developer ID identities are available. The profile defaults to `notary-tool` and can be selected with `NOTARY_PROFILE`. Keep private keys and credentials in the keychain.
+
+1. Choose a higher semantic version in `Cargo.toml`, update the lockfile and add `macos/notes/<version>.md`. The packaging script derives both bundle versions from Cargo.
+2. Run `cargo test --locked`, `./scripts/check.zsh` and `python3 -B scripts/check-ssh.py`. Commit the tested release on main and confirm the target commit.
+3. Run `./scripts/release-macos.sh`. It builds the CLI and updater, signs nested components, submits the bundle to Apple, staples the ticket, checks Gatekeeper and verifies the Sparkle signature on the versioned archive. Use the printed release directory for the next step.
+
+## Publish
+
+For the following commands, set `out` to the printed release directory. Confirm the version is unused and the release commit matches the built source. Keep the versioned archive immutable.
+
+```sh
+version=$(plutil -extract CFBundleVersion raw "$out/Whisk.app/Contents/Info.plist")
+git tag "v$version"
+git push origin "v$version"
+gh release create "v$version" --verify-tag --latest --title "Whisk $version" \
+  --notes-file "macos/notes/$version.md" "$out/Whisk.zip" \
+  "$out/feed/Whisk-$version.zip" "$out/feed/appcast.xml"
+shasum -a 256 "$out/feed/Whisk-$version.zip"
+```
+
+Set the matching version and SHA-256 in `Casks/whisk.rb` in `shreeve/homebrew-tap`. Test the cask and push the tap update. Verify the public [appcast](https://github.com/shreeve/whisk/releases/latest/download/appcast.xml) points to the immutable versioned archive. In Whisk, choose **Check for Updates…** to check the feed. For an end-to-end upgrade, start from the previous installed release, complete the update, and check `whisk --version` through the Homebrew link.

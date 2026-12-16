@@ -20,7 +20,18 @@ A trailing slash on the **destination** appends the source name. Leave it off to
 
 The parent directory must exist. Whisk refuses to merge or overwrite an existing target. A slash on the source requires a directory and leaves the layout unchanged.
 
-## Try it
+## Install on macOS
+
+On Apple silicon with macOS 13 or later, install the signed, notarized release through Homebrew.
+
+```sh
+brew install --cask shreeve/tap/whisk
+whisk --version
+```
+
+The cask installs Whisk in Applications and links its command into Homebrew’s bin directory. Open **Whisk → Check for Updates…** to update both through Sparkle. Automatic checks run while the app is open. If you also have a standalone copy, `command -v whisk` shows which one your shell runs.
+
+## Build from source
 
 Build with Rust, Cargo, a C compiler and CMake on macOS or Linux. Whisk is one executable. Local copies require no external tools. Remote copies use the system SSH client.
 
@@ -39,11 +50,20 @@ echo 'hello' > "$demo/photos/note"
 diff -r "$demo/photos" "$demo/backup/photos"
 ```
 
-Use `-q` for errors only or `-v` for paths and local queue or remote transport details. Progress goes to the terminal on stderr. The final summary counts regular file data once per hard-link group. Use `--` before names starting with a dash and `./` before local names like `./a:b`.
+Use `-q` for warnings and errors only or `-v` for paths and local queue or remote transport details. Progress goes to the terminal on stderr. The final summary counts regular file data once per hard-link group. Use `--` before names starting with a dash and `./` before local names like `./a:b`.
 
 ## What gets copied
 
 Whisk includes hidden files and empty directories. It preserves regular file contents, hard links within the tree, safe relative symlinks, ordinary permission bits, and modification times to the precision of the destination filesystem. Select a regular file or a real directory as the source. The source should stay still during the copy.
+
+Whisk warns and skips absolute symlinks and relative links that could escape the tree. Use `--unsafe-links` only for a trusted source to preserve those targets verbatim. Whisk never follows them during the copy. Opening a preserved link later can take you outside the destination.
+
+Use `--exclude NAME` to skip every matching file or directory inside the source. Names match exactly at any depth. Repeat the flag for multiple names.
+
+```sh
+whisk --exclude .rip --exclude node_modules project studio:project
+whisk --unsafe-links project studio:trusted-copy
+```
 
 Whisk stages the result beside the target. Publication requires both endpoints to succeed and the filesystem to support an atomic rename without replacement. The [verification guide](docs/verification.md) covers metadata limits, independent comparisons, and interrupted transfers.
 
@@ -71,9 +91,11 @@ whisk -v photos 169.254.10.20:backup/
 
 With `WHISK_TRANSPORT=auto` (the default), Whisk can fall back to SSH before sending data. Set `WHISK_TRANSPORT=ssh` for SSH only, or `WHISK_TRANSPORT=direct` to require direct TLS on a link-local, private or loopback IPv4 address. The remote host must allow an incoming TCP connection on a temporary port. See [benchmarks](docs/benchmarks.md#direct-tls-versus-ssh-over-thunderbolt) and [how it works](docs/design.md#direct-tls-data-path).
 
-Automatic interface selection when SSH uses Wi-Fi, remote-to-remote copies and filtering are planned.
+Automatic interface selection when SSH uses Wi-Fi, remote-to-remote copies and ignore files are planned.
 
 ## Development
+
+See the [macOS release guide](docs/releasing.md) for packaging, signing and updating the Homebrew cask.
 
 Eight readers build one ordered tar/PAX stream. A bounded queue feeds a Rust receiver with up to four concurrent writers. Single files stream directly through the decoder. The [sender](src/sender.rs) and [ring](src/ring.rs) also power two Cargo examples, [`ptar`](examples/ptar.rs) and [`ring`](examples/ring.rs). See the [benchmarks](docs/benchmarks.md) for measurements and reproduction steps.
 

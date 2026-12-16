@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Whisk</string>
+    <key>CFBundleDisplayName</key><string>Whisk</string>
+    <key>CFBundleIdentifier</key><string>com.github.shreeve.whisk</string>
+    <key>CFBundleExecutable</key><string>WhiskUpdater</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleIconFile</key><string>Whisk.icns</string>
+    <key>CFBundleVersion</key><string>0.0.0</string>
+    <key>CFBundleShortVersionString</key><string>0.0.0</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>SUEnableAutomaticChecks</key><true/>
+    <key>SUFeedURL</key><string>https://github.com/shreeve/whisk/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key><string>YG6je6jUi4/f6LsqbgO1yP9n1CRwR+qWn8BGIp973M0=</string>
+</dict>
+</plist>

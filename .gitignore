@@ -3,3 +3,4 @@
 *.tar
 *.tar.zst
 *.partial
+/macos/.build/
