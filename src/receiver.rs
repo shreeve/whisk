@@ -5,6 +5,9 @@ use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::thread;
 
 fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
@@ -89,9 +92,28 @@ pub(crate) struct Prepared {
     pub entries: u64,
     pub bytes: u64,
     directories: Vec<(PathBuf, Attributes)>,
+    hard_links: Vec<(PathBuf, PathBuf)>,
+    symlinks: Vec<(PathBuf, PathBuf, FileTime)>,
 }
 
 impl Prepared {
+    // No symlinks may exist while resolving hard link sources. All writers
+    // must finish first, including those holding the initial copy of an inode.
+    fn link_files(&mut self) -> io::Result<()> {
+        for (path, first) in self.hard_links.drain(..) {
+            if !fs::symlink_metadata(&first)?.is_file() {
+                return Err(invalid("invalid hard link"));
+            }
+            fs::hard_link(first, path)?;
+        }
+        for (path, target, time) in self.symlinks.drain(..) {
+            symlink(target, &path)?;
+            filetime::set_symlink_file_times(path, time, time)?;
+        }
+
+        Ok(())
+    }
+
     // Children and links change their parent timestamps. Finalize deepest first.
     pub fn finish_directories(&self) -> io::Result<()> {
         for (path, attrs) in self.directories.iter().rev() {
@@ -107,15 +129,126 @@ impl Prepared {
     }
 }
 
+const SMALL_FILE: u64 = 128 * 1024;
+
+struct Job {
+    path: PathBuf,
+    attrs: Attributes,
+    data: Vec<u8>,
+}
+
+fn create(path: &Path) -> io::Result<File> {
+    File::options().write(true).create_new(true).open(path)
+}
+
+fn finish(mut file: File, attrs: &Attributes) -> io::Result<()> {
+    file.flush()?;
+    filetime::set_file_handle_times(&file, None, Some(attrs.modified))?;
+    file.set_permissions(Permissions::from_mode(attrs.mode))
+}
+
+impl Job {
+    fn write(self, written: &AtomicU64) -> io::Result<()> {
+        let mut file = create(&self.path)?;
+        file.write_all(&self.data)?;
+        finish(file, &self.attrs)?;
+        written.fetch_add(self.data.len() as u64, Relaxed);
+        Ok(())
+    }
+}
+
+// The decoder counts as one writer. Small jobs go to bounded queues. When a
+// queue fills, the decoder does that write itself instead of waiting for space.
+struct Writers<'scope, 'env> {
+    scope: &'scope thread::Scope<'scope, 'env>,
+    limit: usize,
+    queues: Vec<SyncSender<Job>>,
+    handles: Vec<thread::ScopedJoinHandle<'scope, io::Result<()>>>,
+    next: usize,
+    written: &'scope AtomicU64,
+}
+
+impl Writers<'_, '_> {
+    fn submit(&mut self, job: Job) -> io::Result<()> {
+        // Start workers only when the tree has small files to schedule.
+        if self.queues.len() < self.limit - 1 {
+            let (tx, rx) = sync_channel::<Job>(2);
+            let written = self.written;
+            self.handles.push(self.scope.spawn(move || {
+                for job in rx {
+                    job.write(written)?;
+                }
+                Ok(())
+            }));
+            self.queues.push(tx);
+            self.next = self.queues.len() - 1;
+        }
+        let queue = &self.queues[self.next];
+        self.next = (self.next + 1) % self.queues.len();
+        match queue.try_send(job) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(job)) => job.write(self.written),
+            // Join returns the worker's original error.
+            Err(TrySendError::Disconnected(_)) => Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+    fn join(self) -> io::Result<()> {
+        drop(self.queues);
+        for worker in self.handles {
+            worker
+                .join()
+                .map_err(|_| io::Error::other("receiver writer panicked"))??;
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn receive(
     input: impl Read,
     stage: &Path,
+    writers: usize,
     mut progress: impl FnMut(u64),
 ) -> io::Result<Prepared> {
-    let mut archive = tar::Archive::new(input);
+    let written = AtomicU64::new(0);
+    let mut last = 0;
+    let mut report = || {
+        let bytes = written.load(Relaxed);
+        if bytes > last {
+            progress(bytes);
+            last = bytes;
+        }
+    };
+    let mut result = thread::scope(|scope| {
+        let mut pool = Writers {
+            scope,
+            limit: writers,
+            queues: Vec::new(),
+            handles: Vec::new(),
+            next: 0,
+            written: &written,
+        };
+        let parsed = decode(input, stage, &mut pool, &mut report);
+        pool.join()?;
+        parsed
+    })?;
+    report();
+    if result.bytes != written.load(Relaxed) {
+        return Err(invalid("incomplete receiver writes"));
+    }
+    result.link_files()?;
+    Ok(result)
+}
+
+fn decode(
+    input: impl Read,
+    stage: &Path,
+    pool: &mut Writers<'_, '_>,
+    mut report: impl FnMut(),
+) -> io::Result<Prepared> {
     let mut result = Prepared::default();
-    let mut links = Vec::new();
-    let mut buf = vec![0u8; 1024 * 1024];
+    let mut archive = tar::Archive::new(input);
+
+    let mut buf = vec![0u8; crate::MIB];
     for item in archive.entries()? {
         let mut entry = item?;
         let name = entry.path()?.into_owned();
@@ -129,18 +262,26 @@ pub(crate) fn receive(
             fs::create_dir(&path)?;
             result.directories.push((path, attrs));
         } else if kind.is_file() {
-            let mut file = File::options().write(true).create_new(true).open(&path)?;
-            let mut left = entry.size();
-            while left > 0 {
-                let n = left.min(buf.len() as u64) as usize;
-                entry.read_exact(&mut buf[..n])?;
-                file.write_all(&buf[..n])?;
-                result.bytes += n as u64;
-                progress(result.bytes);
-                left -= n as u64;
+            let size = entry.size();
+            if pool.limit > 1 && size <= SMALL_FILE && name != Path::new(ROOT) {
+                let mut data = vec![0; size as usize];
+                entry.read_exact(&mut data)?;
+                pool.submit(Job { path, attrs, data })?;
+                report();
+            } else {
+                let mut file = create(&path)?;
+                let mut left = size;
+                while left > 0 {
+                    let n = left.min(buf.len() as u64) as usize;
+                    entry.read_exact(&mut buf[..n])?;
+                    file.write_all(&buf[..n])?;
+                    pool.written.fetch_add(n as u64, Relaxed);
+                    report();
+                    left -= n as u64;
+                }
+                finish(file, &attrs)?;
             }
-            file.flush()?;
-            attrs.apply(&path)?;
+            result.bytes += size;
         } else if kind.is_hard_link() || kind.is_symlink() {
             let target = entry
                 .link_name()?
@@ -148,10 +289,7 @@ pub(crate) fn receive(
                 .into_owned();
             if kind.is_hard_link() {
                 let first = stage.join(member(&target)?);
-                if !fs::symlink_metadata(&first)?.is_file() {
-                    return Err(invalid("invalid hard link"));
-                }
-                fs::hard_link(first, path)?;
+                result.hard_links.push((path, first));
             } else {
                 check_link(&name, &target).map_err(|e| {
                     io::Error::new(e.kind(), format!("{e}: {name:?} -> {target:?}"))
@@ -160,7 +298,7 @@ pub(crate) fn receive(
                 if !path.parent().is_some_and(Path::is_dir) {
                     return Err(invalid("missing symlink parent"));
                 }
-                links.push((path, target, attrs.modified));
+                result.symlinks.push((path, target, attrs.modified));
             }
         } else {
             return Err(invalid("unsupported archive entry"));
@@ -176,10 +314,7 @@ pub(crate) fn receive(
     if result.entries == 0 || end != [0; 512] || tail.read(&mut end[..1])? != 0 {
         return Err(invalid("invalid archive terminator"));
     }
-    for (path, target, time) in links {
-        symlink(target, &path)?;
-        filetime::set_symlink_file_times(path, time, time)?;
-    }
+
     Ok(result)
 }
 
@@ -187,6 +322,90 @@ pub(crate) fn receive(
 mod tests {
     use super::*;
     use crate::sender::{Encoder, Source};
+
+    #[test]
+    fn failed_worker_returns_the_filesystem_error_and_joins_all_writers() {
+        // Two jobs attempt to create the same member. No overwrite is allowed,
+        // even when one of the jobs finishes after the decoder reaches EOF.
+        let mut archive = tar::Builder::new(Vec::new());
+        for (name, kind, data) in [
+            ("root", tar::EntryType::Directory, ""),
+            ("root/same", tar::EntryType::Regular, "first"),
+            ("root/same", tar::EntryType::Regular, "second"),
+        ] {
+            let mut header = tar::Header::new_ustar();
+            header.set_entry_type(kind);
+            header.set_size(data.len() as u64);
+            header.set_mode(0o700);
+            header.set_mtime(0);
+            archive
+                .append_data(&mut header, name, data.as_bytes())
+                .unwrap();
+        }
+        let bytes = archive.into_inner().unwrap();
+        for writers in [1, 2, 4, 8] {
+            let dir = tempfile::tempdir().unwrap();
+            let err = receive(bytes.as_slice(), dir.path(), writers, |_| {})
+                .err()
+                .expect("duplicate member");
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+            let contents = fs::read_to_string(dir.path().join("root/same")).unwrap();
+            assert!(contents == "first" || contents == "second");
+        }
+    }
+
+    #[test]
+    fn boundary_sizes_and_link_dependencies_match_for_every_writer_count() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        fs::create_dir(&src).unwrap();
+        let limit = SMALL_FILE as usize;
+        let sizes = [0, 1, limit - 1, limit, limit + 1, crate::MIB + 1];
+        for (i, size) in sizes.iter().enumerate() {
+            fs::write(src.join(i.to_string()), vec![i as u8; *size]).unwrap();
+        }
+        fs::hard_link(src.join("3"), src.join("3a")).unwrap();
+        symlink("3a", src.join("3b")).unwrap();
+        let mut bytes = Vec::new();
+        let input = Source {
+            disk: &src,
+            member: Path::new(ROOT),
+            staging_name: None,
+        };
+        Encoder {
+            jobs: 4,
+            batch: 1,
+            nanos: true,
+        }
+        .send(&input, &mut bytes)
+        .unwrap();
+        let expected = sizes.iter().sum::<usize>() as u64;
+        for writers in [1, 2, 4, 8] {
+            let dest = tempfile::tempdir().unwrap();
+            let mut last = 0;
+            let received = receive(bytes.as_slice(), dest.path(), writers, |n| {
+                assert!(n > last && n <= expected);
+                last = n;
+            })
+            .unwrap();
+            assert_eq!(last, expected);
+            assert_eq!(received.bytes, expected);
+            let root = dest.path().join(ROOT);
+            for (i, size) in sizes.iter().enumerate() {
+                assert_eq!(
+                    fs::read(root.join(i.to_string())).unwrap(),
+                    vec![i as u8; *size]
+                );
+            }
+            assert_eq!(
+                root.join("3").metadata().unwrap().ino(),
+                root.join("3a").metadata().unwrap().ino()
+            );
+            assert_eq!(fs::read_link(root.join("3b")).unwrap(), Path::new("3a"));
+        }
+    }
+
     #[test]
     fn requires_complete_payload_and_both_end_blocks() {
         let src = tempfile::NamedTempFile::new().unwrap();
@@ -206,7 +425,7 @@ mod tests {
         .unwrap();
         let check = |data: &[u8]| {
             let dir = tempfile::tempdir().unwrap();
-            receive(data, dir.path(), |_| {}).is_ok()
+            receive(data, dir.path(), 4, |_| {}).is_ok()
         };
         assert!(check(&bytes));
         for size in [
@@ -252,3 +471,6 @@ mod tests {
         assert!(pax_time("0.invalid").is_err());
     }
 }
+
+#[cfg(test)]
+mod bench;

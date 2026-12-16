@@ -2,6 +2,125 @@
 
 GB and MB use powers of 1,000. GiB and MiB use powers of 1,024. Timings are specific to the machine, fixture, cache state, and build.
 
+## SSH performance
+
+### Thunderbolt Bridge between two Macs
+
+Two Apple silicon Macs connected by a Thunderbolt cable copied random files over SSH. Each cell is the median of three runs in MB/s. The 1 GiB runs used the existing SSH configuration, which negotiated AES-128-GCM without compression. Whisk selected one channel automatically. For the separate 512 MiB comparisons the test selected the cipher and compared one channel with four.
+
+| File size | Cipher | Channels | Push MB/s | Pull MB/s |
+| --- | --- | ---: | ---: | ---: |
+| 1 GiB | AES-128-GCM | 1 (auto) | 1442.9 | 1179.6 |
+| 512 MiB | AES-128-GCM | 1 | 1084.6 | 979.6 |
+| 512 MiB | AES-128-GCM | 4 | 779.4 | 699.6 |
+| 512 MiB | ChaCha20-Poly1305 | 1 | 443.9 | 429.2 |
+| 512 MiB | ChaCha20-Poly1305 | 4 | 432.5 | 411.8 |
+
+The test explicitly bound SSH to the Thunderbolt Bridge, used the peer's link-local IPv4 address with its existing host key, and checked the route and interface counters. Whisk does not yet pick the network interface. The [30 hardware trials](thunderbolt-trials.csv) record the counter deltas as evidence of traffic on the bridge. Rates use file bytes divided by elapsed time, since interface counters can include duplicate accounting and unrelated traffic.
+
+For each pair, push to a fresh temporary path on the peer, verify SHA-256 there, pull to a new local path and verify SHA-256 again. All 30 copies matched. Timing includes a fresh login through CLI exit with a previously installed temporary helper. It excludes initial provisioning and checksum verification. Reads may come from cache and publication does not force a durable flush. These are application transfer rates for these machines and files.
+
+### Loopback test environment
+
+These are loopback tests on one Apple silicon Mac with OpenSSH 10.5p1. All rates below are median **MB/s of file content** from three complete transfers. The timer includes a fresh SSH login, helper reuse, setup, transfer, publication and process exit. Every Whisk result passed an independent byte comparison outside the timer. The operating system could cache files. There was no durable flush.
+
+### Latency and encryption
+
+One 256 MiB file of random bytes, SSH compression off. The default test configuration negotiated ChaCha20-Poly1305. AES rows used AES-128-GCM in the disposable SSH config. Whisk leaves cipher selection to OpenSSH.
+
+| Added round trip | Transfer | Channels | Push MB/s | Pull MB/s |
+| --- | --- | ---: | ---: | ---: |
+| None | Raw SSH | 1 | 486.8 | 475.9 |
+| None | Whisk | 1 | 393.5 | 391.9 |
+| None | Whisk | 4 | 404.8 | 405.3 |
+| None | Whisk | 8 | 376.1 | 376.2 |
+| None | Whisk with AES | 1 | 1295.0 | 1091.3 |
+| 20 ms | Raw SSH | 1 | 73.4 | 74.5 |
+| 20 ms | Whisk | 1 | 73.8 | 73.7 |
+| 20 ms | Whisk | 4 | 211.0 | 214.4 |
+| 20 ms | Whisk | 8 | 233.4 | 267.1 |
+| 20 ms | Whisk with AES | 4 | 204.3 | 215.2 |
+| 20 ms | Whisk with AES | 8 | 269.6 | 314.1 |
+
+At 20 ms, removing file I/O and Whisk's framing from a single channel changed little. Four channels delivered about 2.9 times the throughput in both directions. Eight helped further at the cost of more processes and sessions. At low latency, cipher choice had the largest impact. The 64 MiB tests below show why using extra channels on every copy can waste time.
+
+Raw SSH sent a 256 MiB stream of zeros from memory to a remote byte counter on push and from a remote zero source to the null device on pull. Each direction used the same SSH server and host-key verification as Whisk. The latency model delayed TCP data in each direction by 10 ms in a user-space proxy, which adds scheduling and copying overhead of its own. These measurements do not establish the speed of a physical network, Thunderbolt cable or external disk.
+
+### SSH compression
+
+Each pair below shows the rate with SSH compression **off → on**. The fast-link inputs were 64 MiB of synthetic access logs and about 64 MiB of gzip-compressed random data. The last test used 16 MiB of logs with a simulated 100 Mbit/s limit and 20 ms added round trip. Compression can make the original file rate exceed the wire rate.
+
+| Fixture | Channels | Push MB/s | Pull MB/s |
+| --- | ---: | ---: | ---: |
+| Loopback text | 1 | 328.8 → 188.0 | 304.1 → 190.5 |
+| Loopback gzip | 1 | 341.7 → 66.0 | 340.3 → 65.9 |
+| 20 ms text | 4 | 102.0 → 88.5 | 108.2 → 97.8 |
+| 20 ms gzip | 4 | 99.8 → 47.7 | 115.2 → 50.3 |
+| 100 Mbit/s text | 4 (auto) | 9.4 → 28.5 | 9.8 → 32.8 |
+
+The single-channel loopback gzip push spent 0.14 client CPU seconds without compression and 0.98 with it. The limited text push took 1.79 seconds without compression and 0.59 with it, while client CPU time rose from 0.07 to 0.11 seconds. Enable compression per host when the workload benefits. The [trial data](ssh-trials.csv) includes both directions, wall time and CPU seconds for the client processes only. Server CPU and proxy work are excluded from that CPU counter.
+
+### Reproduction
+
+Run as an ordinary user with Python 3, OpenSSH client and server tools, and about 1 GiB of temporary space. The server binds to loopback with temporary keys and a disposable home. The three benchmark commands print CSV, each with its own header.
+
+```sh
+cargo build --release --locked --bin whisk
+python3 -B scripts/check-ssh.py
+python3 -B scripts/bench-ssh.py
+python3 -B scripts/bench-ssh.py --limited
+python3 -B scripts/bench-ssh.py --speed
+```
+
+## Receiver performance
+
+### Complete CLI copies
+
+We compared the release executable at `de39644` with the parallel receiver on Apple silicon and APFS. Each pair used the same source, a new target, an empty executable search path, and quiet output. Timings include process startup through successful exit. The order alternated after a warm-up pair. Each value is the median of four timed copies. The last column measures independent verification of the parallel copy.
+
+| Workload | Serial CLI | Parallel CLI | Speedup | Verification |
+| --- | ---: | ---: | ---: | ---: |
+| 8,192 small files plus links | 642.8 ms | 340.8 ms | 1.89× | 340.5 ms |
+| Small tree plus 256 MiB | 696.2 ms | 395.5 ms | 1.76× | 426.2 ms |
+| One 256 MiB file | 75.0 ms | 74.9 ms | 1.00× | 260.6 ms |
+
+Each CLI result passed a recursive byte comparison and link checks or a single-file `cmp`. These are short, buffered, same-filesystem copies. Cache state was uncontrolled. The single-file results show no meaningful change. No trial includes an explicit durable flush.
+
+### Isolating the receiver
+
+Run the [benchmark](../src/receiver/bench.rs) with disposable storage and room for the input tree, an in-memory archive, and a fresh output tree. The command runs 180 trials including warm-ups.
+
+```sh
+cargo test --locked --release --lib receiver_matrix -- --ignored --nocapture
+```
+
+For each fixture the encoder produces a single in-memory tar/PAX archive. The receiver reads identical bytes on every replay. Timing includes staging, writes, metadata, links, and publication. The full-copy mode also runs the parallel sender and the 16 MiB ring. It calls the library directly, excluding CLI startup. Each row reports medians in milliseconds from four measured rounds after one warm-up, alternating ascending and descending order.
+
+| Workload | Mode | 1 writer | 2 writers | 4 writers | 8 writers |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 8,192 small files plus links | Replay | 475.9 | 313.3 | 218.8 | 251.0 |
+| 8,192 small files plus links | Full copy | 511.9 | 354.9 | 271.2 | 301.0 |
+| Small tree plus 256 MiB | Replay | 506.7 | 339.6 | 253.1 | 279.8 |
+| Small tree plus 256 MiB | Full copy | 595.4 | 421.3 | 366.6 | 361.7 |
+| One 256 MiB file | Replay | 29.6 | 28.0 | 27.0 | 29.1 |
+| One 256 MiB file | Full copy | 37.0 | 38.4 | 37.8 | 37.8 |
+
+The writer limit counts the decoder. Four writers won both small-file tests and the mixed replay. Eight saved very little on the full mixed copy, so Whisk uses four. A single large file bypasses the queues at every setting. The differences in that row reflect run-to-run variation.
+
+### Buffer capacity
+
+The same benchmark compares complete copies with four writers and 1 MiB ring blocks. Timings are in milliseconds.
+
+| Workload | 2 MiB | 4 MiB | 16 MiB | 32 MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 8,192 small files plus links | 275.3 | 279.3 | 290.4 | 296.1 |
+| Small tree plus 256 MiB | 330.4 | 358.0 | 339.2 | 330.4 |
+| One 256 MiB file | 38.0 | 37.4 | 36.2 | 37.7 |
+
+The smallest ring did well on the trees. The 16 MiB ring had the lowest median for a single large file. Whisk retains 16 MiB for burst capacity. The extra memory at 32 MiB showed no consistent benefit.
+
+The [raw trials](receiver-trials.csv) include the serial baseline, the initial parallel experiment, the final tuning sweep, and the separate CLI comparison. Round zero is warm-up. In the tuning sweep, `receive` and `copy` vary the writer limit. `ring` varies the capacity. After each run the benchmark compares file bytes, directory contents, modification times, modes, symlink targets, and hard-link identity. The last column records this time separately.
+
 ## Local integration check
 
 On Apple silicon running macOS, compare the original binaries from commit `6c0b7e9` with the shared Rust implementation. Both builds used `cargo build --release --locked --bins`. Warm up each command once, then run ten trials per binary, alternating the order of each pair. These are wall-clock medians including process startup, with output sent to the null device. Lower times are better.

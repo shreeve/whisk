@@ -3,8 +3,8 @@
 emulate -L zsh
 set -euo pipefail
 cd "${0:A:h:h}"
-cargo build --locked --release --bins --target-dir target
-bin=$PWD/target/release
+cargo build --locked --release --bin whisk --examples --target-dir target
+bin=$PWD/target/release/examples
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/whisk-check.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
@@ -35,7 +35,7 @@ diff -r "$tmp/tree" "$tmp/out/tree"
 "$bin/ring" -m 2m -b 1m < "$tmp/4.tar" > "$tmp/relay.tar"
 cmp "$tmp/4.tar" "$tmp/relay.tar"
 # The copy engine must work without any executables on PATH.
-PATH='' "$bin/whisk" -q "$tmp/tree" "$tmp/local"
+PATH='' "$PWD/target/release/whisk" -q "$tmp/tree" "$tmp/local"
 diff -r "$tmp/tree" "$tmp/local"
 [[ "$tmp/local/a file" -ef "$tmp/local/z hardlink" ]]
 [[ -L "$tmp/local/link" && -d "$tmp/local/empty" ]]

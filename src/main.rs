@@ -1,12 +1,14 @@
 use std::env;
 use std::io::{self, IsTerminal};
+use std::os::unix::ffi::OsStrExt;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use whisk::plan::Plan;
 
 const HELP: &str = "Usage: whisk [OPTIONS] [--] SOURCE DESTINATION
 
-Copy a local file or directory into a new target.
+Copy a file or directory into a new target. One end may be [USER@]HOST:PATH.
+SSH uses your normal OpenSSH config and starts ~/.local/bin/whisk on the host.
 A final / on DESTINATION appends the source name.
 The enclosing directory must exist. Existing targets are never replaced.
 
@@ -16,6 +18,11 @@ The enclosing directory must exist. Existing targets are never replaced.
   -V, --version   Print version";
 
 fn run() -> io::Result<()> {
+    if let Some(mode) = env::args_os().nth(1) {
+        if env::args_os().len() == 2 && mode.as_bytes().starts_with(b"--whisk-") {
+            return whisk::helper(&mode);
+        }
+    }
     let mut quiet = false;
     let mut verbose = false;
     let mut options = true;
@@ -82,14 +89,25 @@ fn run() -> io::Result<()> {
         eprintln!();
     }
     let report = result?;
-    if verbose {
+    if verbose && report.capacity == 0 {
+        eprintln!(
+            "whisk: {} archive bytes over {} SSH channel(s)",
+            report.stream_bytes, report.channels
+        );
+    } else if verbose {
         eprintln!("whisk: {} archive bytes, peak {}/{} blocks, sender waited {:.3}s, receiver waited {:.3}s",
             report.stream_bytes,report.peak,report.capacity,report.sender_wait.as_secs_f64(),report.receiver_wait.as_secs_f64());
     }
     if !quiet {
+        let host = plan
+            .destination
+            .host
+            .as_deref()
+            .map(|h| format!("{h}:"))
+            .unwrap_or_default();
         let elapsed = start.elapsed().as_secs_f64().max(1e-9);
         eprintln!(
-            "whisk: {} entries, {} bytes in {:.3}s ({:.1} MB/s) -> {:?}",
+            "whisk: {} entries, {} bytes in {:.3}s ({:.1} MB/s) -> {host}{:?}",
             report.entries,
             report.bytes,
             elapsed,

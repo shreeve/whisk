@@ -1,6 +1,6 @@
 # How Whisk moves data
 
-`whisk SOURCE DESTINATION` copies local files and directories. The planner recognizes local, push, pull, and remote-to-remote requests. The local controller rejects other placements before opening either path. The SSH and network sections describe planned behavior.
+`whisk SOURCE DESTINATION` copies files and directories locally or over SSH. One remote operand selects a push or pull. Two remote operands are recognized and rejected before either machine is contacted. Direct networking, route selection and three-machine transfers remain planned.
 
 ## Local pipeline
 
@@ -15,10 +15,17 @@ new target ← no-replace rename ← staged copy ← Rust receiver
 1. [Parse both operands](../src/plan.rs). Keep the raw destination slash. Check the source type, resolve the destination parent, reject conflicts, and compare filesystem identities along the parent chain to prevent copying a tree into itself.
 2. [Prepare a private staging directory](../src/lib.rs) beside the final target. The walker aborts if it encounters this staging name inside the source. The source name determines the external layout. The stream uses a fixed `root` member for both files and directories, including all hard-link references.
 3. [Read in parallel](../src/sender.rs) in batches of 32. Encode fractional modification times with PAX. Eight workers each have eight 1 MiB payload blocks. A single coordinator emits the ordered stream into a [recycling pipe](../src/ring.rs) with sixteen 1 MiB blocks. The sender flushes the last partial block explicitly. Payload capacity is bounded. Directory lists, metadata, and link maps use additional memory.
-4. [Decode sequentially](../src/receiver.rs) with the Rust `tar` crate. Create files exclusively, stream large bodies through a reusable buffer, and resolve hard links against earlier files. Defer symlinks until all data paths have been written. Validate the archive terminator and close the input on failure so blocked workers can exit.
-5. Join the sender, require success at both ends, and compare entry and stream byte counts. Apply directory metadata from children to parents. Publish with an atomic no-replace rename. Any target created during the copy wins the race. Record elapsed time through publication and measure independent verification separately.
+4. [Decode in order](../src/receiver.rs) with the Rust `tar` crate. Dispatch independent small files to at most three background writers. The decoder is the fourth writer. It streams large files and handles overflow. Close the input on failure to unblock the sender.
+5. Validate the archive terminator, join the writers, and compare completed file bytes with declared sizes. Resolve hard links after their files exist. Create symlinks last.
+6. Join the sender, require success at both ends, and compare entry and stream byte counts. Apply directory metadata from children to parents. Publish with an atomic no-replace rename. Any target created during the copy wins the race. Record elapsed time through publication and measure independent verification separately.
 
-The standalone drivers exercise the same code. `ptar` accepts a user-selected archive root and `ring` relays raw bytes. The integrated copy never starts either program or writes an intermediate archive.
+The `ptar` and `ring` Cargo examples exercise the same code. `ptar` accepts a user-selected archive root and `ring` relays raw bytes. The integrated copy never starts either program or writes an intermediate archive.
+
+### Parallel writes
+
+A copy of a single file runs directly on the decoder. Inside a directory, files up to 128 KiB go to lazily started workers in round-robin order. Each queue holds two jobs. If a queue is full, the decoder writes that file immediately. At four writers the three queues, their active jobs, and one decoder job hold at most 1.25 MiB of file data. Larger files stream through a reusable 1 MiB buffer.
+
+Each writer creates its file exclusively and uses the open descriptor to set its modification time and permissions. Progress counts completed small files and streamed chunks. A worker error prevents publication, including a failure reported after the decoder reaches the end of the archive. See the [receiver measurements](benchmarks.md) for the worker and buffer comparisons.
 
 ### File selection
 
@@ -64,31 +71,38 @@ Parse both operands independently. Each names a path and an optional SSH host, i
 
 Each endpoint resolves its own paths. Local relative paths start in the invoking directory. Remote relative paths start in the remote account's home, and absolute paths stay absolute. Let the controller's SSH client resolve aliases, usernames, and connection settings. An alias known to B may mean nothing to A or C.
 
-## Planned SSH control
+## SSH authentication and setup
 
-A working SSH account with ordinary command execution and permission to write and run the helper is sufficient on a supported platform. Setup requires no manual installation, package manager, privileged service, persistent daemon, or separately started receiver.
+**If you can run commands with `ssh studio`, use the same name with Whisk.** The remote account needs permission to install and run a compatible helper and to access the requested paths. An SFTP-only account cannot start it.
 
-For each remote endpoint, the controller uses the same procedure regardless of which way the files will move.
+The [SSH controller](../src/ssh/mod.rs) invokes the system OpenSSH client. Use `~/.ssh/config` for usernames, ports, identity and certificate files, jump hosts, ciphers and compression. OpenSSH checks host keys and handles keys, the agent, passwords, passphrases and interactive challenges. Whisk has no password, key or certificate options and never reads or stores credentials. Interactive prompts stay on the terminal. When standard input is not a terminal, Whisk asks OpenSSH for `BatchMode=yes` so unattended copies fail if interaction is required.
 
-1. Connect with the system SSH client and its normal host-key checks. Discover the remote operating system, CPU architecture, and available Whisk version.
-2. Reuse a compatible `~/.local/bin/whisk`. Otherwise, create `~/.local/bin/`, transfer a matching binary over SSH to a temporary file, verify it, and install it atomically. Preserve a working installation if setup fails.
-3. Launch the same executable in an internal source or destination mode by its full path. This works even when the remote shell omits `~/.local/bin` from `PATH`.
-4. Exchange capabilities and transfer instructions over the SSH session. Send user paths as structured data and keep them out of shell commands.
-5. Monitor progress, collect diagnostics, propagate cancellation, and clean up processes and temporary files belonging to this transfer. Leave the installed binary available for reuse.
+1. Start one authenticated connection. Reserve stdin and stdout for the protocol. Disable PTY allocation, forwarding of the agent, X11 and configured ports, and unrelated login commands. Keep diagnostics on stderr.
+2. Run a [fixed shell command](../src/ssh/bootstrap.sh) in the account's home directory. Reuse a compatible `~/.local/bin/whisk` by protocol version. A missing or incompatible Whisk triggers a platform query. Use the controller executable for matching macOS or Linux systems and CPUs. For another supported target, look beside it for `whisk-<os>-<arch>` with OS `linux` or `macos` and architecture `aarch64` or `x86_64`. The build must run with the remote system libraries. If unavailable, explain which build is needed. Whisk never downloads an executable from the network.
+3. Send exactly the binary length over SSH into a private temporary file in the install directory. Check its length and run its protocol probe before renaming it into place. Keep an existing helper on installation failure and refuse to replace symlinks or unrelated commands. Leave a successful installation available for future transfers.
+4. Start that same executable by absolute path. Use length-prefixed path bytes on the control stream. Shell expansions, including a literal tilde in a remote path, are never performed. The source sends its basename and the receiver shares the staging name so traversal can stop if it encounters its own output.
 
-All operations run with the account's permissions. Report which host and operation failed if an account cannot install the binary, launch it, read the source, or write the destination.
+### One login, one ordered archive
+
+Whisk borrows Transfer's OpenSSH connection sharing and large-file striping. Transfer issues concurrent SFTP operations at file offsets. Whisk can spread **one** tar/PAX stream across channels while retaining its existing ordered decoder. Multiple channel windows can keep more data in flight on a high-latency path. They still share a TCP connection and SSH encryption.
+
+- Start with one channel. For a directory or a file of at least 8 MiB, try four when the first request and preparation reply take at least 8 ms. This timing includes filesystem work and scheduling. It is a heuristic and avoids a separate network probe or tree scan.
+- For comparisons set `WHISK_SSH_CHANNELS` to `auto` or a count from 1 through 8. In verbose mode Whisk reports the actual width. See [SSH measurements](benchmarks.md#ssh-performance).
+- When multiple channels are possible, the first SSH process is the master for this transfer. [Additional sessions](../src/ssh/channels.rs) join its private control socket without prompting or making independent connections. On the far end, short-lived instances of the helper connect to a private Unix socket. Both socket directories have mode 0700. No additional network port is opened. If setup fails, fall back to one channel before sending file data.
+- The [wire format](../src/ssh/wire.rs) assigns successive frames of up to 256 KiB to channels in rotation. The decoder reads in the same order. A zero-length frame ends each channel. A truncated frame, missing end marker or count mismatch aborts the transfer. After payload begins there is no silent retry or channel change.
+- OpenSSH handles optional transport compression according to the host's configuration. Whisk adds no compression of its own. Keep the default simple and measure before enabling compression for a particular link.
 
 ## Choose the data path separately
 
 The **control plane** carries setup, route negotiation, progress, errors, cancellation, and completion. The **data plane** carries file contents between source and destination. They can share an SSH connection while remaining separate in the implementation.
 
 - **Local copy.** Connect the sender and receiver with a bounded in-process stream.
-- **Push or pull.** Use one encrypted SSH stream as the baseline. When a faster authenticated, encrypted direct connection is available, keep SSH for control and send data over that connection. SSH remains a candidate when direct paths are unavailable.
+- **Push or pull.** Use one encrypted SSH connection with one or more channels today. In a future version, keep SSH for control and send data over a faster authenticated, encrypted direct connection when available. SSH remains a candidate when direct paths are unavailable.
 - **Remote to remote.** B exchanges reachable addresses and short-lived session credentials with A and C over their respective SSH sessions. Either endpoint may initiate the connection. Authenticate both peers and encrypt the stream before sending file contents. File data always flows from A to C.
 
 SSH access from B to both hosts does not guarantee a network route between them. If neither endpoint can reach the other, report the failed route and stop. Never silently relay a remote-to-remote copy through B. Show the selected route to the user.
 
-## Choose the fastest usable route automatically
+## Planned automatic route selection
 
 **Select the fastest safe data path between the source and destination, independently of how the controller reached them.** If two laptops can communicate over Wi-Fi and a faster Thunderbolt cable connects them, Whisk should use Thunderbolt for the files. SSH can stay on Wi-Fi. The user should never have to look up an IP address, change the default route, or name an interface.
 
@@ -101,7 +115,7 @@ Test with SSH over Wi-Fi and a faster Thunderbolt link between the endpoints. Co
 
 ## Interfaces for network support
 
-Keep these boundaries when adding remote execution.
+Keep these boundaries as direct networking and three-machine support are added.
 
 - **Plan.** Represent the source and destination independently in one transfer plan. Keep the controller's location separate. The planner must handle two remote operands without trying to open either path on the controller.
 - **Endpoint sessions.** Give local and SSH endpoints the same operations for preparation, startup, progress, cancellation, and completion. The controller coordinates sessions through these operations.
@@ -113,11 +127,11 @@ Test all four placements in the planner from the start. Use simulated endpoints 
 
 ## Remote completion and verification
 
-Frame the end of a payload explicitly so SSH can stay open for control messages. The source reports completion and the destination reports a prepared copy with matching counts. Only then can the controller authorize publication. The destination acknowledges the no-replace rename. If the final acknowledgment is lost, report an unknown outcome and check the destination before retrying.
+The source reports entry and archive byte counts after all frames. The receiver validates the archive, checks those counts and joins its writers before publication.
 
-Measure elapsed time through the destination's acknowledgment. Report [independent verification](verification.md) separately.
-
-For receiver experiments, hold the archive fixed and compare 1, 2, 4, and 8 writers. Resolve hard links in order and apply directory metadata after writing the children. Include large files, small files, mixed trees, interrupted peers, and full destinations in the tests.
+- On a push the remote receiver reports the prepared counts. The controller checks them and the extra channel exits before sending commit authorization. The receiver applies final directory metadata and performs its no-replace rename. A lost final acknowledgment means an unknown outcome. Check the target before retrying.
+- On a pull the controller owns the staged output. It waits for all SSH sessions to exit successfully before publishing. A successful SSH exit alone cannot authorize publication.
+- On a normal failure, discard the staged copy. A hard kill or a machine crash may leave private staging files. Preserve the source until [independent verification](verification.md) succeeds.
 
 ## Parallel reads, ordered output
 

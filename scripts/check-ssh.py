@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Test release Whisk against a temporary loopback sshd, including failure paths."""
+import filecmp
+import os
+from pathlib import Path
+import tempfile
+import time
+
+from ssh_fixture import BIN, executable, run, server
+
+
+def check_tree(source, copy):
+    files = {p.relative_to(source) for p in source.rglob('*')}
+    assert files == {p.relative_to(copy) for p in copy.rglob('*')}
+    for path in files | {Path('.')}:
+        a, b = source / path, copy / path
+        assert a.lstat().st_mode == b.lstat().st_mode, path
+        assert a.lstat().st_mtime_ns == b.lstat().st_mtime_ns, path
+        if a.is_symlink():
+            assert os.readlink(a) == os.readlink(b)
+        elif a.is_file():
+            assert filecmp.cmp(a, b, shallow=False), path
+    assert (copy / 'file').samefile(copy / 'sub/hard')
+    assert not (source / 'file').samefile(copy / 'file')
+
+
+def clean(root):
+    # The far side can still be unwinding a broken pipe when ssh returns.
+    for _ in range(100):
+        leftover = list(root.rglob('.whisk-*'))
+        if not leftover:
+            return
+        time.sleep(.02)
+    raise AssertionError(leftover)
+
+
+def check(root):
+    home = root / 'remote'
+    helper = home / '.local/bin/whisk'
+    fixture = root / 'local'
+    (fixture / 'sub/empty').mkdir(parents=True)
+    (fixture / 'file').write_bytes(os.urandom(17 * 1024 * 1024 + 73))
+    (fixture / 'file').chmod(0o751)
+    os.link(fixture / 'file', fixture / 'sub/hard')
+    (fixture / 'sub/link').symlink_to('../file')
+    (fixture / '.hidden').write_bytes(b'')
+    (fixture / ('a' * 173)).write_bytes(b'pax')
+    (fixture / 'café\nquotes \' " $HOME').write_text('unicode')
+    for i in range(1025):
+        (fixture / f'sub/f{i}').write_bytes(bytes([i % 251]) * (i + 1))
+    for width in (1, 4, 'auto'):
+        path = f'copy{width}'
+        run(root, 'local/file', 'loop:' + path, width)
+        assert filecmp.cmp(fixture / 'file', home / path, shallow=False)
+        assert filecmp.cmp(BIN, helper, shallow=False)
+        stamp = helper.stat().st_ino
+        run(root, 'loop:' + path, 'back' + path, width)
+        assert helper.stat().st_ino == stamp
+        assert filecmp.cmp(fixture / 'file', root / ('back' + path), shallow=False)
+    print('PASS  install, reuse, single file, 1/4/auto push and pull', flush=True)
+
+    for width in (1, 4):
+        name = f"set{width} ' ; $(touch BAD)\n"
+        (home / name).mkdir()
+        (root / name).mkdir()
+        run(root, 'local/', 'loop:' + name + '/', width)
+        check_tree(fixture, home / name / 'local')
+        run(root, 'loop:' + str(home / name / 'local'), name + '/', width)
+        check_tree(fixture, root / name / 'local')
+        assert not (home / 'BAD').exists() and not (root / 'BAD').exists()
+    run(root, 'local/.hidden', 'loop:empty')
+    run(root, 'loop:empty', 'zero')
+    assert not (root / 'zero').stat().st_size
+    print('PASS  directories, destination slashes, shell characters, metadata, links and empty files', flush=True)
+
+    for src, dst in [('local/file', 'loop:copy1'), ('loop:copy1', 'backcopy1'),
+                     ('local/file', 'loop:missing/out'), ('loop:copy1', 'missing/out'),
+                     ('local/file/', 'loop:nope'), ('loop:copy1/', 'nope'),
+                     ('loop:missing', 'nope'), ('missing', 'loop:nope'),
+                     ('loop:copy1', 'loop:nope')]:
+        run(root, src, dst, ok=False)
+    assert filecmp.cmp(home / 'copy1', root / 'backcopy1', shallow=False)
+    for base in (root, home):
+        (base / 'bad').mkdir()
+        (base / 'bad/a').symlink_to('../escape')
+        os.link(fixture / 'file', base / 'bad/z')
+        (base / 'pipe').mkdir()
+        os.mkfifo(base / 'pipe/fifo')
+    for width in (1, 4):
+        for src in ['bad', 'pipe']:
+            run(root, src, 'loop:nope', width, ok=False)
+            run(root, 'loop:' + src, 'nope', width, ok=False)
+            assert not (home / 'nope').exists() and not (root / 'nope').exists()
+            clean(root)
+    print('PASS  conflicts, missing paths, invalid links, special files and cleanup', flush=True)
+
+    helper.unlink()
+    helper.write_text('unrelated')
+    run(root, 'loop:empty', 'not-installed', ok=False)
+    assert helper.read_text() == 'unrelated'
+    helper.unlink()
+    executable(helper, 'echo "whisk 0.0.1"\n')
+    run(root, 'loop:empty', 'upgrade')
+    assert filecmp.cmp(BIN, helper, shallow=False)
+    helper.unlink()
+    run(root, 'loop:empty', 'fresh')
+    assert filecmp.cmp(BIN, helper, shallow=False)
+    (root / 'known').write_text('')
+    run(root, 'local/file', 'loop:untrusted', ok=False)
+    assert not (home / 'untrusted').exists()
+    clean(root)
+    print('PASS  helper protection, upgrade, fresh pull and host key rejection', flush=True)
+
+
+def limited(root):
+    (root / 'src').write_bytes(os.urandom(2 * 1024 * 1024 + 5))
+    for src, dst in [('src', 'loop:copy'), ('loop:copy', 'back')]:
+        log = run(root, src, dst, 4, expect=1)
+        assert 'unavailable' in log, log
+    assert filecmp.cmp(root / 'src', root / 'back', shallow=False)
+    clean(root)
+    print('PASS  server session limit falls back to a single channel', flush=True)
+
+
+if __name__ == '__main__':
+    for sessions, test in [(10, check), (2, limited)]:
+        with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+            root = Path(tmp)
+            with server(root, sessions):
+                test(root)

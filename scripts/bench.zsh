@@ -18,7 +18,7 @@ level=${PTAR_LEVEL:-2}
 }
 source_dir="$base/$tree"
 root=${0:A:h:h}
-bin=$root/target/release
+bin=$root/target/release/examples
 if [[ $mode == backup ]]; then
   (( $# <= 1 )) || { print -u2 'Choose one worker count per backup.'; exit 1; }
   : "${PTAR_DISK:?Set PTAR_DISK to an existing output directory}"
@@ -29,7 +29,7 @@ if [[ $mode == backup ]]; then
   fi
 fi
 
-cargo build --locked --release --bins --manifest-path "$root/Cargo.toml" --target-dir "$root/target"
+cargo build --locked --release --examples --manifest-path "$root/Cargo.toml" --target-dir "$root/target"
 keepawake=()
 if [[ -x /usr/bin/caffeinate ]]; then keepawake=(/usr/bin/caffeinate -i); fi
 case $mode in

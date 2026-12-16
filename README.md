@@ -1,6 +1,10 @@
-# Whisk
+<p align="center">
+  <img src="docs/assets/whisk.png" alt="" width="200">
+</p>
 
-Copy a file or directory to a new local path with one command.
+<h1 align="center">Whisk</h1>
+
+<p align="center">Copy files and directories locally or over SSH.</p>
 
 ```sh
 whisk photos backup/
@@ -18,7 +22,7 @@ The parent directory must exist. Whisk refuses to merge or overwrite an existing
 
 ## Try it
 
-Build with Rust and Cargo on macOS or Linux. The copy runs inside a single executable. It needs no external tar, compression tool, or helper process.
+Build with Rust and Cargo on macOS or Linux. Whisk is one executable. Local copies require no external tools. Remote copies use the system SSH client.
 
 ```sh
 cargo build --release --locked --bin whisk
@@ -35,7 +39,7 @@ echo 'hello' > "$demo/photos/note"
 diff -r "$demo/photos" "$demo/backup/photos"
 ```
 
-Use `-q` for errors only or `-v` for paths and queue statistics. Progress goes to the terminal on stderr. The final summary counts regular file data once per hard-link group. Use `--` before names starting with a dash and `./` before local names like `./a:b`.
+Use `-q` for errors only or `-v` for paths and local queue or SSH channel statistics. Progress goes to the terminal on stderr. The final summary counts regular file data once per hard-link group. Use `--` before names starting with a dash and `./` before local names like `./a:b`.
 
 ## What gets copied
 
@@ -43,16 +47,30 @@ Whisk includes hidden files and empty directories. It preserves regular file con
 
 Whisk stages the result beside the target. Publication requires both endpoints to succeed and the filesystem to support an atomic rename without replacement. The [verification guide](docs/verification.md) covers metadata limits, independent comparisons, and interrupted transfers.
 
-**Local copies only.** SSH provisioning, direct network transport, compression, filtering, and remote-to-remote copies are planned in the [design](docs/design.md). Remote operands fail before Whisk changes either endpoint.
+## Copy over SSH
+
+Use the same host name or alias that works with `ssh`. Relative remote paths start in the account's home directory.
+
+```sh
+whisk photos studio:backup/
+whisk studio:photos backup/
+whisk report.pdf user@studio:/data/annual.pdf
+```
+
+OpenSSH handles authentication, prompts and host-key verification. Put custom settings in `~/.ssh/config`. Whisk uses batch mode when stdin is not a terminal.
+
+Whisk installs or reuses `~/.local/bin/whisk` on the remote host. The account must allow commands and execution of the helper. Matching systems reuse the local binary. For a different OS or CPU, provide a compatible build beside the local executable (for example, `whisk-linux-x86_64`) or install it on the host. See [SSH setup](docs/design.md#ssh-authentication-and-setup).
+
+Whisk can use several channels over one SSH connection. It follows the network route SSH uses. Automatic Thunderbolt selection, direct remote-to-remote copies and filtering are planned in the [design](docs/design.md).
 
 ## Development
 
-Eight readers build one ordered tar/PAX stream. A bounded queue feeds a single Rust receiver. The [sender](src/sender.rs) and [ring](src/ring.rs) also power two standalone benchmark programs, `ptar` and `ring`. See the [benchmarks](docs/benchmarks.md) for measurements and reproduction steps.
+Eight readers build one ordered tar/PAX stream. A bounded queue feeds a Rust receiver with up to four concurrent writers. Single files stream directly through the decoder. The [sender](src/sender.rs) and [ring](src/ring.rs) also power two Cargo examples, [`ptar`](examples/ptar.rs) and [`ring`](examples/ring.rs). See the [benchmarks](docs/benchmarks.md) for measurements and reproduction steps.
 
 ```sh
 cargo test --locked
-cargo build --release --locked --bins
+cargo build --release --locked --examples
 ./scripts/check.zsh
 ```
 
-The final command uses zsh, zstd, and system tar to check compatibility independently of Whisk's receiver.
+The final command uses zsh, zstd, and system tar to check compatibility independently of Whisk's receiver. Run `python3 -B scripts/check-ssh.py` after the release build to test both directions with a disposable loopback SSH server.
