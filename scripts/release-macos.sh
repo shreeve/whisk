@@ -19,19 +19,22 @@ out=$(mktemp -d "$PWD/target/whisk-$version.XXXXXXXX")
 echo "Release directory: $out"
 app="$out/Whisk.app"
 contents="$app/Contents"
-mkdir -p "$contents"/{MacOS,Frameworks,Resources} "$out/feed" "$out/Whisk.iconset"
+mkdir -p "$contents"/{MacOS,Frameworks,Resources} "$out/feed"
 cp macos/Info.plist "$contents/"
 for field in CFBundleVersion CFBundleShortVersionString; do
   plutil -replace "$field" -string "$version" "$contents/Info.plist"
 done
 cp "$swift_bin/WhiskUpdater" target/release/whisk "$contents/MacOS/"
 [[ "$("$contents/MacOS/whisk" --version)" == "whisk $version" ]]
-for size in 16 32 128 256 512; do
-  name="$out/Whisk.iconset/icon_$size"x"$size"
-  sips -z "$size" "$size" docs/assets/whisk.png --out "$name.png" >/dev/null
-  sips -z "$((2*size))" "$((2*size))" docs/assets/whisk.png --out "$name@2x.png" >/dev/null
+# Compile the white tile and transparent mark together. A bare mark gets
+# an automatic gray backing from macOS.
+xcrun actool "$PWD/macos/Whisk.icon" --compile "$contents/Resources" \
+  --platform macosx --target-device mac --minimum-deployment-target 13.0 \
+  --app-icon Whisk --output-partial-info-plist "$out/icon.plist"
+for key in CFBundleIconFile CFBundleIconName; do
+  [[ "$(plutil -extract "$key" raw "$out/icon.plist")" == "$(plutil -extract "$key" raw "$contents/Info.plist")" ]]
 done
-iconutil -c icns "$out/Whisk.iconset" -o "$contents/Resources/Whisk.icns"
+[[ -s "$contents/Resources/Whisk.icns" && -s "$contents/Resources/Assets.car" ]]
 cp "$sparkle/LICENSE" "$contents/Resources/Sparkle-LICENSE.txt"
 framework="$contents/Frameworks/Sparkle.framework"
 ditto "$sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework" "$framework"

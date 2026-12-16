@@ -7,7 +7,8 @@
     <key>CFBundleIdentifier</key><string>com.github.shreeve.whisk</string>
     <key>CFBundleExecutable</key><string>WhiskUpdater</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleIconFile</key><string>Whisk.icns</string>
+    <key>CFBundleIconFile</key><string>Whisk</string>
+    <key>CFBundleIconName</key><string>Whisk</string>
     <key>CFBundleVersion</key><string>0.0.0</string>
     <key>CFBundleShortVersionString</key><string>0.0.0</string>
     <key>LSMinimumSystemVersion</key><string>13.0</string>

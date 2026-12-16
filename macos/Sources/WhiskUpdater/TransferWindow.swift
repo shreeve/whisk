@@ -13,7 +13,7 @@ struct TransferWindow: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 32, height: 32)
+                WhiskBadge(size: 32)
                 Text("Whisk").font(.system(size: 17, weight: .semibold))
                 Spacer()
                 Button {
@@ -194,6 +194,7 @@ struct UpdateSettings: View {
     @State private var available = false
     var body: some View {
         VStack(spacing: 14) {
+            WhiskBadge(size: 94)
             Text("Whisk " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""))
                 .font(.headline)
             Toggle("Automatically check for updates", isOn: $automatic)
