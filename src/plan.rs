@@ -1,7 +1,7 @@
 //! The controller parses both operands without opening either path.
 use std::ffi::OsString;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 
 #[derive(Debug, PartialEq)]
@@ -65,10 +65,36 @@ pub enum Placement {
 pub struct Filters {
     pub unsafe_links: bool,
     pub expected_file: Option<[u64; 3]>,
+    pub(crate) selected: Vec<OsString>,
     pub(crate) excluded: Vec<OsString>,
 }
 
 impl Filters {
+    pub fn select(&mut self, data: &[u8]) -> io::Result<()> {
+        let bad = || io::Error::other("expected distinct NUL-terminated top-level names");
+        if !self.selected.is_empty() || data.len() > 16 * 1024 * 1024 {
+            return Err(bad());
+        }
+        let mut names = Vec::new();
+        for name in data.strip_suffix(&[0]).ok_or_else(bad)?.split(|&b| b == 0) {
+            if name.is_empty()
+                || name == b"."
+                || name == b".."
+                || name.contains(&b'/')
+                || name.len() > 1024
+            {
+                return Err(bad());
+            }
+            names.push(OsString::from_vec(name.to_vec()));
+        }
+        names.sort_unstable();
+        if names.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(bad());
+        }
+        self.selected = names;
+        Ok(())
+    }
+
     pub fn exclude(&mut self, name: OsString) -> io::Result<()> {
         if std::path::Path::new(&name).file_name() != Some(name.as_os_str()) {
             return Err(io::Error::other(

@@ -1,7 +1,7 @@
 use serde_json::json;
 use std::env;
 use std::io::Write;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -20,6 +20,7 @@ The enclosing directory must exist. Existing targets are never replaced.
   -v, --verbose   Show paths, buffer waits, and transfer totals
   --json          Emit newline-delimited transfer events on stdout
   --unsafe-links  Preserve absolute or escaping symlinks (default skips and warns)
+  --files-from0   Copy only the top-level names listed on stdin, terminated by NUL
   --exclude NAME  Skip this exact name at any depth, repeatable
   -h, --help      Print help
   -V, --version   Print version";
@@ -80,6 +81,14 @@ fn run(structured: &mut bool) -> io::Result<()> {
                         .map(|s| s.parse::<u64>().map_err(|_| bad()))
                         .collect::<io::Result<Vec<_>>>()?;
                     filters.expected_file = Some(fields.try_into().map_err(|_| bad())?);
+                    continue;
+                }
+                Some("--files-from0") => {
+                    let mut names = Vec::new();
+                    io::stdin()
+                        .take(16 * 1024 * 1024 + 1)
+                        .read_to_end(&mut names)?;
+                    filters.select(&names)?;
                     continue;
                 }
                 Some("--unsafe-links") => {

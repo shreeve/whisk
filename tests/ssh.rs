@@ -97,3 +97,38 @@ fn unexpected_login_output_aborts_before_copying() {
     assert!(run(root, "file", "studio:copy", "noise", false).contains("SSH setup failed"));
     assert!(!root.join("remote/copy").exists());
 }
+
+#[test]
+fn selection_round_trips_without_unselected_siblings() {
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("source/folder")).unwrap();
+    fs::write(root.join("source/folder/.hidden"), b"content").unwrap();
+    fs::write(root.join("source/skip"), b"not selected").unwrap();
+    fs::write(root.join("source/#note"), b"note").unwrap();
+    fs::write(root.join("list"), b"folder\0#note\0").unwrap();
+    for (src, dest) in [("source", "studio:out"), ("studio:out", "back")] {
+        let result = Command::new(env!("CARGO_BIN_EXE_whisk"))
+            .args(["--files-from0", src, dest])
+            .current_dir(root)
+            .stdin(fs::File::open(root.join("list")).unwrap())
+            .env("FAULT", "")
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("WHISK_SSH_CHANNELS", "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!root.join("remote/out/skip").exists());
+        fs::write(root.join("remote/out/unselected"), b"stay").unwrap();
+    }
+    assert_eq!(
+        fs::read(root.join("back/folder/.hidden")).unwrap(),
+        b"content"
+    );
+    assert_eq!(fs::read(root.join("back/#note")).unwrap(), b"note");
+    assert!(!root.join("back/unselected").exists());
+}

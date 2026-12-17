@@ -322,3 +322,46 @@ fn hard_links_survive_multiple_batches_and_worker_wraparound() {
         dst.join("z").metadata().unwrap().ino()
     );
 }
+
+#[test]
+fn selection_is_literal_and_never_expands_to_the_parent() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src/-x\n[1]/empty")).unwrap();
+    fs::write(root.join("src/other"), b"private").unwrap();
+    fs::write(root.join("src/.dot"), b"yes").unwrap();
+    let list = root.join("list");
+    for names in [
+        "",
+        ".",
+        "..",
+        "other/",
+        "other/sub",
+        "/other",
+        "other\0other",
+        "missing",
+        "other\0\0",
+    ] {
+        fs::write(&list, format!("{names}\0")).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_whisk"))
+            .current_dir(root)
+            .args(["--files-from0", "src", "out"])
+            .stdin(File::open(&list).unwrap())
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{names:?}");
+        assert!(!root.join("out").exists());
+        no_staging(root);
+    }
+    fs::write(&list, b".dot\0-x\n[1]\0").unwrap();
+    assert!(Command::new(env!("CARGO_BIN_EXE_whisk"))
+        .current_dir(root)
+        .args(["--files-from0", "src", "out"])
+        .stdin(File::open(list).unwrap())
+        .status()
+        .unwrap()
+        .success());
+    assert!(root.join("out/-x\n[1]/empty").is_dir());
+    assert_eq!(fs::read(root.join("out/.dot")).unwrap(), b"yes");
+    assert!(!root.join("out/other").exists());
+}

@@ -48,9 +48,9 @@ fn bootstrap(session: &mut Session) -> io::Result<()> {
         }
         hello = line(session)?;
     }
-    if hello != "WHISK-5\n" {
+    if hello != "WHISK-6\n" {
         return Err(io::Error::other(
-            "SSH setup failed: expected WHISK-5 (check SSH access and remote shell output)",
+            "SSH setup failed: expected WHISK-6 (check SSH access and remote shell output)",
         ));
     }
     Ok(())
@@ -177,6 +177,12 @@ fn transfer(
                 ssh.write_all(&field.to_be_bytes())?;
             }
         }
+        let size: usize = plan.filters.selected.iter().map(|n| n.len() + 1).sum();
+        ssh.write_all(&(size as u32).to_be_bytes())?;
+        for name in &plan.filters.selected {
+            ssh.write_all(name.as_encoded_bytes())?;
+            ssh.write_all(&[0])?;
+        }
         ssh.write_all(&[plan.filters.excluded.len() as u8])?;
         for name in &plan.filters.excluded {
             wire::path(&mut ssh, name)?;
@@ -294,7 +300,7 @@ fn transfer(
 pub fn helper(mode: &OsStr) -> io::Result<()> {
     match mode.to_str() {
         Some("--whisk-protocol") => {
-            println!("WHISK-5");
+            println!("WHISK-6");
             Ok(())
         }
         Some("--whisk-peer") => peer(io::stdin().lock(), io::stdout().lock()),
@@ -331,7 +337,7 @@ fn ready(
 }
 
 fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
-    out.write_all(b"WHISK-5\n")?;
+    out.write_all(b"WHISK-6\n")?;
     out.flush()?;
     let [push, multi, force, transport, links] = wire::read(&mut input)?;
     if links > 3 || (push == 1 && links > 1) {
@@ -393,6 +399,15 @@ fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
                     *field = u64::from_be_bytes(wire::read(&mut input)?);
                 }
                 filters.expected_file = Some(expected);
+            }
+            let size = u32::from_be_bytes(wire::read(&mut input)?) as usize;
+            if size > 16 * 1024 * 1024 {
+                return Err(io::Error::other("selection too large"));
+            }
+            if size > 0 {
+                let mut data = vec![0; size];
+                input.read_exact(&mut data)?;
+                filters.select(&data)?;
             }
             for _ in 0..wire::read::<1>(&mut input)?[0] {
                 filters.exclude(wire::get_path(&mut input)?.into_os_string())?;

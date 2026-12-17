@@ -460,6 +460,18 @@ impl Walk {
             self.submit()?;
         }
         if let Some(path) = dir {
+            // An explicit selection must never enumerate unselected siblings.
+            if path == source.member {
+                if let Some(filters) = source.filters.filter(|f| !f.selected.is_empty()) {
+                    for name in &filters.selected {
+                        let child = path.join(name);
+                        let meta = fs::symlink_metadata(source.resolve(&child))
+                            .map_err(|e| at(&child, e))?;
+                        self.visit(source, child, meta.is_dir())?;
+                    }
+                    return Ok(());
+                }
+            }
             let mut children = Vec::new();
             for child in fs::read_dir(source.resolve(&path)).map_err(|e| at(&path, e))? {
                 let c = child.map_err(|e| at(&path, e))?;
@@ -483,6 +495,9 @@ impl Encoder {
         let is_dir = fs::symlink_metadata(source.disk)
             .map_err(|e| at(source.disk, e))?
             .is_dir();
+        if !is_dir && source.filters.is_some_and(|f| !f.selected.is_empty()) {
+            return Err(error("a selection requires a source directory"));
+        }
         if is_dir && source.filters.is_some_and(|f| f.expected_file.is_some()) {
             return Err(error("reviewed file became a directory"));
         }

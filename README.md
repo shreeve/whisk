@@ -72,6 +72,13 @@ Whisk includes hidden files and empty directories. It preserves regular file con
 
 Whisk warns and skips absolute symlinks and relative links that could escape the tree. Use `--unsafe-links` only for a trusted source to preserve those targets verbatim. Whisk never follows them during the copy. Opening a preserved link later can take you outside the destination.
 
+To copy selected siblings in a single stream, pass exact top-level names on standard input with `--files-from0`. Each name must end in a NUL byte. The source must be a directory. An empty list, a duplicate, a slash, or a missing name stops the copy. Only selected directories are traversed. The same syntax works for a pull.
+
+```sh
+printf '%s\0' Code Photos | whisk --files-from0 Data studio:NewData
+printf '%s\0' Code Photos | whisk --files-from0 studio:NewData Restored
+```
+
 Use `--exclude NAME` to skip every matching file or directory inside the source. Names match exactly at any depth. Repeat the flag for multiple names.
 
 ```sh
