@@ -1,6 +1,6 @@
 //! Parallel, ordered tar producer for macOS and Linux.
 //! Use a stable source tree. See docs/verification.md for metadata limits.
-use crate::plan::Filters;
+use crate::plan::{FileProgress, Filters};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions};
@@ -38,6 +38,14 @@ impl<'a> Source<'a> {
             .expect("walker stays under the root");
         if tail.as_os_str().is_empty() {
             self.disk.to_owned()
+        } else if let Some(filters) = self.filters.filter(|f| !f.roots.is_empty()) {
+            let mut parts = tail.iter();
+            let root = &filters.roots[parts.next().unwrap()];
+            if parts.as_path().as_os_str().is_empty() {
+                root.components().as_path().to_owned()
+            } else {
+                root.join(parts.as_path())
+            }
         } else {
             self.disk.join(tail)
         }
@@ -49,6 +57,8 @@ impl<'a> Source<'a> {
         }
         // The synthetic archive root is never subject to basename filters.
         Ok(name == self.member
+            || (name.parent() == Some(self.member)
+                && self.filters.is_some_and(|f| !f.roots.is_empty()))
             || !self.filters.is_some_and(|filters| {
                 filters
                     .excluded
@@ -241,6 +251,7 @@ trait Sink: Write {
     fn body(&mut self, input: &mut File, len: u64) -> io::Result<()>;
 }
 struct Slot {
+    files: FileProgress,
     bytes: Box<[u8]>,
     used: usize,
 }
@@ -306,6 +317,17 @@ impl Sink for Producer {
     }
 }
 fn entry(source: &Source, w: &mut Producer, p: &Path, nanos: bool) -> io::Result<()> {
+    if p == source.member && source.filters.is_some_and(|f| !f.roots.is_empty()) {
+        // No source owns the enclosing directory or supplies its permissions.
+        let mut root = tar::Header::new_ustar();
+        root.set_path(p)?;
+        root.set_entry_type(tar::EntryType::Directory);
+        root.set_size(0);
+        root.set_mode(0o700);
+        root.set_mtime(0);
+        root.set_cksum();
+        return w.write_all(root.as_bytes());
+    }
     let disk = source.resolve(p);
     let m = fs::symlink_metadata(&disk)?;
     if let Some(expected) = source.filters.and_then(|f| f.expected_file) {
@@ -317,9 +339,9 @@ fn entry(source: &Source, w: &mut Producer, p: &Path, nanos: bool) -> io::Result
         header(w, p, &m, b'5', None, nanos)
     } else if m.is_symlink() {
         let target = fs::read_link(&disk)?;
-        if source.filters.is_some_and(|f| !f.unsafe_links)
-            && crate::receiver::check_link(p, &target).is_err()
-        {
+        if source.filters.is_some_and(|f| {
+            !f.unsafe_links && crate::receiver::check_link(f.link_path(p), &target).is_err()
+        }) {
             eprintln!("whisk: skipping unsafe symlink {disk:?} -> {target:?}");
             return w.send(Piece::Skipped);
         }
@@ -330,6 +352,11 @@ fn entry(source: &Source, w: &mut Producer, p: &Path, nanos: bool) -> io::Result
         w.flush()?;
         w.send(Piece::Link(p.to_owned(), m))
     } else {
+        // Mark the slot containing this file's header. Only the ordered merge
+        // reports progress, so parallel readers cannot run the display ahead.
+        if source.filters.is_some_and(|f| f.sending.is_some()) {
+            w.reserve()?.files.advance(1, p);
+        }
         regular(w, &disk, p, &m, nanos)
     }
 }
@@ -360,6 +387,7 @@ fn merge(
     mut lanes: Vec<Lane>,
     nanos: bool,
 ) -> io::Result<(u64, u64)> {
+    let tracking = source.filters.and_then(|f| f.sending.as_ref());
     let mut skipped = 0;
     let mut w = BufWriter::with_capacity(MIB, out);
     let mut links = HashMap::<(u64, u64), PathBuf>::new();
@@ -378,12 +406,24 @@ fn merge(
             .map_err(|_| error("reader exited before finishing"))?
         {
             Piece::Data(mut buf) => {
+                if buf.files.files > 0 {
+                    if let Some(tracker) = tracking {
+                        tracker
+                            .lock()
+                            .unwrap()
+                            .advance(buf.files.files, &buf.files.path);
+                    }
+                    buf.files.files = 0;
+                }
                 w.write_all(&buf.bytes[..buf.used])?;
                 bytes += buf.used as u64;
                 buf.used = 0;
                 let _ = lane.recycle.send(buf);
             }
             Piece::Link(p, m) => {
+                if let Some(tracker) = tracking {
+                    tracker.lock().unwrap().advance(1, &p);
+                }
                 // Serialize the first occurrence and reference it in subsequent headers.
                 let mut counted = Counter(&mut w, 0);
                 if let Some(first) = links.get(&(m.dev(), m.ino())) {
@@ -462,8 +502,11 @@ impl Walk {
         if let Some(path) = dir {
             // An explicit selection must never enumerate unselected siblings.
             if path == source.member {
-                if let Some(filters) = source.filters.filter(|f| !f.selected.is_empty()) {
-                    for name in &filters.selected {
+                if let Some(filters) = source
+                    .filters
+                    .filter(|f| !f.roots.is_empty() || !f.selected.is_empty())
+                {
+                    for name in filters.roots.keys().chain(&filters.selected) {
                         let child = path.join(name);
                         let meta = fs::symlink_metadata(source.resolve(&child))
                             .map_err(|e| at(&child, e))?;
@@ -492,9 +535,10 @@ impl Encoder {
         if !(1..=32).contains(&jobs) || !(1..=4096).contains(&batch) {
             return Err(error("invalid reader count or batch size"));
         }
-        let is_dir = fs::symlink_metadata(source.disk)
-            .map_err(|e| at(source.disk, e))?
-            .is_dir();
+        let is_dir = source.filters.is_some_and(|f| !f.roots.is_empty())
+            || fs::symlink_metadata(source.disk)
+                .map_err(|e| at(source.disk, e))?
+                .is_dir();
         if !is_dir && source.filters.is_some_and(|f| !f.selected.is_empty()) {
             return Err(error("a selection requires a source directory"));
         }
@@ -519,6 +563,7 @@ impl Encoder {
                 for _ in 0..DEPTH {
                     recycle
                         .send(Slot {
+                            files: FileProgress::default(),
                             bytes: vec![0; MIB].into_boxed_slice(),
                             used: 0,
                         })

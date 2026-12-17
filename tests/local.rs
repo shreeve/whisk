@@ -365,3 +365,96 @@ fn selection_is_literal_and_never_expands_to_the_parent() {
     assert_eq!(fs::read(root.join("out/.dot")).unwrap(), b"yes");
     assert!(!root.join("out/other").exists());
 }
+
+#[test]
+fn multiple_sources_preserve_names_links_and_directory_boundaries() {
+    let tmp = tempdir().unwrap();
+    let p = tmp.path();
+    fs::create_dir_all(p.join("one/tree/empty")).unwrap();
+    fs::create_dir(p.join("two")).unwrap();
+    fs::write(p.join("one/tree/.hidden"), "hello").unwrap();
+    fs::hard_link(p.join("one/tree/.hidden"), p.join("two/-file")).unwrap();
+    fs::write(p.join("one/tree/skip"), "omit").unwrap();
+    fs::write(p.join("two/unselected"), "omit").unwrap();
+    symlink(".hidden", p.join("one/tree/link")).unwrap();
+    symlink("../outside", p.join("one/tree/escape")).unwrap();
+    fs::create_dir(p.join("existing")).unwrap();
+    fs::write(p.join("existing/keep"), "untouched").unwrap();
+    for dst in ["new", "existing/"] {
+        let log = cli(
+            p,
+            &["--exclude", "skip", "--", "two/-file", "one/tree/", dst],
+            true,
+        );
+        assert!(log.contains("skipping unsafe symlink"));
+        let dir = p.join(dst);
+        assert!(dir.join("tree/empty").is_dir());
+        assert!(dir.join("tree/link").is_symlink());
+        assert!(!dir.join("tree/escape").is_symlink());
+        assert!(!dir.join("tree/skip").exists());
+        assert!(!dir.join("unselected").exists());
+        assert_eq!(fs::read(dir.join("tree/link")).unwrap(), b"hello");
+        assert_eq!(
+            fs::metadata(dir.join("-file")).unwrap().ino(),
+            fs::metadata(dir.join("tree/.hidden")).unwrap().ino()
+        );
+        no_staging(&dir);
+    }
+    assert_eq!(fs::read(p.join("existing/keep")).unwrap(), b"untouched");
+}
+
+#[test]
+fn a_batch_never_merges_or_publishes_before_every_source_succeeds() {
+    let tmp = tempdir().unwrap();
+    let p = tmp.path();
+    fs::create_dir_all(p.join("z/sub")).unwrap();
+    fs::create_dir(p.join("out")).unwrap();
+    fs::write(p.join("a"), "first").unwrap();
+    fs::write(p.join("z/a"), "duplicate").unwrap();
+    symlink("missing", p.join("out/z")).unwrap();
+    symlink("z", p.join("alias")).unwrap();
+    for args in [
+        ["a", "z", "out"],
+        ["a", "z/a", "new"],
+        ["a", "z", "absent/"],
+        ["a", "z", "alias/sub/"],
+        ["a", "z", "alias/new"],
+        ["a", "missing", "new"],
+        ["a", "alias/", "new"],
+        ["a/", "z", "new"],
+        ["a", "z", "a"],
+    ] {
+        cli(p, &args, false);
+    }
+    let _socket = UnixListener::bind(p.join("z/socket")).unwrap();
+    cli(p, &["a", "z", "new"], false);
+    assert!(!p.join("new").exists());
+    assert!(!p.join("out/a").exists());
+    assert!(p.join("out/z").is_symlink());
+    assert_eq!(fs::read(p.join("a")).unwrap(), b"first");
+    no_staging(&p.join("out"));
+}
+
+#[test]
+fn a_late_conflict_stops_the_batch_before_the_first_rename() {
+    let tmp = tempdir().unwrap();
+    let p = tmp.path();
+    fs::create_dir(p.join("out")).unwrap();
+    for name in ["a", "z"] {
+        fs::write(p.join(name), "data").unwrap();
+    }
+    let plan = Plan::from_sources(
+        vec![p.join("a").into(), p.join("z").into()],
+        p.join("out").into(),
+        Default::default(),
+    )
+    .unwrap();
+    let result = whisk::copy(&plan, |_| fs::write(p.join("out/z"), "winner").unwrap());
+    assert_eq!(
+        result.unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(fs::read(p.join("out/z")).unwrap(), b"winner");
+    assert!(!p.join("out/a").exists());
+    no_staging(&p.join("out"));
+}

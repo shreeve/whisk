@@ -1,6 +1,6 @@
 # How Whisk moves data
 
-`whisk SOURCE DESTINATION` copies files and directories locally or over SSH. One remote operand selects a push or pull. Two remote operands are recognized and rejected before either machine is contacted. SSH controls remote transfers. File data can travel over SSH or direct TLS. Automatic interface selection and three-machine transfers remain planned.
+`whisk SOURCE... DESTINATION` copies one or more files and directories locally or over SSH. All sources must be local or share one SSH host. Only one side can be remote. SSH controls remote transfers. Whisk prefers an available, verified Thunderbolt Bridge for direct TLS and can also carry data over SSH.
 
 ## Local pipeline
 
@@ -12,12 +12,12 @@ source tree → sorted walker → 8 readers → ordered tar/PAX encoder
 new target ← no-replace rename ← staged copy ← Rust receiver
 ```
 
-1. [Parse both operands](../src/plan.rs). Keep the raw destination slash. Check the source type, resolve the destination parent, reject conflicts, and compare filesystem identities along the parent chain to prevent copying a tree into itself.
+1. [Parse the operands](../src/plan.rs). Keep the raw destination slash. Check the source type, resolve the destination parent, reject conflicts, and compare filesystem identities along the parent chain to prevent copying a tree into itself.
 2. [Prepare a private staging directory](../src/lib.rs) beside the final target. The walker aborts if it encounters this staging name inside the source. The source name determines the external layout. The stream uses a fixed `root` member for both files and directories, including all hard-link references.
 3. [Read in parallel](../src/sender.rs) in batches of 32. Encode fractional modification times with PAX. Eight workers each have eight 1 MiB payload blocks. A single coordinator emits the ordered stream into a [recycling pipe](../src/ring.rs) with sixteen 1 MiB blocks. The sender flushes the last partial block explicitly. Payload capacity is bounded. Directory lists, metadata, and link maps use additional memory.
 4. [Decode in order](../src/receiver.rs) with the Rust `tar` crate. Dispatch independent small files to at most three background writers. The decoder is the fourth writer. It streams large files and handles overflow. Close the input on failure to unblock the sender.
 5. Validate the archive terminator, join the writers, and compare completed file bytes with declared sizes. Resolve hard links after their files exist. Create symlinks last. By default the sender warns and skips absolute or potentially escaping links. The receiver independently rejects unsafe targets unless the caller chose `--unsafe-links`. This option preserves the link text and never relaxes validation of member paths or hard links.
-6. Join the sender, require success at both ends, and compare entry and stream byte counts. Apply directory metadata from children to parents. Publish with an atomic no-replace rename. Any target created during the copy wins the race. Record elapsed time through publication and measure independent verification separately.
+6. Join the sender, require success at both ends, and compare entry and stream byte counts. Apply directory metadata from children to parents. Publish each target with an atomic no-replace rename. Any target created during the copy wins the race. Record elapsed time through publication and measure independent verification separately.
 
 The `ptar` and `ring` Cargo examples exercise the same code. `ptar` accepts a user-selected archive root and `ring` relays raw bytes. The integrated copy never starts either program or writes an intermediate archive.
 
@@ -59,7 +59,13 @@ B uses its own SSH access to A and C to start both ends and coordinate the trans
 
 ## Operand semantics
 
-Parse both operands independently. Each names a path and an optional SSH host, including an optional user. Preserve the destination's trailing slash before normalizing paths. A trailing slash appends the source basename. Without it, the destination names the target itself.
+Parse the operands independently. Each names a path and an optional SSH host, including an optional user. Preserve the destination's trailing slash before normalizing paths. For a single source, a trailing slash appends the source basename. Without it, the destination names the target itself.
+
+For multiple sources, the final operand names a directory. A trailing slash requires it to exist. Without the slash, a missing directory becomes the new target. The controller validates distinct basenames and a common source host. The sender walks only the named roots in byte order under a synthetic archive directory. Each root retains its own symlink boundary. One encoder, hard-link map, transport, and receiver serve the batch.
+
+On push the controller sends the basenames for conflict checks. On pull it sends the source paths so the remote sender can open them. The receiver checks the top-level archive members against the request and excludes the synthetic directory from the reported entry count. In an existing directory, Whisk checks all names before receiving data and again before publication. It publishes one item at a time without replacement. An interruption or a late race during those renames can leave a subset published. A new directory is published as a unit.
+
+The `--files-from0` interface takes a single directory and a NUL-terminated selection of its immediate children. PairSync uses this form to avoid argument length limits and stage a complete selection in one transfer.
 
 | Command run on B | Source | Result |
 | --- | --- | --- |
@@ -67,7 +73,8 @@ Parse both operands independently. Each names a path and an optional SSH host, i
 | `whisk ./photos studio:incoming/` | B | `studio` creates `~/incoming/photos`. |
 | `whisk ./photos studio:incoming` | B | `studio` creates `~/incoming` with the contents of `photos`. |
 | `whisk A:photos ./incoming/` | A | B creates `./incoming/photos`. |
-| `whisk A:photos C:/archive/` | A | C creates `/archive/photos`. |
+| `whisk A:photos A:docs/notes ./incoming/` | A | B creates `./incoming/photos` and `./incoming/notes`. |
+| `whisk A:photos C:/archive/` | A | Remote-to-remote transfers are planned. |
 
 Each endpoint resolves its own paths. Local relative paths start in the invoking directory. Remote relative paths start in the remote account's home, and absolute paths stay absolute. Let the controller's SSH client resolve aliases, usernames, and connection settings. An alias known to B may mean nothing to A or C.
 
@@ -113,7 +120,7 @@ With `--json`, stdout carries newline-delimited JSON. A failure can occur before
 | Event | Meaning |
 | --- | --- |
 | `route` | `transport` is `local`, `ssh` with `channels`, `direct`, or `thunderbolt` with `local` and `peer` IPv4 addresses. |
-| `progress` | Cumulative `bytes` and `elapsed_ms` from the start of the copy. The `kind` is `archive` on push and `file` on pull and local copies. Samples are spaced about 100 ms apart, plus a final sample. |
+| `progress` | Cumulative `bytes` and `elapsed_ms` from the start of the copy. The `kind` is `archive` on push and `file` on pull and local copies. After the first regular file, `files` counts file paths reached, including hard links, and `path` gives the most recent name relative to the copy root. Samples are spaced about 100 ms apart, plus a final sample. The sender reports in archive order. No preliminary scan is required. |
 | `complete` | After publication and acknowledgment, report `entries`, regular file `bytes`, `archive_bytes`, `target` and `elapsed_ms`. |
 | `error` | A diagnostic in `message`, followed by a failing exit status. |
 

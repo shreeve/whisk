@@ -349,7 +349,7 @@ impl Pipe {
         self,
         stage: &Path,
         control: &mut impl Read,
-        unsafe_links: bool,
+        filters: &Filters,
         progress: impl FnMut(u64),
     ) -> io::Result<(receiver::Prepared, u64)> {
         // Decrypt the next blocks while the receiver writes the current one.
@@ -358,7 +358,7 @@ impl Pipe {
         let (tx, mut rx) = ring::pipe(8, 256 * 1024);
         let (received, bytes) = thread::scope(|scope| -> io::Result<_> {
             let reader = scope.spawn(move || tx.pump(self));
-            let prepared = receiver::receive(&mut rx, stage, WRITERS, unsafe_links, progress);
+            let prepared = receiver::receive(&mut rx, stage, WRITERS, filters, progress);
             let bytes = rx.bytes;
             drop(rx);
             if prepared.is_err() {
@@ -479,7 +479,12 @@ mod tests {
             let mut counts = Vec::new();
             wire::counts(&mut counts, sent.entries, sent.bytes).unwrap();
             assert!(server
-                .prepare(tmp.path(), &mut counts.as_slice(), false, |_| {})
+                .prepare(
+                    tmp.path(),
+                    &mut counts.as_slice(),
+                    &Filters::default(),
+                    |_| {}
+                )
                 .is_err());
         });
     }

@@ -10,7 +10,7 @@
 whisk photos backup/
 ```
 
-A trailing slash on the **destination** appends the source name. Leave it off to choose the exact name of the copy.
+With one source, a trailing slash on the **destination** appends the source name. Leave it off to choose the exact name of the copy.
 
 | Command | Result |
 | --- | --- |
@@ -19,6 +19,20 @@ A trailing slash on the **destination** appends the source name. Leave it off to
 | `whisk report.pdf archive/annual.pdf` | Copies and renames one file inside `archive`. |
 
 The parent directory must exist. Whisk refuses to merge or overwrite an existing target. A slash on the source requires a directory and leaves the layout unchanged.
+
+## Copy several items at once
+
+Put the destination last. Whisk sends all the sources in one ordered stream, even if they come from different folders.
+
+```sh
+whisk photos notes.txt projects/code backup/
+whisk photos notes.txt projects/code studio:backup/
+whisk studio:photos studio:notes.txt studio:projects/code restored
+```
+
+With multiple sources, the destination is a directory. Each item keeps its last name, so the first command creates `backup/photos`, `backup/notes.txt`, and `backup/code`. A final slash requires an existing directory. Without the slash, Whisk can also create the directory. On a pull, repeat the same SSH host for each source.
+
+Whisk rejects duplicate names and existing children before copying. It stages the whole batch before publication. A new directory appears in one rename. In an existing directory, each item appears in a separate no-replace rename. If publication is interrupted, some items may already be present.
 
 ## Install on macOS
 
@@ -64,7 +78,7 @@ Use `-q` for warnings and errors only or `-v` for paths and local queue or remot
 
 ### Read progress from another program
 
-Run `whisk --json SOURCE DESTINATION` for one JSON object per line on stdout. Keep stderr open for SSH diagnostics and warnings. See [transfer events](docs/design.md#transfer-events) for the fields and completion rules.
+Run `whisk --json SOURCE... DESTINATION` for one JSON object per line on stdout. Keep stderr open for SSH diagnostics and warnings. See [transfer events](docs/design.md#transfer-events) for the fields and completion rules.
 
 ## What gets copied
 
@@ -72,7 +86,7 @@ Whisk includes hidden files and empty directories. It preserves regular file con
 
 Whisk warns and skips absolute symlinks and relative links that could escape the tree. Use `--unsafe-links` only for a trusted source to preserve those targets verbatim. Whisk never follows them during the copy. Opening a preserved link later can take you outside the destination.
 
-To copy selected siblings in a single stream, pass exact top-level names on standard input with `--files-from0`. Each name must end in a NUL byte. The source must be a directory. An empty list, a duplicate, a slash, or a missing name stops the copy. Only selected directories are traversed. The same syntax works for a pull.
+To copy selected siblings in a single stream, pass exact top-level names on standard input with `--files-from0`. Each name must end in a NUL byte. This option takes a single source directory. An empty list, a duplicate, a slash, or a missing name stops the copy. Only selected directories are traversed. The same syntax works for a pull.
 
 ```sh
 printf '%s\0' Code Photos | whisk --files-from0 Data studio:NewData

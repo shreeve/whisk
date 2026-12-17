@@ -48,9 +48,9 @@ fn bootstrap(session: &mut Session) -> io::Result<()> {
         }
         hello = line(session)?;
     }
-    if hello != "WHISK-6\n" {
+    if hello != "WHISK-7\n" {
         return Err(io::Error::other(
-            "SSH setup failed: expected WHISK-6 (check SSH access and remote shell output)",
+            "SSH setup failed: expected WHISK-7 (check SSH access and remote shell output)",
         ));
     }
     Ok(())
@@ -120,7 +120,7 @@ fn transfer(
 ) -> io::Result<Report> {
     let push = plan.destination.host.is_some();
     let src = if push {
-        source_path(&plan.source.path)?
+        resolve_source(&plan.source.path, &plan.filters)?
     } else {
         plan.source.path.clone()
     };
@@ -159,14 +159,25 @@ fn transfer(
     });
     bootstrap(&mut ssh)?;
     let start = Instant::now();
+    let batch = !plan.filters.roots.is_empty();
     ssh.write_all(&[
         u8::from(push),
         u8::from(multi),
         u8::from(requested.is_some()),
         mode as u8,
         u8::from(plan.filters.unsafe_links)
-            | (u8::from(!push && plan.filters.expected_file.is_some()) << 1),
+            | (u8::from(!push && plan.filters.expected_file.is_some()) << 1)
+            | (u8::from(batch) << 2),
     ])?;
+    if batch {
+        // The receiver only needs basenames. Only a remote sender needs full paths.
+        let mut paths = Vec::new();
+        for (name, path) in &plan.filters.roots {
+            wire::path(&mut paths, if push { name } else { path.as_os_str() })?;
+        }
+        wire::path(&mut paths, OsStr::new(""))?;
+        ssh.write_all(&paths)?;
+    }
     if push {
         wire::path(&mut ssh, dst.as_os_str())?;
         wire::path(&mut ssh, src.file_name().unwrap_or_default())?;
@@ -190,6 +201,7 @@ fn transfer(
     }
     let name = wire::initial_path(&mut ssh)?;
     if !push
+        && !batch
         && plan.destination.trailing_slash
         && src.file_name().is_some_and(|part| part != name.as_os_str())
     {
@@ -260,35 +272,27 @@ fn transfer(
             return Err(unknown(io::Error::other("missing acknowledgment")));
         }
         ssh.finish()?;
-        let target = if plan.destination.trailing_slash {
+        let target = if !batch && plan.destination.trailing_slash {
             dst.join(src.file_name().unwrap_or_default())
         } else {
             dst.clone()
         };
         Ok(report(target, sent.entries, bytes, sent.bytes, transport))
     } else {
-        let target = target_path(dst, name.as_os_str())?;
-        let stage = staging(&target)?;
+        let target = Destination::new(dst, name.as_os_str(), &plan.filters)?;
+        let stage = target.staging()?;
         wire::path(&mut ssh, stage.path().file_name().unwrap())?;
         let (received, bytes) = match pipe {
-            Some(data) => {
-                data.prepare(stage.path(), &mut ssh, plan.filters.unsafe_links, progress)?
-            }
-            None => wire::prepare(
-                &mut ssh,
-                &mut extra,
-                stage.path(),
-                plan.filters.unsafe_links,
-                progress,
-            )?,
+            Some(data) => data.prepare(stage.path(), &mut ssh, &plan.filters, progress)?,
+            None => wire::prepare(&mut ssh, &mut extra, stage.path(), &plan.filters, progress)?,
         };
         for lane in extra {
             lane.finish()?;
         }
         ssh.finish()?;
-        commit(stage.path(), &target, &received)?;
+        target.commit(stage.path(), &received)?;
         Ok(report(
-            target,
+            target.path,
             received.entries,
             received.bytes,
             bytes,
@@ -300,7 +304,7 @@ fn transfer(
 pub fn helper(mode: &OsStr) -> io::Result<()> {
     match mode.to_str() {
         Some("--whisk-protocol") => {
-            println!("WHISK-6");
+            println!("WHISK-7");
             Ok(())
         }
         Some("--whisk-peer") => peer(io::stdin().lock(), io::stdout().lock()),
@@ -337,20 +341,39 @@ fn ready(
 }
 
 fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
-    out.write_all(b"WHISK-6\n")?;
+    out.write_all(b"WHISK-7\n")?;
     out.flush()?;
-    let [push, multi, force, transport, links] = wire::read(&mut input)?;
-    if links > 3 || (push == 1 && links > 1) {
-        return Err(io::Error::other("invalid link policy"));
+    let [push, multi, force, transport, options] = wire::read(&mut input)?;
+    if options > 7 || (options & 2 != 0 && (push == 1 || options & 4 != 0)) {
+        return Err(io::Error::other("invalid copy options"));
     }
-    let unsafe_links = links & 1 == 1;
+    let mut filters = Filters {
+        unsafe_links: options & 1 != 0,
+        ..Default::default()
+    };
+    if options & 4 != 0 {
+        let mut remaining = 16 * MIB;
+        loop {
+            let path = wire::get_path(&mut input)?;
+            if path.as_os_str().is_empty() {
+                break;
+            }
+            remaining = remaining
+                .checked_sub(path.as_os_str().len() + 4)
+                .ok_or_else(|| io::Error::other("source list too large"))?;
+            filters.add_root(path)?;
+        }
+        if filters.roots.len() < 2 {
+            return Err(io::Error::other("expected multiple sources"));
+        }
+    }
     let mode = Mode::parse(transport)?;
     let path = wire::get_path(&mut input)?;
     match push {
         1 => {
             let basename = wire::get_path(&mut input)?;
-            let (target, stage) = match target_path(&path, basename.as_os_str())
-                .and_then(|target| staging(&target).map(|stage| (target, stage)))
+            let (target, stage) = match Destination::new(&path, basename.as_os_str(), &filters)
+                .and_then(|target| target.staging().map(|stage| (target, stage)))
             {
                 Ok(pair) => pair,
                 Err(e) => return wire::fail(&mut out, &e),
@@ -363,8 +386,8 @@ fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
                 mode,
             )?;
             let result = match pipe {
-                Some(data) => data.prepare(stage.path(), &mut input, unsafe_links, |_| {}),
-                None => wire::prepare(&mut input, &mut extra, stage.path(), unsafe_links, |_| {}),
+                Some(data) => data.prepare(stage.path(), &mut input, &filters, |_| {}),
+                None => wire::prepare(&mut input, &mut extra, stage.path(), &filters, |_| {}),
             };
             // Send the cause before a large staging directory starts cleanup.
             let (received, bytes) = match result {
@@ -382,18 +405,14 @@ fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
             out.write_all(&received.bytes.to_be_bytes())?;
             out.flush()?;
             wire::expect(&mut input, b"CMIT")?;
-            if let Err(e) = commit(stage.path(), &target, &received) {
+            if let Err(e) = target.commit(stage.path(), &received) {
                 return wire::fail(&mut out, &e);
             }
             out.write_all(b"DONE")?;
             out.flush()
         }
         0 => {
-            let mut filters = plan::Filters {
-                unsafe_links,
-                ..Default::default()
-            };
-            if links & 2 != 0 {
+            if options & 2 != 0 {
                 let mut expected = [0; 3];
                 for field in &mut expected {
                     *field = u64::from_be_bytes(wire::read(&mut input)?);
@@ -412,14 +431,9 @@ fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
             for _ in 0..wire::read::<1>(&mut input)?[0] {
                 filters.exclude(wire::get_path(&mut input)?.into_os_string())?;
             }
-            let source = match source_path(&path) {
+            let source = match resolve_source(&path, &filters) {
                 Ok(source) => source,
-                Err(e) => {
-                    return wire::fail(
-                        &mut out,
-                        &io::Error::new(e.kind(), format!("source {path:?}: {e}")),
-                    )
-                }
+                Err(e) => return wire::fail(&mut out, &e),
             };
             let (pipe, mut extra) = ready(
                 &mut out,

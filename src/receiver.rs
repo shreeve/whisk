@@ -1,5 +1,5 @@
 //! Streaming decoder for the single-root tar/PAX stream emitted by the sender.
-use crate::ROOT;
+use crate::{plan::Filters, ROOT};
 use filetime::FileTime;
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
@@ -211,14 +211,14 @@ pub(crate) fn receive(
     input: impl Read,
     stage: &Path,
     writers: usize,
-    unsafe_links: bool,
+    filters: &Filters,
     mut progress: impl FnMut(u64),
 ) -> io::Result<Prepared> {
     let written = AtomicU64::new(0);
     let mut last = 0;
     let mut report = || {
         let bytes = written.load(Relaxed);
-        if bytes > last {
+        if bytes > last || filters.receiving.is_some() {
             progress(bytes);
             last = bytes;
         }
@@ -232,7 +232,7 @@ pub(crate) fn receive(
             next: 0,
             written: &written,
         };
-        let parsed = decode(input, stage, &mut pool, unsafe_links, &mut report);
+        let parsed = decode(input, stage, &mut pool, filters, &mut report);
         pool.join()?;
         parsed
     })?;
@@ -248,11 +248,12 @@ fn decode(
     input: impl Read,
     stage: &Path,
     pool: &mut Writers<'_, '_>,
-    unsafe_links: bool,
+    filters: &Filters,
     mut report: impl FnMut(),
 ) -> io::Result<Prepared> {
     let mut result = Prepared::default();
     let mut archive = tar::Archive::new(input);
+    let mut roots = 0;
 
     let mut buf = vec![0u8; crate::MIB];
     for item in archive.entries()? {
@@ -263,6 +264,31 @@ fn decode(
         let kind = entry.header().entry_type();
         if result.entries == 0 && (name != Path::new(ROOT) || !(kind.is_dir() || kind.is_file())) {
             return Err(invalid("expected one file or directory root"));
+        }
+        if !filters.roots.is_empty() {
+            if name == Path::new(ROOT) {
+                if !kind.is_dir() {
+                    return Err(invalid("expected a batch directory"));
+                }
+                fs::create_dir(&path)?;
+                fs::set_permissions(&path, Permissions::from_mode(0o700))?;
+                result.entries += 1;
+                continue;
+            }
+            if name.parent() == Some(Path::new(ROOT)) {
+                if !filters.roots.contains_key(name.file_name().unwrap())
+                    || !(kind.is_dir() || kind.is_file() || kind.is_hard_link())
+                {
+                    return Err(invalid("unexpected batch member"));
+                }
+                roots += 1;
+            }
+        }
+        if kind.is_file() || kind.is_hard_link() {
+            if let Some(tracker) = &filters.receiving {
+                tracker.lock().unwrap().advance(1, &name);
+                report();
+            }
         }
         let attrs = Attributes::read(&mut entry)?;
         if kind.is_dir() {
@@ -299,8 +325,8 @@ fn decode(
                 let first = stage.join(member(&target)?);
                 result.hard_links.push((path, first));
             } else {
-                if !unsafe_links {
-                    check_link(&name, &target).map_err(|e| {
+                if !filters.unsafe_links {
+                    check_link(filters.link_path(&name), &target).map_err(|e| {
                         io::Error::new(e.kind(), format!("{e}: {name:?} -> {target:?}"))
                     })?;
                 }
@@ -314,6 +340,10 @@ fn decode(
             return Err(invalid("unsupported archive entry"));
         }
         result.entries += 1;
+    }
+
+    if roots != filters.roots.len() {
+        return Err(invalid("incomplete batch"));
     }
 
     // The tar iterator consumes one zero block (and also accepts plain EOF).
@@ -355,9 +385,15 @@ mod tests {
         let bytes = archive.into_inner().unwrap();
         for writers in [1, 2, 4, 8] {
             let dir = tempfile::tempdir().unwrap();
-            let err = receive(bytes.as_slice(), dir.path(), writers, false, |_| {})
-                .err()
-                .expect("duplicate member");
+            let err = receive(
+                bytes.as_slice(),
+                dir.path(),
+                writers,
+                &Filters::default(),
+                |_| {},
+            )
+            .err()
+            .expect("duplicate member");
             assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
             let contents = fs::read_to_string(dir.path().join("root/same")).unwrap();
             assert!(contents == "first" || contents == "second");
@@ -395,10 +431,16 @@ mod tests {
         for writers in [1, 2, 4, 8] {
             let dest = tempfile::tempdir().unwrap();
             let mut last = 0;
-            let received = receive(bytes.as_slice(), dest.path(), writers, false, |n| {
-                assert!(n > last && n <= expected);
-                last = n;
-            })
+            let received = receive(
+                bytes.as_slice(),
+                dest.path(),
+                writers,
+                &Filters::default(),
+                |n| {
+                    assert!(n > last && n <= expected);
+                    last = n;
+                },
+            )
             .unwrap();
             assert_eq!(last, expected);
             assert_eq!(received.bytes, expected);
@@ -437,7 +479,7 @@ mod tests {
         .unwrap();
         let check = |data: &[u8]| {
             let dir = tempfile::tempdir().unwrap();
-            receive(data, dir.path(), 4, false, |_| {}).is_ok()
+            receive(data, dir.path(), 4, &Filters::default(), |_| {}).is_ok()
         };
         assert!(check(&bytes));
         for size in [

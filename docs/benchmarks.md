@@ -268,3 +268,32 @@ On the same two Macs, each new folder contained one 256 MiB file made from a rep
 | Speedup | **1.65×** | **1.68×** |
 
 These numbers describe the transfer step within PairSync. The standalone CLI table measures a different workload.
+
+## Multi-source copies over a 40 Gb/s Thunderbolt Bridge
+
+Both Macs reported a 40 Gb/s connection. Five-second iperf3 runs bound to the bridge measured 4.710 GB/s push and 4.707 GB/s pull with one TCP stream. Four streams reached 4.701 and 4.709 GB/s. These are receiver rates from memory to memory. The nominal link rate is 5 GB/s.
+
+### Four large files
+
+Each run copied four 512 MiB files to an existing directory. Each file repeated its own random 1 MiB block. One process took all four paths. The two-process and four-process trials divided those same paths evenly among independent commands. Each used the SSH hostname, negotiated direct TLS over Thunderbolt, and emitted JSON progress.
+
+| Concurrent Whisk processes | Push | Pull |
+| ---: | ---: | ---: |
+| 1 | 2.990 GB/s | 2.609 GB/s |
+| 2 | 2.901 GB/s | 2.728 GB/s |
+| 4 | 2.717 GB/s | 2.682 GB/s |
+
+Medians cover three trials each, from launching the first process through exit of the last. Each direction passed an independent SHA-256 comparison of every file. The extra processes modestly improved median pull throughput and reduced push throughput. Independent processes also repeat setup and have separate publication boundaries.
+
+### A folder and three files
+
+The mixed batch held 4,096 random 128 KiB files in 32 subdirectories, one empty directory, a symlink, a hard link across selected roots, a three-byte hidden file, and a 512 MiB random file from a second parent. Whisk reported 4,099 file paths, 4,134 entries, and 1,073,741,827 payload bytes. The destination contained only the selected items.
+
+| Single Whisk invocation | Push | Pull |
+| --- | ---: | ---: |
+| Direct TLS, hostname | 1.945 GB/s | 1.099 GB/s |
+| Four SSH channels, bridge address | 0.885 GB/s | 0.835 GB/s |
+
+The mixed test alternated transports for three rounds with the same source. Bridge interface counters confirmed the cable carried the payload. Direct TLS used an existing destination for push and a new destination for pull. SSH used the reverse layout. These are end-to-end workload measurements. In six additional rounds with freshly generated fixtures, direct TLS medians were 2.268 GB/s push and 1.951 GB/s pull.
+
+The mixed and fresh runs use Whisk's elapsed time through publication and acknowledgment, with JSON progress enabled. Independent verification compared names, modes, nanosecond modification times, SHA-256 content hashes, link targets, and hard-link groups. A first-install check exposed an installer mask affecting symlink permissions. Two fresh installations passed the same comparison after restoring the account's mask before starting the helper. [Individual trials](multi-source-trials.csv) include separate verification times. All copies use buffered I/O without a durable flush.

@@ -8,12 +8,15 @@ use std::time::{Duration, Instant};
 use whisk::plan::{Filters, Plan};
 use whisk::Transport;
 
-const HELP: &str = "Usage: whisk [OPTIONS] [--] SOURCE DESTINATION
+const HELP: &str = "Usage: whisk [OPTIONS] [--] SOURCE... DESTINATION
 
-Copy a file or directory into a new target. One end may be [USER@]HOST:PATH.
+Copy files and directories in one transfer. One end may be [USER@]HOST:PATH.
+For a pull, specify the same SSH host on every source.
 SSH uses your normal OpenSSH config and starts ~/.local/bin/whisk on the host.
 WHISK_TRANSPORT=auto|ssh|direct selects the remote data path (default auto).
-A final / on DESTINATION appends the source name.
+One source: append / to copy into an existing directory, or give a new target.
+Multiple sources: keep each name in a destination directory. A final / requires
+an existing directory. Without /, a missing directory is created.
 The enclosing directory must exist. Existing targets are never replaced.
 
   -q, --quiet     Report warnings and errors only
@@ -121,16 +124,17 @@ fn run(structured: &mut bool) -> io::Result<()> {
     if quiet && verbose {
         return Err(io::Error::other("choose either --quiet or --verbose"));
     }
-    let [src, dst]: [std::ffi::OsString; 2] =
-        operands.try_into().map_err(|_| io::Error::other(HELP))?;
-    let mut plan = Plan::new(src, dst)?;
-    plan.filters = filters;
+    if operands.len() < 2 {
+        return Err(io::Error::other(HELP));
+    }
+    let dst = operands.pop().unwrap();
+    let mut plan = Plan::from_sources(operands, dst, filters)?;
     plan.ssh_control = control;
     if verbose {
         eprintln!(
             "whisk: {:?}  {:?} -> {:?}",
             plan.placement(),
-            plan.source.path,
+            plan.sources(),
             plan.destination.path
         );
     }
@@ -141,6 +145,9 @@ fn run(structured: &mut bool) -> io::Result<()> {
     let start = Instant::now();
     let mut last = start;
     let interactive = !json && !quiet && io::stderr().is_terminal();
+    if json || interactive {
+        plan.track_files();
+    }
     let unit = if plan.destination.host.is_some() {
         "archive"
     } else {
@@ -161,9 +168,12 @@ fn run(structured: &mut bool) -> io::Result<()> {
         emit(event);
     };
     let sample = |bytes: u64| {
-        emit(
-            json!({"event":"progress","bytes":bytes,"kind":unit,"elapsed_ms":start.elapsed().as_millis()}),
-        )
+        let mut event = json!({"event":"progress","bytes":bytes,"kind":unit,"elapsed_ms":start.elapsed().as_millis()});
+        if let Some(current) = plan.file_progress() {
+            event["files"] = json!(current.files);
+            event["path"] = json!(current.path.to_string_lossy());
+        }
+        emit(event)
     };
     let result = whisk::copy_with_route(&plan, route, |bytes| {
         if json && last.elapsed() >= Duration::from_millis(100) {
@@ -171,8 +181,12 @@ fn run(structured: &mut bool) -> io::Result<()> {
             sample(bytes);
         } else if interactive && last.elapsed() >= Duration::from_secs(1) {
             last = Instant::now();
+            let file = plan
+                .file_progress()
+                .map(|f| format!("  file {}  {:?}", f.files, f.path))
+                .unwrap_or_default();
             eprint!(
-                "\rwhisk: {:.1} MB copied, {:.1} MB/s    ",
+                "\r\x1b[Kwhisk: {:.1} MB copied, {:.1} MB/s{file}",
                 bytes as f64 / 1e6,
                 bytes as f64 / 1e6 / start.elapsed().as_secs_f64()
             );

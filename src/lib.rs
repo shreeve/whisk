@@ -7,7 +7,7 @@ mod ssh;
 #[doc(hidden)]
 pub use ssh::helper;
 
-use plan::{Placement, Plan};
+use plan::{Filters, Placement, Plan};
 use rustix::fs::{renameat_with, RenameFlags, CWD};
 use sender::{Encoder, Source};
 use std::ffi::OsStr;
@@ -68,24 +68,24 @@ pub struct Report {
     pub receiver_wait: Duration,
 }
 
-fn source_path(src: &Path) -> io::Result<PathBuf> {
+fn validate_source(src: &Path) -> io::Result<&Path> {
     // Inspect the final component without following a symlink via a trailing slash.
     let stripped = src.components().as_path();
     let metadata = fs::symlink_metadata(stripped)
         .map_err(|e| io::Error::new(e.kind(), format!("source {src:?}: {e}")))?;
     if !(metadata.is_dir() || metadata.is_file()) {
-        return Err(io::Error::other(
-            "source must be a regular file or directory",
-        ));
+        return Err(io::Error::other(format!(
+            "source {src:?} must be a regular file or directory"
+        )));
     }
     if (src.as_os_str().as_bytes().ends_with(b"/") || src.as_os_str().as_bytes().ends_with(b"/."))
         && !metadata.is_dir()
     {
-        return Err(io::Error::other(
-            "source must be a directory with a trailing slash",
-        ));
+        return Err(io::Error::other(format!(
+            "source {src:?} must be a directory with a trailing slash"
+        )));
     }
-    stripped.canonicalize()
+    Ok(stripped)
 }
 
 fn target_path(dst: &Path, basename: &OsStr) -> io::Result<PathBuf> {
@@ -116,30 +116,135 @@ fn target_path(dst: &Path, basename: &OsStr) -> io::Result<PathBuf> {
         return Err(io::Error::other("destination parent must be a directory"));
     }
     let target = parent.join(name);
-    match fs::symlink_metadata(&target) {
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("destination already exists: {target:?}"),
-            ))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
+    require_absent(&target)?;
     Ok(target)
 }
 
-fn local_paths(plan: &Plan) -> io::Result<(PathBuf, PathBuf)> {
-    let source = source_path(&plan.source.path)?;
-    let target = target_path(
+fn require_absent(target: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(target) {
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("destination already exists: {target:?}"),
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn resolve_source(path: &Path, filters: &Filters) -> io::Result<PathBuf> {
+    if filters.roots.is_empty() {
+        return validate_source(path)?.canonicalize();
+    }
+    for path in filters.roots.values() {
+        validate_source(path)?;
+    }
+    // Only the children of the synthetic root have backing paths.
+    Ok(PathBuf::from("."))
+}
+
+struct Destination<'a> {
+    path: PathBuf,
+    into_existing: bool,
+    filters: &'a Filters,
+}
+
+impl<'a> Destination<'a> {
+    fn new(dst: &Path, basename: &OsStr, filters: &'a Filters) -> io::Result<Self> {
+        if !filters.roots.is_empty() {
+            match fs::metadata(dst) {
+                Ok(meta) if meta.is_dir() => {
+                    let path = dst.canonicalize()?;
+                    for name in filters.roots.keys() {
+                        require_absent(&path.join(name))?;
+                    }
+                    return Ok(Self {
+                        path,
+                        into_existing: true,
+                        filters,
+                    });
+                }
+                Ok(_) => {
+                    return Err(io::Error::other(
+                        "multiple sources require a destination directory",
+                    ))
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        && !dst.as_os_str().as_bytes().ends_with(b"/") => {}
+                Err(e) => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("destination {dst:?}: {e}"),
+                    ))
+                }
+            }
+        }
+        Ok(Self {
+            path: target_path(dst, basename)?,
+            into_existing: false,
+            filters,
+        })
+    }
+
+    fn parent(&self) -> &Path {
+        if self.into_existing {
+            &self.path
+        } else {
+            self.path.parent().unwrap()
+        }
+    }
+
+    fn staging(&self) -> io::Result<tempfile::TempDir> {
+        tempfile::Builder::new()
+            .prefix(".whisk-")
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir_in(self.parent())
+    }
+
+    fn commit(&self, stage: &Path, received: &receiver::Prepared) -> io::Result<()> {
+        check_cancelled()?;
+        let root = stage.join(ROOT);
+        if self.into_existing {
+            // Catch conflicts that appeared during transfer before publishing any item.
+            for name in self.filters.roots.keys() {
+                require_absent(&self.path.join(name))?;
+            }
+        }
+        let result = received.finish_directories().and_then(|_| {
+            if self.into_existing {
+                for name in self.filters.roots.keys() {
+                    publish(&root.join(name), &self.path.join(name))?;
+                }
+                Ok(())
+            } else {
+                publish(&root, &self.path)
+            }
+        });
+        if result.is_err() {
+            received.allow_cleanup();
+        }
+        result
+    }
+}
+
+fn local_paths(plan: &Plan) -> io::Result<(PathBuf, Destination<'_>)> {
+    let source = resolve_source(&plan.source.path, &plan.filters)?;
+    let target = Destination::new(
         &plan.destination.path,
         source.file_name().unwrap_or_default(),
+        &plan.filters,
     )?;
-    let metadata = fs::metadata(&source)?;
-    if metadata.is_dir() {
-        for path in target.parent().unwrap().ancestors() {
+    let mut directories = std::collections::HashSet::new();
+    for path in plan.sources() {
+        let metadata = fs::metadata(path)?;
+        if metadata.is_dir() {
+            directories.insert((metadata.dev(), metadata.ino()));
+        }
+    }
+    if !directories.is_empty() {
+        for path in target.parent().ancestors() {
             let ancestor = fs::metadata(path)?;
-            if (ancestor.dev(), ancestor.ino()) == (metadata.dev(), metadata.ino()) {
+            if directories.contains(&(ancestor.dev(), ancestor.ino())) {
                 return Err(io::Error::other("destination is inside the source"));
             }
         }
@@ -167,7 +272,7 @@ pub fn copy_with_route(
     progress: impl FnMut(u64),
 ) -> io::Result<Report> {
     check_cancelled()?;
-    match plan.placement() {
+    let mut report = match plan.placement() {
         Placement::Local => {
             route(Transport::Local);
             copy_local(plan, WRITERS, BLOCKS, progress)
@@ -177,7 +282,11 @@ pub fn copy_with_route(
             io::ErrorKind::Unsupported,
             "remote-to-remote copies are not implemented",
         )),
+    }?;
+    if !plan.filters.roots.is_empty() {
+        report.entries -= 1; // The enclosing archive directory is synthetic.
     }
+    Ok(report)
 }
 
 const ENCODER: Encoder = Encoder {
@@ -186,24 +295,6 @@ const ENCODER: Encoder = Encoder {
     nanos: true,
 };
 
-fn staging(target: &Path) -> io::Result<tempfile::TempDir> {
-    tempfile::Builder::new()
-        .prefix(".whisk-")
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir_in(target.parent().unwrap())
-}
-
-fn commit(stage: &Path, target: &Path, received: &receiver::Prepared) -> io::Result<()> {
-    check_cancelled()?;
-    let result = received
-        .finish_directories()
-        .and_then(|_| publish(&stage.join(ROOT), target));
-    if result.is_err() {
-        received.allow_cleanup();
-    }
-    result
-}
-
 fn copy_local(
     plan: &Plan,
     writers: usize,
@@ -211,7 +302,7 @@ fn copy_local(
     progress: impl FnMut(u64),
 ) -> io::Result<Report> {
     let (source, target) = local_paths(plan)?;
-    let stage = staging(&target)?;
+    let stage = target.staging()?;
     let input = Source::for_copy(&source, stage.path(), &plan.filters);
     let (mut tx, mut rx) = ring::pipe(blocks, MIB);
     let (sent, received, peak, sender_wait, receiver_wait, bytes) =
@@ -220,13 +311,8 @@ fn copy_local(
                 let result = ENCODER.send(&input, &mut tx);
                 (result, tx.peak, tx.wait.time)
             });
-            let prepared = receiver::receive(
-                &mut rx,
-                stage.path(),
-                writers,
-                plan.filters.unsafe_links,
-                progress,
-            );
+            let prepared =
+                receiver::receive(&mut rx, stage.path(), writers, &plan.filters, progress);
             let (wait, bytes) = (rx.wait.time, rx.bytes);
             // Unblock a full producer on any receiver failure before joining it.
             drop(rx);
@@ -245,9 +331,9 @@ fn copy_local(
             "incomplete transfer: endpoint counts differ",
         ));
     }
-    commit(stage.path(), &target, &received)?;
+    target.commit(stage.path(), &received)?;
     Ok(Report {
-        target,
+        target: target.path,
         entries: sent.entries,
         bytes: received.bytes,
         stream_bytes: sent.bytes,

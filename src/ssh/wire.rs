@@ -193,7 +193,7 @@ pub fn prepare(
     main: &mut impl Read,
     extra: &mut [impl Read],
     stage: &Path,
-    unsafe_links: bool,
+    filters: &Filters,
     progress: impl FnMut(u64),
 ) -> io::Result<(receiver::Prepared, u64)> {
     let mut input = Input {
@@ -208,7 +208,7 @@ pub fn prepare(
         io::BufReader::with_capacity(BLOCK, &mut input),
         stage,
         WRITERS,
-        unsafe_links,
+        filters,
         progress,
     )?;
     let bytes = input.total;
@@ -245,7 +245,13 @@ mod tests {
         let decode = |main: &[u8], extra: &[Vec<u8>], valid: bool| {
             let stage = tempfile::tempdir().unwrap();
             let mut channels: Vec<_> = extra.iter().map(|data| Short(data)).collect();
-            let result = prepare(&mut Short(main), &mut channels, stage.path(), false, |_| {});
+            let result = prepare(
+                &mut Short(main),
+                &mut channels,
+                stage.path(),
+                &Filters::default(),
+                |_| {},
+            );
             if valid {
                 assert_eq!(result.unwrap().1, sent.bytes);
                 assert_eq!(fs::read(stage.path().join(ROOT)).unwrap(), data);

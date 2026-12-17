@@ -132,3 +132,79 @@ fn selection_round_trips_without_unselected_siblings() {
     assert_eq!(fs::read(root.join("back/#note")).unwrap(), b"note");
     assert!(!root.join("back/unselected").exists());
 }
+
+#[test]
+fn multiple_sources_use_one_login_per_direction_and_report_file_progress() {
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("one/folder/empty")).unwrap();
+    fs::create_dir(root.join("two")).unwrap();
+    fs::create_dir(root.join("back")).unwrap();
+    fs::write(root.join("one/folder/.dot"), b"abc").unwrap();
+    fs::write(root.join("one/folder/skip"), b"unselected").unwrap();
+    fs::write(root.join("two/z '$HOME'\n"), b"1234").unwrap();
+    for args in [
+        ["two/z '$HOME'\n", "one/folder", "studio:out"],
+        ["studio:out/folder/", "studio:out/z '$HOME'\n", "back/"],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_whisk"))
+            .args(["--json", "--exclude", "skip"])
+            .args(args)
+            .current_dir(root)
+            .env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .env("WHISK_SSH_CHANNELS", "1")
+            .env("FAULT", "")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let events: Vec<serde_json::Value> = String::from_utf8(result.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let last = events.last().unwrap();
+        assert_eq!(last["event"], "complete");
+        assert_eq!(last["bytes"], 7);
+        assert_eq!(last["entries"], 4);
+        let progress = &events[events.len() - 2];
+        assert_eq!(progress["event"], "progress");
+        assert_eq!(progress["files"], 2);
+        assert_eq!(progress["path"], "z '$HOME'\n");
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("logins")).unwrap(),
+        "login\nlogin\n"
+    );
+    for dst in ["back", "remote/out"] {
+        let dir = root.join(dst);
+        assert_eq!(fs::read(dir.join("z '$HOME'\n")).unwrap(), b"1234");
+        assert_eq!(fs::read(dir.join("folder/.dot")).unwrap(), b"abc");
+        assert!(dir.join("folder/empty").is_dir());
+        assert!(!dir.join("folder/skip").exists());
+    }
+}
+
+#[test]
+fn mixed_hosts_and_duplicate_names_fail_before_login() {
+    let tmp = fixture();
+    for args in [
+        ["studio:a", "b", "out"],
+        ["a", "studio:b", "out"],
+        ["studio:a", "other:b", "out"],
+        ["studio:a", "studio:dir/a", "out"],
+        ["studio:a", "studio:b", "other:out"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_whisk"))
+            .args(args)
+            .current_dir(tmp.path())
+            .env("PATH", tmp.path())
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+    }
+    assert!(!tmp.path().join("logins").exists());
+}

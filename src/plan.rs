@@ -1,8 +1,10 @@
-//! The controller parses both operands without opening either path.
+//! The controller parses operands without opening any paths.
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 #[derive(Debug, PartialEq)]
 pub struct Endpoint {
@@ -61,18 +63,56 @@ pub enum Placement {
     RemoteToRemote,
 }
 
+#[derive(Debug, Default, Clone)]
+pub struct FileProgress {
+    pub files: u64,
+    pub path: PathBuf,
+}
+
+impl FileProgress {
+    pub(crate) fn advance(&mut self, count: u64, path: &Path) {
+        self.files += count;
+        self.path.clear();
+        self.path.push(path);
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Filters {
     pub unsafe_links: bool,
+    pub(crate) sending: Option<Mutex<FileProgress>>,
+    pub(crate) receiving: Option<Mutex<FileProgress>>,
     pub expected_file: Option<[u64; 3]>,
+    // Nonempty for a batch. Each archive basename maps to its own source path.
+    pub(crate) roots: BTreeMap<OsString, PathBuf>,
     pub(crate) selected: Vec<OsString>,
     pub(crate) excluded: Vec<OsString>,
 }
 
 impl Filters {
+    // Each selected source is its own symlink boundary.
+    pub(crate) fn link_path<'a>(&self, member: &'a Path) -> &'a Path {
+        if self.roots.is_empty() {
+            member
+        } else {
+            member.strip_prefix(crate::ROOT).unwrap()
+        }
+    }
+
+    pub(crate) fn add_root(&mut self, path: PathBuf) -> io::Result<()> {
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other(format!("each source needs a basename: {path:?}")))?
+            .to_owned();
+        if self.roots.insert(name.clone(), path).is_some() {
+            return Err(io::Error::other(format!("duplicate source name: {name:?}")));
+        }
+        Ok(())
+    }
+
     pub fn select(&mut self, data: &[u8]) -> io::Result<()> {
         let bad = || io::Error::other("expected distinct NUL-terminated top-level names");
-        if !self.selected.is_empty() || data.len() > 16 * 1024 * 1024 {
+        if !self.roots.is_empty() || !self.selected.is_empty() || data.len() > 16 * 1024 * 1024 {
             return Err(bad());
         }
         let mut names = Vec::new();
@@ -125,6 +165,70 @@ impl Plan {
             filters: Filters::default(),
             ssh_control: None,
         })
+    }
+
+    pub fn from_sources(
+        sources: Vec<OsString>,
+        destination: OsString,
+        filters: Filters,
+    ) -> io::Result<Self> {
+        let mut sources = sources.into_iter();
+        let first = sources
+            .next()
+            .ok_or_else(|| io::Error::other("missing source"))?;
+        let mut plan = Self::new(first, destination)?;
+        plan.filters = filters;
+        if sources.len() > 0 {
+            if !plan.filters.selected.is_empty() || plan.filters.expected_file.is_some() {
+                return Err(io::Error::other(
+                    "--files-from0 and --expect-file require a single source",
+                ));
+            }
+            plan.filters.add_root(plan.source.path.clone())?;
+            for raw in sources {
+                let endpoint = Endpoint::parse(raw)?;
+                if endpoint.host != plan.source.host {
+                    return Err(io::Error::other(
+                        "sources must all be local or use the same SSH host",
+                    ));
+                }
+                plan.filters.add_root(endpoint.path)?;
+            }
+        }
+        Ok(plan)
+    }
+
+    pub fn track_files(&mut self) {
+        if self.placement() == Placement::Push {
+            self.filters.sending = Some(Mutex::default());
+        } else {
+            self.filters.receiving = Some(Mutex::default());
+        }
+    }
+
+    pub fn file_progress(&self) -> Option<FileProgress> {
+        let tracker = self
+            .filters
+            .sending
+            .as_ref()
+            .or(self.filters.receiving.as_ref())?;
+        let mut sample = tracker.lock().unwrap().clone();
+        if sample.files == 0 {
+            return None;
+        }
+        sample.path = sample.path.strip_prefix(crate::ROOT).unwrap().to_owned();
+        if sample.path.as_os_str().is_empty() {
+            sample.path = self.source.path.file_name()?.into();
+        }
+        Some(sample)
+    }
+
+    pub fn sources(&self) -> Vec<&PathBuf> {
+        if self.filters.roots.is_empty() {
+            vec![&self.source.path]
+        } else {
+            self.filters.roots.values().collect()
+        }
     }
 
     pub fn placement(&self) -> Placement {

@@ -48,6 +48,9 @@ def check(root):
     (fixture / 'café\nquotes \' " $HOME').write_text('unicode')
     for i in range(1025):
         (fixture / f'sub/f{i}').write_bytes(bytes([i % 251]) * (i + 1))
+    # A first-install push must use the same file creation mask as a warm helper.
+    run(root, ['local', 'local/.hidden'], 'loop:first-batch', 1)
+    check_tree(fixture, home / 'first-batch/local')
     for width in (1, 4, 'auto'):
         path = f'copy{width}'
         run(root, 'local/file', 'loop:' + path, width)
@@ -72,6 +75,29 @@ def check(root):
     run(root, 'loop:empty', 'zero')
     assert not (root / 'zero').stat().st_size
     print('PASS  directories, destination slashes, shell characters, metadata, links and empty files', flush=True)
+
+    (root / 'note').write_bytes(b'one session')
+    for mode, width in [('ssh', 1), ('ssh', 4), ('direct', 'auto')]:
+        name = f'batch-{mode}-{width}'
+        remote = f'127.0.0.1:{name}'
+        (home / name).mkdir()
+        run(root, ['local', 'note'], remote + '/', width, transport=mode)
+        check_tree(fixture, home / name / 'local')
+        assert (home / name / 'note').read_bytes() == b'one session'
+        sources = [remote + '/note', remote + '/local']
+        run(root, sources, name, width, transport=mode)
+        check_tree(fixture, root / name / 'local')
+        assert (root / name / 'note').read_bytes() == b'one session'
+        for src, dst, directory in [
+            (['local/file', 'note'], remote, home / name),
+            ([remote + '/local/file', remote + '/note'], name, root / name),
+        ]:
+            log = run(root, src, dst, width, ok=False, transport=mode)
+            assert 'already exists' in log, log
+            assert not (directory / 'file').exists()
+            assert (directory / 'note').read_bytes() == b'one session'
+        clean(root)
+    print('PASS  multi-source push, pull, and conflicts over SSH and direct TLS', flush=True)
 
     # Require the direct transport so SSH fallback cannot mask a broken TLS path.
     run(root, 'local', '127.0.0.1:tls', transport='direct')

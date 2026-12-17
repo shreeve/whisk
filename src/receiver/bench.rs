@@ -117,8 +117,13 @@ fn receiver_matrix() -> io::Result<()> {
                     let start = Instant::now();
                     let (entries, body) = if mode == "receive" {
                         let stage = tempfile::tempdir_in(dest.path())?;
-                        let output =
-                            receive(bytes.as_slice(), stage.path(), writers, false, |_| {})?;
+                        let output = receive(
+                            bytes.as_slice(),
+                            stage.path(),
+                            writers,
+                            &crate::plan::Filters::default(),
+                            |_| {},
+                        )?;
                         output.finish_directories()?;
                         publish(&stage.path().join(ROOT), &target)?;
                         (output.entries, output.bytes)
