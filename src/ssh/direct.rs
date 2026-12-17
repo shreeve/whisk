@@ -202,7 +202,9 @@ impl Offer {
                         return Err(io::Error::other("unexpected Thunderbolt peer"));
                     }
                     let tls = ServerConnection::new(self.config).map_err(io::Error::other)?;
-                    return Pipe::handshake(tls.into(), socket);
+                    let (mut pipe, id) = Pipe::handshake(tls.into(), socket)?;
+                    pipe.bridge = self.expected.is_some();
+                    return Ok((pipe, id));
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(1))
@@ -355,7 +357,13 @@ impl Pipe {
         // Decrypt the next blocks while the receiver writes the current one.
         // If the decoder stops first, wake a blocked network read before join.
         let cancel = self.socket.try_clone()?;
-        let (tx, mut rx) = ring::pipe(8, 256 * 1024);
+        // At 4 GB/s a 2 MiB queue covers half a millisecond of disk stalls.
+        // Give a verified Thunderbolt receiver about 16 ms of headroom.
+        let (tx, mut rx) = if self.bridge {
+            ring::pipe(64, MIB)
+        } else {
+            ring::pipe(8, 256 * 1024)
+        };
         let (received, bytes) = thread::scope(|scope| -> io::Result<_> {
             let reader = scope.spawn(move || tx.pump(self));
             let prepared = receiver::receive(&mut rx, stage, WRITERS, filters, progress);
@@ -453,6 +461,23 @@ mod tests {
             ssh.write_all(&binding).unwrap();
             assert_eq!(wire::read::<1>(&mut ssh).unwrap(), [0]);
         }));
+    }
+
+    #[test]
+    fn accepted_socket_keeps_the_negotiated_route_for_pushes() {
+        for expected in [None, Some(Ipv4Addr::LOCALHOST)] {
+            let mut offer = Offer::new(Ipv4Addr::LOCALHOST).unwrap();
+            offer.expected = expected;
+            let addr = offer.listener.local_addr().unwrap();
+            let cert = offer.cert.to_vec();
+            thread::scope(|scope| {
+                let reader = scope.spawn(move || offer.accept().unwrap());
+                let (_client, id) = Pipe::connect(addr, cert, None).unwrap();
+                let (server, peer) = reader.join().unwrap();
+                assert_eq!(id, peer);
+                assert_eq!(server.bridge, expected.is_some());
+            });
+        }
     }
 
     #[test]

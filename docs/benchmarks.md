@@ -297,3 +297,35 @@ The mixed batch held 4,096 random 128 KiB files in 32 subdirectories, one empty 
 The mixed test alternated transports for three rounds with the same source. Bridge interface counters confirmed the cable carried the payload. Direct TLS used an existing destination for push and a new destination for pull. SSH used the reverse layout. These are end-to-end workload measurements. In six additional rounds with freshly generated fixtures, direct TLS medians were 2.268 GB/s push and 1.951 GB/s pull.
 
 The mixed and fresh runs use Whisk's elapsed time through publication and acknowledgment, with JSON progress enabled. Independent verification compared names, modes, nanosecond modification times, SHA-256 content hashes, link targets, and hard-link groups. A first-install check exposed an installer mask affecting symlink permissions. Two fresh installations passed the same comparison after restoring the account's mask before starting the helper. [Individual trials](multi-source-trials.csv) include separate verification times. All copies use buffered I/O without a durable flush.
+
+## Encrypted Thunderbolt transfers with a connected SSH session
+
+Two Apple silicon Macs copied four files in one Whisk command on December 17, 2026. The 40 Gb/s bridge sustained about 4.71 GB/s in the raw TCP test. Whisk 0.2.0 reached **4.21 GB/s** on the median of three 6 GiB pushes with an authenticated SSH connection on the bridge. A separate thread for socket writes measured 4.214 GB/s in the same series. That difference did not justify the extra thread.
+
+With the final receiver build on both Macs, all three 6 GiB pushes with SSH connected exceeded 4 GB/s. In the same alternating comparison, the release median was 4.125 GB/s. Separate 8 GiB runs measured standalone CLI performance including login.
+
+| Push setup | Trial 1 | Trial 2 | Trial 3 | Median |
+| --- | ---: | ---: | ---: | ---: |
+| 6 GiB, existing SSH connection over Thunderbolt | 4.150 | 4.125 | 4.238 | **4.150 GB/s** |
+| 8 GiB, fresh SSH login by hostname | 3.928 | 3.984 | 4.084 | **3.984 GB/s** |
+
+### Receive buffering
+
+At 4 GB/s, 2 MiB of queued data covers about half a millisecond of disk stalls. The receiver can continue decrypting for about 16 ms with 64 MiB. Each row shows the median of three pulls per configuration, alternating builds on the two Macs.
+
+| Total payload | Release, 2 MiB | 16 MiB | 64 MiB | 128 MiB |
+| --- | ---: | ---: | ---: | ---: |
+| 3 GiB | 2.632 GB/s | 3.098 GB/s | **3.493 GB/s** | — |
+| 6 GiB | 2.470 GB/s | — | **3.160 GB/s** | 3.174 GB/s |
+
+The 64 MiB queue improved median pull speed by 33% and 28% for these workloads. The larger queues used 1 MiB blocks. The release used 256 KiB blocks. Only receivers on verified Thunderbolt routes use the larger queue. The sender, TLS settings, archive, and wire protocol are unchanged.
+
+### Measurement details
+
+[Trial data](encrypted-trials.csv) includes the exploratory runs and slower results. Each file repeats its own random 1 MiB block without compression. Each invocation ran with JSON progress and four source paths, a fresh destination, and a matching helper in an isolated remote home. The timer ran from process launch through receiver acknowledgment and process exit. Each copy passed an independent SHA-256 check of all four files outside the timer. Bridge byte counters and the negotiated route confirmed that TLS 1.3 with AES-128-GCM carried the payload over the cable. These are buffered file copies without a forced disk flush.
+
+- **fresh** includes SSH login by hostname. **shared** uses an existing SSH session to the hostname. **bridge** uses an SSH session already connected over the cable, as in PairSync. All three include TLS setup. PairSync's comparison and final verification are separate from this measurement.
+- **release** is the signed 0.2.0 CLI. **candidate** enables the 64 MiB queue on verified bridges. The queue trials set the capacity directly. Other experiments tested socket read-ahead, sender timing instrumentation, a separate socket writer, file preallocation, and smaller TLS writes.
+- For the pull comparisons we pushed a fixture once, verified it, removed the local source, and pulled repeatedly to fresh paths. The round-trip series retained both local copies during each pull. Local storage was 98% full before testing and had about 11 GiB free with both copies present. That series measured 3.398 GB/s push and 1.737 GB/s pull. Background activity and storage conditions varied between series.
+
+For context, a separate local test wrote four 1 GiB files in 1 MiB blocks at 5.129, 5.455, and 4.360 GB/s. Immediate cached reads reached 30.377, 28.432, and 27.998 GB/s. One preliminary harness run blocked the SSH configuration query and fell back to SSH payload transport. We stopped it, fixed the harness, and required a verified Thunderbolt route for every timed copy.
