@@ -83,4 +83,6 @@ feed="$out/feed/appcast.xml"
 signature=$(xmllint --xpath 'string(//enclosure/@*[local-name()="edSignature"])' "$feed")
 [[ -n "$signature" && "$(xmllint --xpath 'string(//enclosure/@url)' "$feed")" == "$url""Whisk-$version.zip" ]]
 "$sparkle/bin/sign_update" --verify "$archive" "$signature"
+"$sparkle/bin/sign_update" "$feed"
+"$sparkle/bin/sign_update" --verify "$feed"
 shasum -a 256 "$archive"
