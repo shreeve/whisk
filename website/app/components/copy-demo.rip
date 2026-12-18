@@ -4,6 +4,7 @@ MODES =! [
   { label: 'Local', icon: 'mac', source: 'photos', dest: 'backup/', result: 'backup/photos', host: 'on this computer' }
   { label: 'Push', icon: 'push', source: 'photos', dest: 'studio:backup/', result: 'backup/photos', host: 'on studio' }
   { label: 'Pull', icon: 'pull', source: 'studio:photos', dest: 'backup/', result: 'backup/photos', host: 'on this computer' }
+  { label: 'Batch', icon: 'folder', source: 'photos notes.txt', dest: 'backup/', result: 'backup/photos and backup/notes.txt', host: 'locally' }
 ]
 
 export CopyDemo = component

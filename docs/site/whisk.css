@@ -231,3 +231,23 @@ footer img { max-width: 50px }
   html { scroll-behavior: auto }
   button, a { transition: none }
 }
+
+/* The Mac app uses the same appearance as the page. */
+[data-theme=light] .mac-dark, [data-theme=dark] .mac-light { display:none }
+.mac { border-bottom:1px solid var(--line) }
+.native img { width:100%; border-radius: 3% / 4%; box-shadow:var(--ambient),0 20px 56px -15px #081c4445,0 0 0 1px var(--border) }
+.mac-download { margin:26px 20px 0 0 }
+.install .text-link { font-size:15px }
+.install .text-link svg { flex-shrink:0 }
+@media (max-width: 640px) {
+  .modes button { width: clamp(65px,20vw,86px); gap: 5px; font-size:13px }
+  .demo .command code { font-size:clamp(11px,3.48vw,15px) }
+  .result { min-height:3em; text-wrap:balance }
+  .hero { padding-bottom:26px }
+}
+@media (max-width: 360px) {
+  .modes button svg { display:none }
+}
+.native { text-align:center }
+.mac-window { aspect-ratio:680/404 }
+.native .selector { max-width: 310px; margin-top:26px }

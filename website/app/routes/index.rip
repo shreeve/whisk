@@ -4,13 +4,31 @@ import { Measurements } from '../components/measurements.rip'
 
 REPO =! 'https://github.com/shreeve/whisk'
 DOCS =! "#{REPO}#readme"
-BUILD =! "git clone https://github.com/shreeve/whisk\ncd whisk\ncargo install --locked --path .\nwhisk --help"
+INSTALL =! 'brew install --cask shreeve/tap/whisk'
 
 Brand = component
   render
     a class: 'brand inline-flex items-center', href: '#top'
       img src: 'site/mark.webp', alt: ''
       'Whisk'
+
+SCREENS =! [
+  { label: 'Local', name: 'local', description: 'Alpine Shoot will be copied into Archive on this Mac.' }
+  { label: 'SSH', name: 'ssh', description: 'The destination is the Backups folder on the SSH host studio.' }
+  { label: 'Review', name: 'review-ssh', description: 'Whisk shows where Alpine Shoot will land on studio and when remote paths will be checked.' }
+]
+
+MacExample = component
+  mode := 1
+  screen ~= SCREENS[mode]
+  render
+    div class: 'native'
+      div class: 'mac-window', aria-live: 'polite'
+        img class: 'mac-light', src: "site/#{screen.name}-light.webp", alt: screen.description
+        img class: 'mac-dark', src: "site/#{screen.name}-dark.webp", alt: screen.description
+      div class: 'selector inline-flex', role: 'group', aria-label: 'Mac app example'
+        for item, n in SCREENS
+          button type: 'button', aria-pressed: (if mode is n then 'true' else 'false'), @click: (-> mode = n), item.label
 
 export Home = component
   render
@@ -19,6 +37,7 @@ export Home = component
         header class: 'shell flex items-center justify-between'
           Brand
           nav class: 'flex items-center', aria-label: 'Main'
+            a class: 'desktop', href: '#mac', 'Mac app'
             a class: 'desktop', href: '#how', 'How it works'
             a class: 'desktop', href: '#benchmarks', 'Benchmarks'
             a class: 'inline-flex items-center gap-1.5', href: DOCS
@@ -33,7 +52,7 @@ export Home = component
             h1
               'Big folders. '
               span 'Light work.'
-            p class: 'intro mx-auto', 'Copy a whole folder locally or over SSH with a single command. Whisk reads files in parallel and never overwrites an existing target.'
+            p class: 'intro mx-auto', 'Copy files and folders together without overwriting a thing. Drag and drop on Mac or use the command line on Mac and Linux.'
             div class: 'actions flex items-center justify-center gap-3'
               a class: 'action primary', href: '#install'
                 'Get Whisk'
@@ -45,12 +64,22 @@ export Home = component
             img src: 'site/flight.webp', width: 2172, height: 724, alt: '', fetchpriority: 'high', class: 'block w-full'
             CopyDemo
       main
+        section id: 'mac', class: 'shell split mac'
+          div
+            p class: 'kicker', 'Whisk for Mac'
+            h2 'Drop a folder. See where it lands.'
+            p class: 'lede', 'Drag one file or folder onto Source and choose a local or SSH destination. Review the full path before you copy. Whisk refuses to merge folders or overwrite an existing target.'
+            p class: 'lede', 'Follow the route, speed, and elapsed time in the window. Use Copy Command to repeat the same transfer in Terminal.'
+            a class: 'text-link', href: '#install'
+              'Get the Mac app'
+              Icon name: 'down', class: 'size-4'
+          MacExample
         section id: 'how', class: 'shell split steps'
           div
             p class: 'kicker', 'How it works'
-            h2 'A folder arrives in one piece.'
-            p class: 'lede', 'Whisk reads up to eight files at once and sends them in order. Even thousands of files go through one SSH login, with extra channels when the connection is slow to respond.'
-            p class: 'lede', 'The receiver builds the copy in private. The folder appears at its destination only when both ends succeed. If the name is taken, the original stays untouched.'
+            h2 'Many files. One stream.'
+            p class: 'lede', 'On the command line, list several files and folders and put the destination last. Whisk reads in parallel and sends the batch in one ordered stream through a single SSH login.'
+            p class: 'lede', 'Use the other Mac’s SSH name. Whisk checks both ends for a Thunderbolt route. On eligible transfers, SSH handles setup and a direct TLS 1.3 connection carries the files over the cable.'
             a class: 'text-link', href: "#{REPO}/blob/main/docs/design.md"
               'Inside the transfer'
               Icon name: 'arrow', class: 'size-4'
@@ -62,26 +91,35 @@ export Home = component
         section id: 'install', class: 'shell split install'
           div
             p class: 'kicker', 'Get Whisk'
-            h2 'One Rust binary.'
-            p class: 'lede', 'Install on macOS or Linux with Git, Rust, and Cargo. Make sure Cargo’s bin directory is on your PATH. For remote copies, use the same host names and aliases you use with SSH.'
-            a class: 'text-link', href: DOCS
-              'Read the quick start'
+            h2 'App and command line.'
+            p class: 'lede', 'Homebrew installs the signed, notarized app and the whisk command together on Apple silicon Macs running macOS 13 or later. Check for updates from the Whisk menu.'
+            a class: 'action primary mac-download', href: "#{REPO}/releases/latest/download/Whisk.zip"
+              'Download for Mac'
+              Icon name: 'down', class: 'size-4'
+            a class: 'text-link', href: "#{REPO}#build-from-source"
+              'Build on Linux or Mac'
               Icon name: 'arrow', class: 'size-4'
           div
             div class: 'terminal'
               div class: 'flex items-center justify-between'
-                span 'Install from source'
-                Copy value: BUILD, label: 'Copy install commands'
+                span 'Install with Homebrew'
+                Copy value: INSTALL, label: 'Copy Homebrew command'
               pre
-                code BUILD
+                code INSTALL
+            details
+              summary 'How does Whisk work with PairSync?'
+              p
+                a href: 'https://shreeve.github.io/pairsync/', 'PairSync'
+                ' can use Whisk to send new items over Thunderbolt. Whisk reports the active file and bytes transferred through --json. Use 0.2.1 or later for files of 8 GiB or more. '
+                a href: "#{REPO}/blob/main/CHANGELOG.md", 'Release notes'
             details
               summary 'What runs on the remote host?'
               p
-                'Whisk uses OpenSSH and installs or reuses ~/.local/bin/whisk on the remote host. For a different OS or CPU, supply a compatible binary. The remote account needs permission to run it. '
+                'The Mac app needs an SSH login that works without a prompt. Remote checks begin when you click Copy. Whisk can install or refresh a private helper on matching systems. Update Homebrew installations on both Macs. '
                 a href: "#{REPO}/blob/main/docs/design.md#ssh-authentication-and-setup", 'SSH setup'
             details
               summary 'Which files and attributes come along?'
-              p 'Hidden files, empty folders, hard links within the tree, supported relative symlinks, ordinary permissions, and modification times. Ownership, ACLs, and extended attributes are outside the copy.'
+              p 'Whisk preserves hidden files, empty folders, internal hard links, safe relative symlinks, ordinary permissions, and modification times. Unsafe links are skipped by default. Use --exclude NAME to omit matching names at any depth. Ownership, ACLs, and extended attributes are outside the copy.'
             details
               summary 'How do I verify a copy?'
               p
@@ -91,6 +129,7 @@ export Home = component
         Brand
         div class: 'flex flex-wrap items-center gap-6'
           a href: DOCS, 'Documentation'
+          a href: "#{REPO}/blob/main/CHANGELOG.md", 'What’s new'
           a href: "#{REPO}/issues", 'Issues'
           a href: REPO, 'GitHub'
           a href: 'https://github.com/shreeve/rip', 'Built with Rip'

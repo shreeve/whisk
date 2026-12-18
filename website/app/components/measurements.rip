@@ -5,7 +5,7 @@ import { Icon } from './ui.rip'
 TESTS =! [
   { label: 'Small files', title: '8,192 small files plus links', metric: 'Elapsed time · lower is better', unit: 'ms', rows: [['Serial receiver',642.8], ['Parallel receiver',340.8]], detail: 'Four writers cut the median copy time from 643 to 341 milliseconds. A single 256 MiB file took about 75 ms with either receiver.', method: 'Four local copies per build on Apple silicon and APFS.' }
   { label: 'SSH', title: '256 MiB push over SSH', metric: 'Throughput · higher is better', unit: 'MB/s', rows: [['1 channel',73.8], ['4 channels',211.0], ['8 channels',233.4]], detail: 'With 20 ms of added delay, four channels carried 2.9× as much data per second as one. All four shared a single SSH login.', method: 'Three pushes per setting over loopback with 20 ms of added round-trip latency.' }
-  { label: 'Thunderbolt', title: '1 GiB over Thunderbolt Bridge', metric: 'Throughput · higher is better', unit: 'MB/s', rows: [['Push',1442.9], ['Pull',1179.6]], detail: 'Whisk chose one SSH channel and sent a file at 1.44 GB/s between two Macs. In a separate 512 MiB test, one channel beat four.', method: 'Three copies each way over Thunderbolt Bridge with SSH and AES-128-GCM on Apple silicon.' }
+  { label: 'Thunderbolt', title: 'Four files over Thunderbolt', metric: 'Encrypted pushes · higher is better', unit: 'GB/s', rows: [['8 GiB · fresh login',3.984], ['6 GiB · connected',4.150]], detail: 'Whisk sent four files at 4.15 GB/s with SSH already connected over the cable. A separate test with a larger batch included a fresh login.', method: 'Three pushes per setup on two Apple silicon Macs with a 40 Gb/s bridge.' }
 ]
 
 export Measurements = component
@@ -36,7 +36,7 @@ export Measurements = component
                 div class: 'bar-row'
                   div class: 'flex items-center justify-between'
                     span row[0]
-                    strong "#{row[1].toFixed(1)} #{test.unit}"
+                    strong "#{row[1].toFixed(if test.unit is 'GB/s' then 2 else 1)} #{test.unit}"
                   div class: 'track'
                     div class: 'bar', style: "width: #{100*row[1]/maximum}%"
             p class: 'fine', "Median of complete transfers. #{test.method} Verification excluded."
