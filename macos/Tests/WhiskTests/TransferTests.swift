@@ -3,7 +3,7 @@ import XCTest
 
 final class TransferTests: XCTestCase {
     @MainActor
-    func testOnlyDistributionBuildsEnableSparkle() throws {
+    func testSparkleRequiresTheWhiskIdentityAndFeed() throws {
         let plist = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Info.plist")
         let metadata = try PropertyListSerialization.propertyList(from: Data(contentsOf: plist), format: nil)

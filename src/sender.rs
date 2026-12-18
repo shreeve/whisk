@@ -173,6 +173,8 @@ fn header(
     }
     let size = if kind == b'0' { m.len() } else { 0 };
     if size >= 1 << 33 {
+        // Readers parse the ustar field before applying the PAX size override.
+        oct(&mut h[124..136], 0);
         pax(&mut ext, "size", size.to_string().as_bytes());
     } else {
         oct(&mut h[124..136], size);
@@ -645,6 +647,10 @@ mod tests {
                 false,
             )
             .unwrap();
+            // Exercise the receiver's parser, including the fixed header under PAX.
+            let mut archive = tar::Archive::new(data.as_slice());
+            let entry = archive.entries().unwrap().next().unwrap().unwrap();
+            assert_eq!(entry.size(), n);
             if n < 1 << 33 {
                 assert_eq!(&data[124..135], b"77777777777");
             } else {

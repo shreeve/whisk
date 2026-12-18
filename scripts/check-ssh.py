@@ -179,6 +179,22 @@ def check(root):
     run(root, 'loop:empty', 'upgrade')
     assert filecmp.cmp(BIN, helper, shallow=False)
     helper.unlink()
+    # Protocol 7 also covers the sender with the invalid large-file header.
+    old = root / 'managed'
+    executable(old, f'''case "$1" in
+        --version) echo "whisk 0.2.0";;
+        *) exec "{BIN}" "$@";;
+    esac
+    ''')
+    helper.symlink_to(old)
+    run(root, 'loop:empty', 'linked')
+    assert helper.is_symlink() and helper.samefile(old)
+    helper.unlink()
+    helper.write_bytes(old.read_bytes())
+    helper.chmod(0o700)
+    run(root, 'loop:empty', 'refreshed')
+    assert filecmp.cmp(BIN, helper, shallow=False)
+    helper.unlink()
     run(root, 'loop:empty', 'fresh')
     assert filecmp.cmp(BIN, helper, shallow=False)
     (root / 'known').write_text('')

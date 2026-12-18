@@ -4,7 +4,7 @@ Whisk ships as an Apple silicon app bundle for macOS 13 and later. Homebrew inst
 
 ## Local previews
 
-Run `./scripts/release-macos.sh --preview 3` with a Developer ID Application identity, increasing the number for each preview. The script creates a signed app and ZIP with a separate bundle identifier and no Sparkle feed. It skips notarization and publishing. Install the next preview manually. Public releases keep their Sparkle controls.
+Run `./scripts/release-macos.sh --preview 3` with a Developer ID Application identity, increasing the number for each preview. The signed preview shares the release bundle identifier, preferences, and Sparkle feed. Its display version ends in `-dev.3` and its build number ends in `d3`, so **Check for Updates…** can install the corresponding official release. The script creates a ZIP and skips notarization and publishing.
 
 ## Build and sign
 

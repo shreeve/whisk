@@ -8,6 +8,7 @@ version=$(awk -F'"' '/^version = / {print $2;exit}' Cargo.toml)
 preview=false
 timestamp=--timestamp
 bundle_version="$version"
+build="$version"
 if (( $# )); then
   if [[ $# != 2 || "$1" != --preview || ! "${2:-}" =~ ^[1-9][0-9]*$ ]]; then
     echo "Usage: $0 [--preview NUMBER]" >&2
@@ -16,6 +17,8 @@ if (( $# )); then
   preview=true
   timestamp=--timestamp=none
   bundle_version="$version-dev.$2"
+  # Sparkle ignores a hyphenated suffix when comparing build numbers.
+  build="${version}d$2"
 fi
 identity="$(security find-identity -v -p codesigning | awk '/"Developer ID Application:/ {print $2}')"
 if [[ -n "${SIGN:-}" ]]; then identity="${SIGN:-}"; fi
@@ -35,14 +38,8 @@ app="$out/Whisk.app"
 contents="$app/Contents"
 mkdir -p "$contents"/{MacOS,Frameworks,Resources} "$out/feed"
 cp macos/Info.plist "$contents/"
-for field in CFBundleVersion CFBundleShortVersionString; do
-  plutil -replace "$field" -string "$bundle_version" "$contents/Info.plist"
-done
-if $preview; then
-  plutil -replace CFBundleIdentifier -string com.github.shreeve.whisk.dev "$contents/Info.plist"
-  plutil -remove SUFeedURL "$contents/Info.plist"
-  plutil -replace SUEnableAutomaticChecks -bool false "$contents/Info.plist"
-fi
+plutil -replace CFBundleVersion -string "$build" "$contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string "$bundle_version" "$contents/Info.plist"
 cp "$swift_bin/WhiskUpdater" target/release/whisk "$contents/MacOS/"
 [[ "$("$contents/MacOS/whisk" --version)" == "whisk $version" ]]
 # Compile the white tile and transparent mark together. A bare mark gets

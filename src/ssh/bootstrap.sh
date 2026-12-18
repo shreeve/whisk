@@ -5,7 +5,12 @@ dir="$HOME/.local/bin"
 bin="$dir/whisk"
 if [ -L "$bin" ] || [ -e "$bin" ]; then
     if [ -x "$bin" ] && [ "$("$bin" --whisk-protocol </dev/null 2>/dev/null)" = WHISK-7 ]; then
-        exec "$bin" --whisk-peer
+        # The 0.2.0 sender emits unreadable headers for files >= 8 GiB.
+        # Only refresh private installs on matching machines. Keep managed links.
+        if [ -L "$bin" ] || [ "$("$bin" --version </dev/null 2>/dev/null || :)" != "whisk 0.2.0" ] ||
+           [ "$(uname -sm)" != "${1:-}" ] || [ -z "$(find "$bin" -type f -perm 0700 -print)" ]; then
+            exec "$bin" --whisk-peer
+        fi
     fi
     # Never replace a symlink, a directory or an unrelated command.
     if [ -L "$bin" ] || [ ! -f "$bin" ] || ! "$bin" --version </dev/null 2>/dev/null | grep -q "^whisk [0-9]"; then

@@ -153,8 +153,16 @@ impl Login {
             cmd.arg("-oBatchMode=yes");
         }
         let script = include_str!("bootstrap.sh").replace('\'', "'\\''");
-        let session =
-            Session::start(cmd.args(["--", host, &format!("exec /bin/sh -c '{script}'")]))?;
+        // Only refresh a working helper when this executable can run on the peer.
+        let platform = match (env::consts::OS, env::consts::ARCH) {
+            ("macos", "aarch64") => "Darwin arm64",
+            ("macos", "x86_64") => "Darwin x86_64",
+            ("linux", "aarch64") => "Linux aarch64",
+            ("linux", "x86_64") => "Linux x86_64",
+            _ => "unknown",
+        };
+        let command = format!("exec /bin/sh -c '{script}' whisk '{platform}'");
+        let session = Session::start(cmd.args(["--", host, &command]))?;
         Ok((
             Self {
                 dir,

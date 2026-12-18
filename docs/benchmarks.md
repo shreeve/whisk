@@ -329,3 +329,14 @@ The 64 MiB queue improved median pull speed by 33% and 28% for these workloads. 
 - For the pull comparisons we pushed a fixture once, verified it, removed the local source, and pulled repeatedly to fresh paths. The round-trip series retained both local copies during each pull. Local storage was 98% full before testing and had about 11 GiB free with both copies present. That series measured 3.398 GB/s push and 1.737 GB/s pull. Background activity and storage conditions varied between series.
 
 For context, a separate local test wrote four 1 GiB files in 1 MiB blocks at 5.129, 5.455, and 4.360 GB/s. Immediate cached reads reached 30.377, 28.432, and 27.998 GB/s. One preliminary harness run blocked the SSH configuration query and fell back to SSH payload transport. We stopped it, fixed the harness, and required a verified Thunderbolt route for every timed copy.
+
+## Large file headers over Thunderbolt
+
+On December 17, 2026, two Apple silicon Macs tested the PAX size override with an optimized sender and an existing WHISK-7 receiver. Both tests pushed a single synthetic file through PairSync over a verified Thunderbolt route with SSH already connected. Each result is one run.
+
+| Test | Bytes | Copy time | GB/s |
+|---|---:|---:|---:|
+| Whisk selection stream | 19,263,858,688 | 4.454 s | 4.33 |
+| PairSync Copy | 8,589,934,595 | 2.114 s | 4.06 |
+
+The selection test called the transport directly with a sparse, mostly zero-filled fixture containing markers at the start, the 8 GiB boundary, and the end. SHA-256 matched on both Macs outside the timer. The Copy test used a dense file of repeated bytes plus a three-byte tail. Its timer ran through staging acknowledgment. Verification, publication, and Undo preparation brought the total to 4.125 s. Whisk carried the payload without fallback.
