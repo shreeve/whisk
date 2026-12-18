@@ -1,0 +1,24 @@
+# Whisk changelog
+
+Dates use Mountain Time.
+
+## 0.2.1 · December 17, 2026
+
+- Fixed an archive header error that caused transfers of files 8 GiB or larger to fail and PairSync to fall back to rsync.
+- Increased the Thunderbolt receive buffer to keep transfers moving during brief disk stalls.
+- Added automatic updates for private 0.2.0 helpers on matching systems. For Homebrew-managed helpers, update Whisk on both Macs.
+- Added **Check for Updates** to preview builds and signed the Sparkle update feed.
+
+## 0.2.0 · December 17, 2026
+
+- Added multi-item copies to the command line and PairSync. Whisk sends files and folders together in one stream.
+- Added automatic Thunderbolt detection when connecting by SSH name. Whisk checks the cable route on both Macs.
+- Added drag-and-drop copying, destination review, and live transfer speeds to the Mac app.
+- Added `--json` progress reports so PairSync can show the active file, file count, and bytes transferred.
+
+## 0.1.0 · December 16, 2026
+
+- Introduced the `whisk` command for local and SSH copies. Whisk stages each copy and refuses to overwrite existing items.
+- Added direct TLS 1.3 transfers over link-local connections such as Thunderbolt Bridge.
+- Added `--exclude` to skip items by name. Whisk skips unsafe symbolic links by default.
+- Shipped a signed, notarized Mac app with the bundled command, Homebrew installation, and Sparkle updates.
