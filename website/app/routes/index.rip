@@ -118,9 +118,7 @@ Install = component
         details
           summary 'Do I need Whisk?'
           p
-            'Whisk acceleration is off by default. With PairSync 0.13.1, install '
-            a href: 'https://github.com/shreeve/whisk/releases/tag/v0.2.2', 'Whisk 0.2.2'
-            ' on both Macs. In Settings → Sync, enable Accelerate additions over SSH and Use Whisk on Thunderbolt. The 0.14.0 development build includes the helper.'
+            'PairSync 0.14.0 includes Whisk 0.3.0. To turn on acceleration, enable Accelerate additions over SSH and Use Whisk on Thunderbolt in Settings → Sync. PairSync updates its built-in helper. The standalone Whisk app updates separately.'
         details
           summary 'How do I check for updates?'
           p 'Choose PairSync → Check for Updates. The app also checks daily and asks before installing. Update rsync separately.'

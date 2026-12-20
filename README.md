@@ -24,9 +24,7 @@
 
 **Apple silicon · macOS 27 or later · rsync 3**
 
-The [published release](https://github.com/shreeve/pairsync/releases/tag/v0.13.1) is **0.13.1**. Its app and disk image are signed with Developer ID and notarized by Apple. For optional Thunderbolt acceleration in this release, install [Whisk 0.2.2](https://github.com/shreeve/whisk/releases/tag/v0.2.2) on both Macs. See the [0.13.1 guide](https://github.com/shreeve/pairsync/blob/v0.13.1/README.md) for setup.
-
-**Development source · 0.14.0** includes Whisk in the app and expands skipped-item reporting. The feature descriptions below cover this source version. [Release notes](CHANGELOG.md) distinguish published and unreleased changes.
+[PairSync 0.14.0](https://github.com/shreeve/pairsync/releases/tag/v0.14.0) includes Whisk 0.3.0 for optional [Thunderbolt acceleration](#how-pairsync-chooses-a-transfer). The app and disk image are signed with Developer ID and notarized by Apple. PairSync updates its built-in helper. If you also use the standalone Whisk app, update it separately through **Whisk → Check for Updates…**.
 
 ### Homebrew
 
@@ -191,14 +189,14 @@ Use **⇧⌘.** to toggle hidden files, **⌘,** for Settings, **⌘F** to focus
 
 ## Build from source
 
-Use an Apple silicon Mac with Swift 6, the macOS 27 SDK, current stable Rust with Cargo, and CMake. SwiftPM downloads the pinned Sparkle framework. Packaging builds the CLI from [Whisk 0.3.0 source](https://github.com/shreeve/whisk/tree/6e93ff843558a69a8e504514085333bd664f30fd) with its locked dependencies. The script checks version 0.3.0 and protocol `WHISK-8`.
+Use an Apple silicon Mac with Swift 6, the macOS 27 SDK, current stable Rust with Cargo, and CMake. SwiftPM downloads the pinned Sparkle framework. Packaging builds the CLI from [Whisk 0.3.0 source](https://github.com/shreeve/whisk/tree/2fe4d76a539cc8310a75b34ea98539a43ce75ff1) with its locked dependencies. The script checks version 0.3.0 and protocol `WHISK-8`.
 
 From the PairSync root, use an existing matching checkout at `../whisk` or set `WHISK_SOURCE` to its absolute path. To get the tested revision in a separate directory on a fresh machine, run this once.
 
 ```sh
 export WHISK_SOURCE="$PWD/../whisk-pairsync-0.3.0"
 git clone https://github.com/shreeve/whisk.git "$WHISK_SOURCE"
-git -C "$WHISK_SOURCE" switch --detach 6e93ff843558a69a8e504514085333bd664f30fd
+git -C "$WHISK_SOURCE" switch --detach 2fe4d76a539cc8310a75b34ea98539a43ce75ff1
 ```
 
 Build and open the development app in the same shell.
