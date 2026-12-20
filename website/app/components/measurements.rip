@@ -16,8 +16,8 @@ export Measurements = component
     section id: 'benchmarks', class: 'bench'
       div class: 'shell split'
         div
-          p class: 'kicker', 'Benchmarks'
-          h2 'What makes it fast?'
+          p class: 'kicker', 'Historical CLI benchmarks'
+          h2 'Copy performance.'
           div class: 'explanations', aria-live: 'polite'
             for item, n in TESTS
               p class: 'lede', aria-hidden: (if mode is n then 'false' else 'true'), item.detail
@@ -36,7 +36,7 @@ export Measurements = component
                 div class: 'bar-row'
                   div class: 'flex items-center justify-between'
                     span row[0]
-                    strong "#{row[1].toFixed(if test.unit is 'GB/s' then 2 else 1)} #{test.unit}"
+                    strong "#{row[1].toFixed(if test.unit is 'GB/s' then 3 else 1)} #{test.unit}"
                   div class: 'track'
                     div class: 'bar', style: "width: #{100*row[1]/maximum}%"
             p class: 'fine', "Median of complete transfers. #{test.method} Verification excluded."

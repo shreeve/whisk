@@ -3,28 +3,27 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Whisk — Fast file transfers for macOS and Linux</title>
-  <meta name="description" content="A native Mac app and a command line for Mac and Linux. Copy files and folders locally, over SSH, or via Thunderbolt without overwriting existing targets.">
+  <title>Whisk — File copy and folder sync preview for macOS and Linux</title>
+  <meta name="description" content="Copy locally or over SSH with Whisk 0.3.0. Explore the local folder sync preview for the native Mac app and the macOS and Linux command line.">
   <link rel="canonical" href="https://shreeve.github.io/whisk/">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Whisk — Big folders. Light work.">
-  <meta property="og:description" content="Fast file transfers for macOS and Linux. Drag and drop on Mac or use the command line for local, SSH, and Thunderbolt transfers.">
+  <meta property="og:title" content="Whisk — File copy and folder sync preview">
+  <meta property="og:description" content="Copy locally or over SSH on macOS and Linux. Preview one-way folder sync in development for the Mac app and CLI.">
   <meta property="og:url" content="https://shreeve.github.io/whisk/">
   <meta property="og:image" content="https://shreeve.github.io/whisk/assets/social-preview.png">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
   <meta property="og:image:alt" content="Whisk. Fast file transfers.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="theme-color" content="#f7fbff">
+  <meta name="theme-color" content="#ffffff">
   <link rel="icon" type="image/png" href="assets/whisk.png">
   <link rel="preload" as="font" href="site/inter.woff2" type="font/woff2" crossorigin>
-  <link rel="preload" as="image" href="site/flight.webp">
   <script>
     const preference = matchMedia('(prefers-color-scheme: dark)')
     function applyTheme(choice) {
       const mode = choice || (preference.matches ? 'dark' : 'light')
       document.documentElement.dataset.theme = mode
-      document.querySelector('meta[name=theme-color]').content = mode === 'dark' ? '#081020' : '#f7fbff'
+      document.querySelector('meta[name=theme-color]').content = mode === 'dark' ? '#0a101e' : '#ffffff'
     }
     let saved
     try { saved = localStorage.getItem('whisk.appearance') } catch {}
@@ -44,8 +43,8 @@
   <div id="fallback" class="shell">
     <img src="site/mark.webp" width="90" alt="">
     <h1>Whisk</h1>
-    <p>Copy files and folders locally or over SSH on macOS and Linux.</p>
-    <a href="https://github.com/shreeve/whisk#readme">Get Whisk on GitHub →</a>
+    <p>Whisk 0.3.0 copies locally or over SSH. Local folder sync is in development for the native Mac app and the macOS and Linux CLI.</p>
+    <a href="https://github.com/shreeve/whisk/releases/tag/v0.3.0">Get Whisk 0.3.0 →</a>
   </div>
   <script type="module">
     import { bootApp } from './site/rip.min.js'

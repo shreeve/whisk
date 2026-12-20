@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 700" preserveAspectRatio="none" fill="none">
+  <defs>
+    <linearGradient id="blue" x1="0" y1="0" x2="1" y2="0">
+      <stop stop-color="#65cfff" stop-opacity="0"/>
+      <stop offset=".28" stop-color="#3eb9ff" stop-opacity=".55"/>
+      <stop offset=".8" stop-color="#315aff" stop-opacity=".7"/>
+      <stop offset="1" stop-color="#578bff" stop-opacity=".48"/>
+    </linearGradient>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="0">
+      <stop stop-color="#fff" stop-opacity="0"/>
+      <stop offset=".3" stop-color="#d4fcff" stop-opacity=".9"/>
+      <stop offset=".85" stop-color="#28abff"/>
+      <stop offset="1" stop-color="#38dfff" stop-opacity=".65"/>
+    </linearGradient>
+    <path id="arc" d="M-10 582C233 634 207 270 535 309S849 392 1040 85"/>
+    <g id="lines" stroke-width="1.2">
+      <use href="#arc"/><use href="#arc" y="6"/><use href="#arc" y="12"/>
+      <use href="#arc" y="18"/><use href="#arc" y="24"/><use href="#arc" y="30"/>
+    </g>
+  </defs>
+  <path fill="url(#blue)" d="M0 570C249 617 177 309 536 315S855 398 1020 70V248C805 394 723 536 517 390S192 636 0 570"/>
+  <path fill="url(#sky)" d="M0 567C223 610 261 197 515 291S799 490 1020 144V212C805 507 774 328 492 292S254 623 0 567"/>
+  <use href="#lines" stroke="url(#blue)" y="-58" opacity=".5"/>
+  <use href="#lines" stroke="url(#blue)" y="54" opacity=".55"/>
+  <use href="#arc" stroke="url(#sky)" stroke-width="3"/>
+  <use href="#arc" stroke="url(#blue)" y="109"/>
+</svg>

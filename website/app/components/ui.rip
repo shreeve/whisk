@@ -19,8 +19,15 @@ export Icon = component extends svg
           path d: 'M12 3v15m-6-6 6 6 6-6'
         when 'arrow'
           path d: 'M3 12h17m-6-6 6 6-6 6'
-        when 'out'
-          path d: 'M5 19 19 5M6 5h13v13'
+        when 'plus'
+          path d: 'M5 12h14M12 5v14'
+        when 'trash'
+          path d: 'M3 6h18m-12 0V3h6v3M6 6l1 15h10l1-15m-8 4v7m4-7v7'
+        when 'edit'
+          path d: 'm4 15 12-12 5 5-12 12-6 1zM14 5l5 5'
+        when 'terminal'
+          rect x: 2, y: 3, width: 20, height: 18, rx: 3
+          path d: 'm6 8 4 4-4 4m7 0h4'
         when 'copy'
           rect x: 8, y: 8, width: 13, height: 13, rx: 3
           path d: 'M15 4Q15 2 12 2H5Q2 2 2 5V12Q2 15 5 15'
@@ -38,9 +45,9 @@ export Icon = component extends svg
         when 'github'
           path fill: 'currentColor', stroke: 'none', d: 'M12 .8a11.5 11.5 0 0 0-3.64 22.4c.57.1.78-.25.78-.55v-2.14c-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.68-1.28-1.68-1.04-.72.08-.7.08-.7 1.16.08 1.76 1.18 1.76 1.18 1.03 1.75 2.69 1.25 3.35.95.1-.74.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.69 0-1.25.45-2.28 1.18-3.08-.12-.29-.51-1.46.11-3.04 0 0 .96-.31 3.16 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.16-1.18 3.16-1.18.62 1.58.23 2.75.11 3.04.73.8 1.18 1.83 1.18 3.08 0 4.42-2.7 5.4-5.26 5.69.41.36.78 1.06.78 2.14v3.15c0 .3.21.66.79.55A11.5 11.5 0 0 0 12 .8Z'
 
-export Copy = component
+export Command = component
   @value: string
-  @label: string
+  @label: string = ''
   status := ''
   handle := 0
 
@@ -56,6 +63,10 @@ export Copy = component
   beforeUnmount: -> clearTimeout(handle)
 
   render
-    button class: 'copy grid place-items-center relative shrink-0', type: 'button', title: label, aria-label: label, @click: copy
-      Icon name: (if status is 'Copied' then 'check' else 'copy'), class: 'size-[18px]'
-      span role: 'status', status
+    div class: 'command flex items-center gap-2'
+      span class: 'prompt select-none', aria-hidden: 'true', '$'
+      code class: 'flex-1', aria-live: 'polite', value
+      if label
+        button class: 'copy grid place-items-center relative shrink-0', type: 'button', title: label, aria-label: label, @click: copy
+          Icon name: (if status is 'Copied' then 'check' else 'copy'), class: 'size-[18px]'
+          span role: 'status', status

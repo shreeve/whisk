@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 75" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#388bfd"/><stop offset=".65" stop-color="#e3f9ff"/>
+    </linearGradient>
+    <linearGradient id="dusk" x2="0" y2="1">
+      <stop stop-color="#645bb8"/><stop offset=".4" stop-color="#ec7894"/>
+      <stop offset=".67" stop-color="#ffbf71"/><stop offset="1" stop-color="#c74265"/>
+    </linearGradient>
+    <path id="pine" d="M0 0l6-15-4 2 4-11-2 1 4-15 5 15-2-1 4 11-4-2 6 15z"/>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h400v75H0z"/>
+  <path fill="#4473b4" d="M0 44l20-13 10 6 23-27 19 23 10-7 18 12v37H0z"/>
+  <path fill="#fff" d="M17 34l3-3 10 6 23-27 19 23-12-5-4 3-4-6-12 17 1-9-8 8z"/>
+  <path fill="#132f56" d="M0 40l23 13 22 5 21-11 34-15v43H0z"/>
+  <path fill="#0d8199" d="M0 63l57-7 43 19H0z"/>
+  <path fill="#058db9" d="M100 31h100v44H100z"/>
+  <path fill="#2edbdf" d="M100 43l48 5 52 17v10H100z"/>
+  <path fill="#fff2cf" d="M100 34q91 21 30 41h-30z"/>
+  <path fill="#18615e" d="M100 18l27 11 20 20-28-6-19 7zM162 32l20-9 18 2v15z"/>
+  <path fill="#dcefa5" d="M200 0h100v75H200z"/>
+  <path fill="#609264" d="M200 16l37 23 38-25 25-5v66H200z"/>
+  <g fill="#226459">
+    <use href="#pine" x="206" y="44"/><use href="#pine" x="224" y="57"/>
+    <use href="#pine" x="241" y="50"/><use href="#pine" x="254" y="61"/>
+    <use href="#pine" x="268" y="43"/><use href="#pine" x="283" y="52"/>
+  </g>
+  <path fill="#0e453e" d="M200 38l61 25 39-31v43H200z"/>
+  <path fill="#a6cc5d" d="M235 75l27-14 17 14z"/>
+  <path fill="#485496" d="M300 21l27 9 15 10 25-14 33-11v60H300z"/>
+  <path fill="#143764" d="M300 35l53 9 47-15v46H300z"/>
+  <path fill="#55baee" d="M300 46h100v29H300z"/>
+  <path fill="#3075b7" d="M300 46l41 5-41 19zm100 0-36 7 36 11z"/>
+  <path fill="url(#dusk)" d="M400 0h100v75H400z"/>
+  <circle cx="456" cy="41" r="11" fill="#fff7bf"/>
+  <path fill="#432c63" d="M400 32l20 6 32 15 48-22v44H400z"/>
+  <path fill="#261938" d="M400 49l54 11 46-15v30H400z"/>
+</svg>

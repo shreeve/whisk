@@ -1,0 +1,54 @@
+import { Icon, Command } from './ui.rip'
+
+EXAMPLES =! [
+  { label: 'Local', icon: 'mac', args: 'photos backup/', result: 'Creates backup/photos inside the existing backup directory.' }
+  { label: 'Push', icon: 'push', args: 'photos studio:backup/', result: 'Creates backup/photos on the SSH host studio.' }
+  { label: 'Pull', icon: 'pull', args: 'studio:photos backup/', result: 'Copies photos from studio into the local backup directory.' }
+  { label: 'Batch', icon: 'folder', args: 'photos notes.txt backup/', result: 'Creates backup/photos and backup/notes.txt in one transfer.' }
+  { label: 'Rename', icon: 'edit', args: 'photos vacation', result: 'Creates a new folder named vacation with the contents of photos.' }
+]
+
+export CopyDemo = component
+  mode := 0
+  example ~= EXAMPLES[mode]
+
+  render
+    div class: 'terminal'
+      div class: 'modes flex', role: 'group', aria-label: 'Copy example'
+        for item, n in EXAMPLES
+          button type: 'button', class: 'flex flex-col items-center', aria-pressed: (if n is mode then 'true' else 'false'), @click: (-> mode = n)
+            Icon name: item.icon, class: 'size-5'
+            span item.label
+      Command value: "whisk #{example.args}", label: 'Copy example command'
+      p class: 'result', aria-live: 'polite', example.result
+      p class: 'hint'
+        'For one source, end the destination with '
+        code '/'
+        ' to copy inside a directory. Leave it off to give the copy an exact name.'
+
+export SyncDemo = component
+  checksum := false
+  compare ~= if checksum then 'compare --checksum' else 'compare'
+
+  render
+    ol class: 'workflow'
+      li
+        div class: 'flex items-center justify-between gap-2'
+          h3 'Compare'
+          button type: 'button', class: 'filter inline-flex items-center', aria-pressed: (if checksum then 'true' else 'false'), @click: (-> checksum = !checksum)
+            span class: 'switch', aria-hidden: 'true'
+            'Checksum'
+        Command value: "whisk #{compare} photos backup/photos", label: 'Copy compare command'
+      li
+        h3 'Preview the mirror'
+        Command value: 'whisk sync --dry-run photos backup/photos', label: 'Copy dry-run command'
+      li
+        h3 'Apply the reviewed plan'
+        p class: 'fine'
+          'Replace '
+          code 'ID'
+          ' with the ID from the dry run.'
+        Command value: 'whisk sync --apply ID photos backup/photos'
+      li
+        h3 'Verify the result'
+        Command value: 'whisk verify photos backup/photos', label: 'Copy verification command'

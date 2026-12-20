@@ -1,10 +1,10 @@
-import { Icon, Copy } from '../components/ui.rip'
-import { CopyDemo, LayoutDemo } from '../components/copy-demo.rip'
+import { Icon, Command } from '../components/ui.rip'
+import { MacPreview } from '../components/mac-preview.rip'
+import { CopyDemo, SyncDemo } from '../components/commands.rip'
 import { Measurements } from '../components/measurements.rip'
 
 REPO =! 'https://github.com/shreeve/whisk'
-DOCS =! "#{REPO}#readme"
-INSTALL =! 'brew install --cask shreeve/tap/whisk'
+RELEASE =! '0.3.0'
 
 Brand = component
   render
@@ -12,124 +12,108 @@ Brand = component
       img src: 'site/mark.webp', alt: ''
       'Whisk'
 
-SCREENS =! [
-  { label: 'Local', name: 'local', description: 'Alpine Shoot will be copied into Archive on this Mac.' }
-  { label: 'SSH', name: 'ssh', description: 'The destination is the Backups folder on the SSH host studio.' }
-  { label: 'Review', name: 'review-ssh', description: 'Whisk shows where Alpine Shoot will land on studio and when remote paths will be checked.' }
-]
-
-MacExample = component
-  mode := 1
-  screen ~= SCREENS[mode]
-  render
-    div class: 'native'
-      div class: 'mac-window', aria-live: 'polite'
-        img class: 'mac-light', src: "site/#{screen.name}-light.webp", alt: screen.description
-        img class: 'mac-dark', src: "site/#{screen.name}-dark.webp", alt: screen.description
-      div class: 'selector inline-flex', role: 'group', aria-label: 'Mac app example'
-        for item, n in SCREENS
-          button type: 'button', aria-pressed: (if mode is n then 'true' else 'false'), @click: (-> mode = n), item.label
-
 export Home = component
   render
     div id: 'top'
-      div class: 'sky'
-        header class: 'shell flex items-center justify-between'
-          Brand
-          nav class: 'flex items-center', aria-label: 'Main'
-            a class: 'desktop', href: '#mac', 'Mac app'
-            a class: 'desktop', href: '#how', 'How it works'
-            a class: 'desktop', href: '#benchmarks', 'Benchmarks'
-            a class: 'inline-flex items-center gap-1.5', href: DOCS
-              'Docs'
-              Icon name: 'out', class: 'size-3.5'
-            span class: 'separator'
-            button type: 'button', class: 'theme grid place-items-center', aria-label: 'Toggle light and dark mode', title: 'Toggle appearance', @click: (-> window.toggleWhiskTheme())
-              Icon name: 'moon', class: 'moon size-5'
-              Icon name: 'sun', class: 'sun size-5'
-        section class: 'hero text-center', aria-label: 'Whisk file transfers'
-          div class: 'shell'
-            h1
-              'Big folders. '
-              span 'Light work.'
-            p class: 'intro mx-auto', 'Copy files and folders together without overwriting a thing. Drag and drop on Mac or use the command line on Mac and Linux.'
-            div class: 'actions flex items-center justify-center gap-3'
-              a class: 'action primary', href: '#install'
-                'Get Whisk'
-                Icon name: 'down', class: 'size-[18px]'
-              a class: 'action github', href: REPO
-                Icon name: 'github', class: 'size-[19px]'
-                'View on GitHub'
-          div class: 'flight relative mx-auto'
-            img src: 'site/flight.webp', width: 2172, height: 724, alt: '', fetchpriority: 'high', class: 'block w-full'
-            CopyDemo
-      main
-        section id: 'mac', class: 'shell split mac'
-          div
-            p class: 'kicker', 'Whisk for Mac'
-            h2 'Drop a folder. See where it lands.'
-            p class: 'lede', 'Drag one file or folder onto Source and choose a local or SSH destination. Review the full path before you copy. Whisk refuses to merge folders or overwrite an existing target.'
-            p class: 'lede', 'Follow the route, speed, and elapsed time in the window. Use Copy Command to repeat the same transfer in Terminal.'
-            a class: 'text-link', href: '#install'
-              'Get the Mac app'
-              Icon name: 'down', class: 'size-4'
-          MacExample
-        section id: 'how', class: 'shell split steps'
-          div
-            p class: 'kicker', 'How it works'
-            h2 'Many files. One stream.'
-            p class: 'lede', 'On the command line, list several files and folders and put the destination last. Whisk reads in parallel and sends the batch in one ordered stream through a single SSH login.'
-            p class: 'lede', 'Use the other Mac’s SSH name. Whisk checks both ends for a Thunderbolt route. On eligible transfers, SSH handles setup and a direct TLS 1.3 connection carries the files over the cable.'
-            a class: 'text-link', href: "#{REPO}/blob/main/docs/design.md"
-              'Inside the transfer'
-              Icon name: 'arrow', class: 'size-4'
-          div class: 'layout'
-            h3 'Where does it land?'
-            p class: 'fine', 'End the destination with a slash to put the copy inside it. Leave it off to choose the new name.'
-            LayoutDemo
-        Measurements
-        section id: 'install', class: 'shell split install'
-          div
-            p class: 'kicker', 'Get Whisk'
-            h2 'App and command line.'
-            p class: 'lede', 'Homebrew installs the signed, notarized app and the whisk command together on Apple silicon Macs running macOS 13 or later. Check for updates from the Whisk menu.'
-            a class: 'action primary mac-download', href: "#{REPO}/releases/latest/download/Whisk.zip"
-              'Download for Mac'
-              Icon name: 'down', class: 'size-4'
-            a class: 'text-link', href: "#{REPO}#build-from-source"
-              'Build on Linux or Mac'
-              Icon name: 'arrow', class: 'size-4'
-          div
-            div class: 'terminal'
-              div class: 'flex items-center justify-between'
-                span 'Install with Homebrew'
-                Copy value: INSTALL, label: 'Copy Homebrew command'
-              pre
-                code INSTALL
-            details
-              summary 'How does Whisk work with PairSync?'
-              p
-                a href: 'https://shreeve.github.io/pairsync/', 'PairSync'
-                ' can use Whisk to send new items over Thunderbolt. Whisk reports the active file and bytes transferred through --json. Use 0.2.1 or later for files of 8 GiB or more. '
-                a href: "#{REPO}/blob/main/CHANGELOG.md", 'Release notes'
-            details
-              summary 'What runs on the remote host?'
-              p
-                'The Mac app needs an SSH login that works without a prompt. Remote checks begin when you click Copy. Whisk can install or refresh a private helper on matching systems. Update Homebrew installations on both Macs. '
-                a href: "#{REPO}/blob/main/docs/design.md#ssh-authentication-and-setup", 'SSH setup'
-            details
-              summary 'Which files and attributes come along?'
-              p 'Whisk preserves hidden files, empty folders, internal hard links, ordinary permissions, and modification times. Whisk 0.3.0 preserves symbolic links as written, including broken links. It reports skipped pipes, sockets, and devices. Use --exclude NAME to omit matching names at any depth. Ownership, ACLs, and extended attributes are outside the copy.'
-            details
-              summary 'How do I verify a copy?'
-              p
-                'Keep the source still during transfer. Whisk checks the stream and counts. For an independent check, compare files with cmp or run checksum dry runs in both directions. '
-                a href: "#{REPO}/blob/main/docs/verification.md", 'Verification guide'
-      footer class: 'shell flex flex-wrap gap-6 items-center justify-between'
+      header class: 'shell flex items-center justify-between'
         Brand
-        div class: 'flex flex-wrap items-center gap-6'
-          a href: DOCS, 'Documentation'
-          a href: "#{REPO}/blob/main/CHANGELOG.md", 'What’s new'
+        nav class: 'flex items-center', aria-label: 'Main'
+          a href: '#how', 'Copy'
+          a href: '#sync', 'Sync preview'
+          a href: '#install', 'Install'
+          a href: "#{REPO}#readme", 'Docs'
+        div class: 'tools flex items-center'
+          a class: 'inline-flex items-center gap-2', href: REPO, aria-label: 'Whisk on GitHub'
+            Icon name: 'github', class: 'size-5'
+            span 'GitHub'
+          button type: 'button', class: 'theme grid place-items-center', aria-label: 'Toggle light and dark mode', title: 'Toggle appearance', @click: (-> window.toggleWhiskTheme())
+            Icon name: 'moon', class: 'moon size-5'
+            Icon name: 'sun', class: 'sun size-5'
+      main
+        section class: 'hero', id: 'mac', aria-label: 'Whisk for Mac and Linux'
+          div class: 'shell'
+            div class: 'pitch'
+              h1
+                'Copy files. '
+                span 'Sync folders.'
+              p class: 'intro', 'Copy locally or over SSH with the native Mac app or the macOS and Linux CLI. See what sync would add, update, or delete.'
+              div class: 'actions flex items-center gap-3'
+                a class: 'action primary', href: '#install'
+                  Icon name: 'pull', class: 'size-[18px]'
+                  'Get Whisk'
+                a class: 'action', href: '#how'
+                  Icon name: 'terminal', class: 'size-[18px]'
+                  'Explore CLI'
+              p class: 'availability'
+                strong "Whisk #{RELEASE}"
+                ' includes copy. Sync is in development.'
+            MacPreview
+        section class: 'shell split', id: 'how'
+          div
+            p class: 'kicker', "Copy · Whisk #{RELEASE}"
+            h2 'Many files. One stream.'
+            p class: 'lede', 'Copy a folder to a local drive, push it to a server, or pull it back. Whisk reads files in parallel and sends them in order. It refuses to merge or overwrite an existing target.'
+            p class: 'lede', 'In the Mac app, drop in a source and choose a destination. Review the full path, then copy. Use Copy Command to repeat the transfer in Terminal.'
+            a class: 'text-link', href: '#benchmarks'
+              'See copy benchmarks'
+              Icon name: 'down', class: 'size-4'
+          CopyDemo
+        section class: 'tint', id: 'sync'
+          div class: 'shell split'
+            div
+              p class: 'kicker', 'Sync · Development preview'
+              h2 'Know what will change.'
+              p class: 'lede', 'Compare two local directories, then preview a one-way mirror. The dry run lists the changes and gives you a plan ID. Review every entry before you apply it.'
+              p class: 'warning'
+                strong 'A mirror deletes destination-only files.'
+                ' Save anything you want to keep elsewhere first.'
+              p class: 'fine', "Compare, sync, and verify are local only and aren’t in the #{RELEASE} download."
+            SyncDemo
+        Measurements
+        section id: 'install', class: 'tint'
+          div class: 'shell split'
+            div
+              p class: 'kicker', 'Available for Mac'
+              h2 "Get Whisk #{RELEASE}"
+              p class: 'lede', 'The signed, notarized Mac app and CLI include local and SSH copy. The sync preview and dual-pane interface are in development.'
+              a class: 'action primary', href: "#{REPO}/releases/download/v#{RELEASE}/Whisk.zip"
+                Icon name: 'pull', class: 'size-[18px]'
+                'Download for Mac'
+              p class: 'fine', 'Apple silicon · macOS 13 or later'
+            div
+              h3 'Install with Homebrew'
+              p class: 'fine', 'The cask installs the Mac app and adds whisk to your path.'
+              Command value: 'brew install --cask shreeve/tap/whisk', label: 'Copy Homebrew command'
+              h3 'Build the CLI on Linux or macOS'
+              p class: 'fine', 'Build the standalone Rust executable with Cargo, a C compiler, and CMake. It runs without a desktop.'
+              a class: 'text-link', href: "#{REPO}/tree/v#{RELEASE}#build-from-source"
+                "Build instructions for #{RELEASE}"
+                Icon name: 'arrow', class: 'size-4'
+        section class: 'shell split questions', aria-label: 'Copy details'
+          h2 'A few details.'
+          div
+            details
+              summary 'How does Whisk use SSH and Thunderbolt?'
+              p
+                'SSH authenticates the host, sets up the remote helper, and confirms completion. The Mac app needs a login that works without prompting. On eligible Thunderbolt connections between Macs, a direct TLS 1.3 stream carries the files over the cable. Use '
+                code '-v'
+                ' to see the route. '
+                a href: "#{REPO}/blob/main/docs/design.md", 'Transfer design'
+            details
+              summary 'What comes along in a copy?'
+              p 'Whisk preserves hidden files, empty folders, internal hard links, ordinary permissions, and modification times. It copies symbolic links as written, even when broken or pointing outside the folder. It reports skipped pipes, sockets, and devices. Ownership, ACLs, and extended attributes stay behind.'
+            details
+              summary "How do I check a copy in #{RELEASE}?"
+              p
+                'Keep the source still during the transfer. Compare individual files with '
+                code 'cmp'
+                ' or run checksum dry runs in both directions for a directory. '
+                a href: "#{REPO}/blob/main/docs/verification.md", 'Verification guide'
+      footer class: 'shell flex flex-wrap items-center justify-between gap-5'
+        Brand
+        div class: 'flex flex-wrap items-center gap-5'
+          a href: "#{REPO}#readme", 'Documentation'
+          a href: "#{REPO}/releases/tag/v#{RELEASE}", 'Release notes'
           a href: "#{REPO}/issues", 'Issues'
           a href: REPO, 'GitHub'
           a href: 'https://github.com/shreeve/rip', 'Built with Rip'

@@ -1,0 +1,55 @@
+import { Icon } from './ui.rip'
+
+# Illustrative input for the same local mirror shown in the CLI examples.
+FILES =! [
+  { name: 'alpine', source: '4.8 MB', dest: '4.8 MB', action: 'Same', icon: 'check' }
+  { name: 'coast', source: '3.2 MB', dest: '', action: 'Add', icon: 'plus' }
+  { name: 'forest', source: '5.1 MB', dest: '4.6 MB', action: 'Update', icon: 'arrow' }
+  { name: 'lake', source: '2.7 MB', dest: '2.7 MB', action: 'Same', icon: 'check' }
+  { name: 'sunset', source: '', dest: '3.9 MB', action: 'Delete', icon: 'trash' }
+]
+
+export MacPreview = component
+  changes := false
+
+  render
+    figure class: 'preview'
+      div class: 'window'
+        div class: 'titlebar flex items-center justify-center relative'
+          span class: 'lights', aria-hidden: 'true'
+          img src: 'site/mark.webp', alt: ''
+          'Whisk'
+        div class: 'folders'
+          for side in ['Source', 'Destination']
+            div class: 'flex items-center'
+              span class: 'folder', aria-hidden: 'true'
+              div
+                span side
+                strong (if side is 'Source' then 'photos' else 'backup/photos')
+          Icon name: 'arrow', class: 'direction'
+        div class: 'rows', aria-live: 'polite'
+          for file in FILES
+            if !changes or file.action isnt 'Same'
+              div class: 'file-row'
+                for size, n in [file.source, file.dest]
+                  div class: 'file flex items-center'
+                    if size
+                      span class: "thumb #{file.name}", aria-hidden: 'true'
+                      "#{file.name}.jpg"
+                      span class: 'size', size
+                    else
+                      span class: 'absent', '—'
+                  if n is 0
+                    span class: "operation #{file.action} inline-flex items-center justify-center"
+                      Icon name: file.icon, class: 'size-3.5'
+                      file.action
+          if changes
+            p class: 'review', 'The mirror adds coast.jpg, updates forest.jpg, and deletes sunset.jpg from backup/photos.'
+        div class: 'statusbar flex items-center justify-between'
+          button type: 'button', class: 'filter inline-flex items-center', aria-pressed: (if changes then 'true' else 'false'), @click: (-> changes = !changes)
+            span class: 'switch', aria-hidden: 'true'
+            'Changes only'
+          a href: '#sync', class: 'plan inline-flex items-center gap-1'
+            'Review plan'
+            Icon name: 'arrow', class: 'size-3.5'
+      figcaption 'Mac app concept · Local sync preview'
