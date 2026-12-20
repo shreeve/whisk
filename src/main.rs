@@ -8,7 +8,21 @@ use std::time::{Duration, Instant};
 use whisk::plan::{Filters, Plan};
 use whisk::Transport;
 
+mod review;
+
 const HELP: &str = "Usage: whisk [OPTIONS] [--] SOURCE... DESTINATION
+       whisk copy [OPTIONS] [--] SOURCE... DESTINATION
+       whisk compare [--checksum] [--json] [--] LEFT RIGHT
+       whisk verify [--json] [--] LEFT RIGHT
+       whisk sync|mirror [--dry-run | --apply ID] [--checksum] [--json] [--] SOURCE DEST
+
+Compare the contents of two existing local directories. Verify reads every
+regular file and exits nonzero for differences or incomplete comparisons.
+Sync keeps destination extras. Mirror proposes deleting them. Both preview
+by default. Review the plan, stop other writers, then repeat with --apply ID.
+Use --checksum for XXH3-128 over every regular file. Verify always does this.
+Use --exclude NAME to protect an exact basename on both sides at any depth.
+There is no Undo. Use -- before a source named like a command.
 
 Copy files and directories in one transfer. One end may be [USER@]HOST:PATH.
 For a pull, specify the same SSH host on every source.
@@ -29,6 +43,13 @@ It skips and reports named pipes, sockets, and devices.
   -h, --help      Print help
   -V, --version   Print version";
 
+fn print_help() -> io::Result<()> {
+    match writeln!(io::stdout().lock(), "{HELP}") {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
+}
+
 fn emit(value: serde_json::Value) {
     let mut out = io::stdout().lock();
     let _ = writeln!(out, "{value}");
@@ -36,6 +57,17 @@ fn emit(value: serde_json::Value) {
 }
 
 fn run(structured: &mut bool) -> io::Result<()> {
+    let mut args = env::args_os().skip(1).peekable();
+    match args.peek().and_then(|arg| arg.to_str()) {
+        Some("compare" | "verify" | "sync" | "mirror") => {
+            let verb = args.next().unwrap();
+            return review::run(verb.to_str().unwrap(), args, structured);
+        }
+        Some("copy") => {
+            args.next();
+        }
+        _ => {}
+    }
     if let Some(mode) = env::args_os().nth(1) {
         if env::args_os().len() == 2 && mode.as_bytes().starts_with(b"--whisk-") {
             return whisk::helper(&mode);
@@ -48,7 +80,6 @@ fn run(structured: &mut bool) -> io::Result<()> {
     let mut verbose = false;
     let mut options = true;
     let mut operands = Vec::new();
-    let mut args = env::args_os().skip(1);
     while let Some(arg) = args.next() {
         if options {
             match arg.to_str() {
@@ -56,10 +87,7 @@ fn run(structured: &mut bool) -> io::Result<()> {
                     options = false;
                     continue;
                 }
-                Some("-h" | "--help") => {
-                    println!("{HELP}");
-                    return Ok(());
-                }
+                Some("-h" | "--help") => return print_help(),
                 Some("-V" | "--version") => {
                     println!("whisk {}", env!("CARGO_PKG_VERSION"));
                     return Ok(());

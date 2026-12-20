@@ -5,6 +5,7 @@ pub mod ring;
 pub mod sender;
 mod ssh;
 mod stage;
+pub mod sync;
 #[doc(hidden)]
 pub use ssh::helper;
 
@@ -25,15 +26,16 @@ use std::thread;
 
 static CANCELLED: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 
-/// Called by the CLI when a GUI may stop it. Let staging guards and SSH
-/// sessions unwind on SIGTERM instead of abandoning a partial transfer.
+/// Let staging guards and SSH sessions unwind on Stop or Ctrl-C.
 pub fn enable_cancellation() -> io::Result<()> {
     let flag = CANCELLED.get_or_init(|| Arc::new(AtomicBool::new(false)));
     signal_hook::flag::register(signal_hook::consts::SIGTERM, flag.clone())?;
+    signal_hook::flag::register(signal_hook::consts::SIGINT, flag.clone())?;
     Ok(())
 }
 
-fn check_cancelled() -> io::Result<()> {
+/// Check for a stop request, including while rendering a large plan.
+pub fn check_cancelled() -> io::Result<()> {
     if CANCELLED.get().is_some_and(|c| c.load(Ordering::Relaxed)) {
         Err(io::Error::other("Copy stopped"))
     } else {
