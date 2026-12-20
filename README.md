@@ -34,12 +34,11 @@ With multiple sources, the destination is a directory. Each item keeps its last 
 
 Whisk rejects duplicate names and existing children before copying. It stages the whole batch before publication. A new directory appears in one rename. In an existing directory, each item appears in a separate no-replace rename. If publication is interrupted, some items may already be present.
 
-## Versions
+## Whisk 0.3.0
 
-Homebrew and Sparkle distribute [Whisk 0.2.2](https://github.com/shreeve/whisk/releases/tag/v0.2.2). See the [0.2.2 guide](https://github.com/shreeve/whisk/blob/v0.2.2/README.md) for that build. This branch describes **0.3.0 in development**. Check `whisk --version` before copying links.
+[Whisk 0.3.0](https://github.com/shreeve/whisk/releases/tag/v0.3.0) preserves symbolic links as written, including absolute and broken links. A copied link can lead outside the destination. Remove `--unsafe-links` from scripts. Named pipes, Unix sockets, character devices, and block devices are skipped and reported.
 
-- **0.2.2** skips links that can escape the tree unless you pass `--unsafe-links`. Directory copies silently omit named pipes.
-- **0.3.0** preserves link text by default, including absolute and broken links. It reports skipped pipes, sockets, and devices. The `--unsafe-links` option is removed.
+For standalone transfers, update managed Whisk installations on both Macs to protocol 8. Check `whisk --version` to see which copy your shell runs. PairSync 0.14.0 includes its own CLI and uses a separate helper on the peer.
 
 ## Install on macOS
 

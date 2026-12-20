@@ -6,8 +6,7 @@ Read [AGENTS.md](AGENTS.md) for working rules and [README.md](README.md) for com
 
 | Scope | Version | Helper | Behavior |
 | --- | --- | --- | --- |
-| [Published Mac release](https://github.com/shreeve/whisk/releases/tag/v0.2.2) | 0.2.2 | WHISK-7 | Skips unsafe links by default and silently omits named pipes in directories. |
-| Development on `main` | 0.3.0 | WHISK-8 | Preserves link text, including dangling and absolute links. Reports skipped pipes, sockets, and devices. |
+| [Published Mac release](https://github.com/shreeve/whisk/releases/tag/v0.3.0) | 0.3.0 | WHISK-8 | Preserves link text, including dangling and absolute links. Reports skipped pipes, sockets, and devices. |
 
 Use `./target/release/whisk` after building. A bare `whisk` may run an installed release. Verify the build with `--version` and `--whisk-protocol`. The CLI version comes from Cargo. Sparkle and Homebrew follow published release assets. A source push does not update either distribution.
 
@@ -60,6 +59,6 @@ The two-Mac Swift test skips when `WHISK_TEST_PEER` is unset. See [verification]
 
 ## Work remaining
 
-1. Before a 0.3.0 release, confirm the paired app build, repeat hardware checks with matching helpers, and follow the [release guide](docs/releasing.md). Update the release and development labels here, in the README, in the changelog, and on the website.
+1. For each release, confirm the paired app build, repeat hardware checks with matching helpers, and follow the [release guide](docs/releasing.md). Keep the README, handoff, changelog, and site in sync.
 2. The [compression experiment](docs/benchmarks.md#experimental-compression-and-sparse-writes) is measurement history. Production Whisk has no built-in payload compression or sparse-file optimization. Retest representative files on idle machines with ample free space before choosing a codec.
 3. Remote-to-remote transfers and ignore files are planned. The [design](docs/design.md) separates the controller from the data endpoints. The CLI rejects two remote endpoints today.

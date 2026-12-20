@@ -2,7 +2,7 @@
 
 Dates use Mountain Time.
 
-## Unreleased · 0.3.0
+## 0.3.0 · December 19, 2026
 
 - Whisk preserves symbolic links verbatim, including directly selected, absolute, and dangling links. Opening a copied link can lead outside the destination. The CLI and app drop the `--unsafe-links` opt-in.
 - Named pipes, Unix sockets, and character and block devices are skipped and reported by type and path. The CLI emits JSON `skipped` events and the Mac app shows a clickable skip count.
