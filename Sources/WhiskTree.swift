@@ -248,7 +248,7 @@ extension ParallelStage {
     names = fields.shift(Integer(fields.shift))
     if layout == "receipt"
       parent, helper, entries, bytes, logical = fields.shift(5)
-      helper = File.join(Dir.home, ".local/lib/pairsync/0.3.0/stage-v2/whisk") if helper.empty?
+      helper = File.join(Dir.home, ".local/lib/pairsync/0.3.0/stage-v3/whisk") if helper.empty?
       abort unless identity(File.lstat(root)) == parent
       initial = File.lstat(batch)
       abort unless initial.directory?

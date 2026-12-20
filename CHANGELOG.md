@@ -2,6 +2,10 @@
 
 Dates use Mountain Time. Development builds use the date the version first appeared in Git.
 
+## 0.15.2 · December 20, 2026
+
+- PairSync checks large Whisk copies faster by reading folder metadata in parallel on the receiving Mac. It checks the staged files against the transfer record before making them visible and keeps the same Undo protections.
+
 ## 0.15.1 · December 20, 2026
 
 - Whisk collects metadata while copying new items. One native check prepares Undo and validates the staged files before they appear in the destination.

@@ -144,3 +144,18 @@ PAIRSYNC_PROFILE=1 swift test -c release --filter PlannerTests.testMillionRows
 PAIRSYNC_PROFILE=1 swift test -c release --filter BenchmarkTests.testMigration
 PAIRSYNC_LARGE_PROFILE=1 swift test -c release --filter BenchmarkTests.testLargePeerPlan
 ```
+
+### Parallel staging check on a 381 GB tree
+
+December 20, 2026. Two Apple silicon Macs connected over Thunderbolt. The receiving Mac initiated both direct Whisk pulls. Each run copied a new selection into an empty disposable destination with its own recovery store. Time starts in `QuickCopy.run` and ends after publication and recording Undo. Optional content verification was off.
+
+| PairSync build | Through Whisk acknowledgment | Check, publish, and record Undo | End to end |
+| --- | ---: | ---: | ---: |
+| 0.15.1 | 176.13 s | 24.58 s | 200.71 s |
+| 0.15.2 development | 189.43 s | 5.47 s | 194.90 s |
+
+One run per build. Finalization took 78% less time. The second copy phase took 13.30 s longer, so the total fell by 5.81 s (2.9%). The test harness ran under different launch contexts because the background runner intermittently failed to establish the direct data connection. Both timed transfers used the verified bridge and completed without fallback.
+
+To reproduce the workload, use 381 APFS clones of a 1,000,000,000-byte random file, followed by 300 directories with 1,000 subdirectories each. In each subdirectory, create one 12-byte file and ten empty files. Add one empty file when the zero-based subdirectory index is divisible by three. The result has 3,400,581 regular files, 300,301 directories including the selected root, and 381,003,600,000 logical bytes. Short names, cached source blocks, and empty files make this workload different from a live project tree.
+
+On the second destination, the 0.15.1 checker took 23.98 s and the development checker took 5.79 s in separate read-only runs. Their complete receipts matched byte for byte, including the staging fingerprint, Undo fingerprint, entry and file counts, and unique and logical sizes. The same comparison on the first destination with an earlier parallel prototype also matched (5.81 s parallel, 24.37 s serial, parallel first). Those isolated runs exclude publication and the recovery record. A sample large file matched the source by SHA-256 on each run. The hardware regression suite exercises actual Undo and refuses edits after copying.

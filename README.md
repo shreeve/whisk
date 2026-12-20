@@ -24,7 +24,7 @@
 
 **Apple silicon · macOS 27 or later · rsync 3**
 
-[PairSync 0.15.1](https://github.com/shreeve/pairsync/releases/tag/v0.15.1) includes Whisk 0.3.0 for optional [Thunderbolt acceleration](#how-pairsync-chooses-a-transfer). The app and disk image are signed with Developer ID and notarized by Apple. PairSync updates its built-in helper. If you also use the standalone Whisk app, update it separately through **Whisk → Check for Updates…**.
+[PairSync 0.15.2](https://github.com/shreeve/pairsync/releases/tag/v0.15.2) includes Whisk 0.3.0 for optional [Thunderbolt acceleration](#how-pairsync-chooses-a-transfer). The app and disk image are signed with Developer ID and notarized by Apple. PairSync updates its built-in helper. If you also use the standalone Whisk app, update it separately through **Whisk → Check for Updates…**.
 
 ### Homebrew
 
@@ -106,7 +106,7 @@ Click the skipped count in the preview or completion bar for details. If a quick
 
 ### Comparison and verification
 
-PairSync checks the transfer result, file counts, and metadata without a second full content read by default. Direct Whisk copies check the staged tree against the transfer receipt before publication. Reviewed syncs check affected paths against the source. Recovery backups and Undo still use checksums.
+PairSync checks the transfer result, file counts, and metadata without a second full content read by default. Direct Whisk copies check staged folders in parallel against the transfer receipt before publication. Reviewed syncs check affected paths against the source. Recovery backups and Undo still use checksums.
 
 Two **Settings → Sync** options control different reads.
 
@@ -121,7 +121,7 @@ PairSync checks the selected names first. With Whisk enabled on a verified cable
 
 A direct copy reads a live folder. A file added after Whisk lists its directory can wait until the next sync. A nested item that disappears before Whisk starts sending it can be omitted. Already copied items can remain even if the source later removes them. Run Sync again to compare. Destination extras stay in place unless you review and select **Delete extras**. A selected folder replacement or a change during a file read can still stop the copy.
 
-- **Whisk** can send thousands of new files and folders in one encrypted stream. Enable both **Settings → Sync → Accelerate additions over SSH** and **Use Whisk on Thunderbolt**. The second option is off by default. Every packaged 0.15.1 build includes the [Whisk](https://github.com/shreeve/whisk) command-line helper. On compatible Macs, PairSync uses the verified SSH login to install a matching private copy under `~/.local/lib/pairsync/0.3.0/` on the peer. Direct selections use the separate `stage-v2/whisk` helper. Updating PairSync updates its bundled helper. The standalone Whisk app and CLI remain independent.
+- **Whisk** can send thousands of new files and folders in one encrypted stream. Enable both **Settings → Sync → Accelerate additions over SSH** and **Use Whisk on Thunderbolt**. The second option is off by default. Every packaged 0.15.2 build includes the [Whisk](https://github.com/shreeve/whisk) command-line helper. On compatible Macs, PairSync uses the verified SSH login to install a matching private copy under `~/.local/lib/pairsync/0.3.0/` on the peer. Direct selections use a private staging helper in a versioned subfolder. Updating PairSync updates its bundled helper. The standalone Whisk app and CLI remain independent.
 - **SFTP** can use up to four channels for eligible new files of at least 256 MiB when Whisk is unavailable or disabled.
 - **rsync** handles changes to existing files, so it can reuse matching blocks. It also handles local copies, reviewed deletions, Undo, and replacements. Turn off **Accelerate additions over SSH** to use rsync alone.
 
@@ -202,16 +202,16 @@ Use **⇧⌘.** to toggle hidden files, **⌘,** for Settings, **⌘F** to focus
 
 ## Build from source
 
-Use an Apple silicon Mac with Swift 6, the macOS 27 SDK, current stable Rust with Cargo, and CMake. SwiftPM downloads the pinned Sparkle framework. Packaging compiles the matching [Whisk source](https://github.com/shreeve/whisk) with locked dependencies. PairSync 0.15.1 uses [Whisk a24543c](https://github.com/shreeve/whisk/tree/a24543ce4593729925650d7eaaf823bfd77c0471) for the staging receipt extension. The tagged 0.3.0 source alone lacks that extension. The script checks version 0.3.0, protocol `WHISK-8`, and the private staging protocol.
+Use an Apple silicon Mac with Swift 6, the macOS 27 SDK, current stable Rust with Cargo, and CMake. SwiftPM downloads the pinned Sparkle framework. Packaging compiles the matching [Whisk source](https://github.com/shreeve/whisk) with locked dependencies. PairSync 0.15.2 uses [Whisk 6f7dd74](https://github.com/shreeve/whisk/tree/6f7dd74fe48c0181de6561def89e29ae703289f7) for the staging receipt extension. The tagged 0.3.0 source alone lacks that extension. The script checks version 0.3.0, protocol `WHISK-8`, and the private staging protocol.
 
-Use the matching checkout at `../whisk` or set `WHISK_SOURCE` to its absolute path. For a separate checkout of the pinned source, run the following from the PairSync repository.
+Use the matching checkout at `../whisk` or set `WHISK_SOURCE` to its absolute path. To build with a separate checkout of the pinned source, run the following from the PairSync repository.
 
 ```sh
-export WHISK_SOURCE="$PWD/../whisk-pairsync-0.15.1"
+export WHISK_SOURCE="$PWD/../whisk-pairsync-0.15.2"
 git clone https://github.com/shreeve/whisk.git "$WHISK_SOURCE"
-git -C "$WHISK_SOURCE" switch --detach a24543ce4593729925650d7eaaf823bfd77c0471
+git -C "$WHISK_SOURCE" switch --detach 6f7dd74fe48c0181de6561def89e29ae703289f7
 cargo build --release --locked --bin whisk --manifest-path "$WHISK_SOURCE/Cargo.toml" --target-dir "$WHISK_SOURCE/target"
-"$WHISK_SOURCE/target/release/whisk" --whisk-stage-protocol  # pairsync/0.3.0/stage-v2
+"$WHISK_SOURCE/target/release/whisk" --whisk-stage-protocol  # pairsync/0.3.0/stage-v3
 ```
 
 Build and open the development app in the same shell.
