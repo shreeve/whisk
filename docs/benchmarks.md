@@ -2,6 +2,24 @@
 
 GB and MB use powers of 1,000. GiB and MiB use powers of 1,024. Timings are specific to the machine, fixture, cache state, and build.
 
+## Reviewed local folders on Apple M5
+
+Development build `e66846e`, optimized Rust CLI, internal APFS, both folders on the same volume. Each interval starts before process launch and ends after exit. Preview captures JSON. Apply includes a fresh comparison, locking, staging, journal writes, publication, and cleanup. The combined timer includes both invocations with automatic approval. Verify and a subsequent unchanged Compare are separate runs. There is no network, UI, user dwell, cache eviction, or explicit durable-media barrier in these timings.
+
+| Fixture | Preview | Apply | Preview through Apply | Verify | Unchanged Compare |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2,000 × 128 B additions | 10.09 ms | 295.80 ms | 305.68 ms | 97.94 ms | 9.21 ms |
+| Same plus 32 MiB | 9.94 ms | 297.99 ms | 307.93 ms | 103.37 ms | 9.35 ms |
+| 2,000 replacements | 10.48 ms | 375.23 ms | 385.86 ms | 87.66 ms | 8.56 ms |
+
+Medians of five, calculated per column. To reproduce additions, distribute random files round-robin across 40 folders. Start with an empty destination each time. For replacements, start with 2,000 occupied names in one directory and replace each source file with fresh random data of 128, 129, 130, 131, and 132 bytes in successive trials. Run `sync --json`, `sync --apply ID`, and `verify` on the same pair. Independently check names, bytes, modes, and nanosecond mtimes outside the timers. APFS can clone whole files here. These results do not predict throughput between drives or Macs.
+
+The initial development implementation took 1,365 ms to apply the small additions. Descriptor-relative checks reduced that median to 438 ms, then four staging workers to 311 ms. Reusing source parent handles during staging and avoiding repeated alias checks on identical inventories brought it to 292 ms. With 2,000 files under ten nested directories, the last change reduced median Apply from 738.52 to 607.65 ms. With one size change among 10,000 files, it reduced Apply from 75.47 to 63.68 ms. Both cases used five runs. Each publication still reopens its parent chain.
+
+For identical 256 MiB regular files, seven warm Verify runs took 25.79, 24.83, 24.78, 24.57, 24.71, 24.50, and 24.39 ms (median **24.71 ms** for both files). Two preceding XXH3-128 builds measured 22.88 and 24.62 ms, and the initial SHA-256 prototype measured 94.17 ms. The isolated single-file warm read comparison measured XXH3-128 at 18.80 ms (14.28 GB/s), AWS-LC SHA-256 at 90.64 ms (2.96 GB/s), and BLAKE3 at 118.13 ms (2.27 GB/s). Only XXH3-128 is used for folder checksums.
+
+**Copy control.** Ten alternating runs per build to an absent root, including first launches, measured 80.49 ms at `b47332b` versus 82.33 ms in development for the small fixture and 94.52 versus 83.69 ms for mixed. Mixed results varied widely (76–115 ms); there is no consistent Copy speedup. Copy needs only one top-level publication for this fixture. Reviewed Sync installs changes individually inside an existing folder.
+
 ## Direct TLS versus SSH over Thunderbolt
 
 Two Apple silicon Macs connected by Thunderbolt Bridge copied the same **1 GiB random file**. The table shows medians of five complete CLI runs per direction and transport, using decimal GB/s. The baseline is the phase 5 release build from `737561f`. The phase 6 release build selected direct TLS automatically. Both modes used one SSH login and AES-128-GCM encryption.

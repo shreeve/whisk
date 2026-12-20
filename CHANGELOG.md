@@ -4,6 +4,10 @@ Dates use Mountain Time.
 
 ## Unreleased
 
+- Add local `compare`, `sync`, `mirror`, and `verify` commands and a dual-pane Mac workspace. Sync and Mirror require a reviewed plan ID to write. Mirror proposes permanent deletions. File checksums and plan IDs use XXH3-128. Folder commands have their own [JSON events](docs/design.md#reviewed-folder-jobs).
+- Add the `copy` verb. **Argument compatibility:** a bare first operand named `copy`, `compare`, `sync`, `mirror`, or `verify` selects a command. Use `whisk -- NAME DEST` or `whisk ./NAME DEST` to copy such a file. Existing helper protocols, destination slash semantics, and no-replace Copy remain intact.
+- Check eligible standalone numeric bridge peers against the exact address and both Macs’ Thunderbolt routes. Report the local TLS receive queue in pull events. Pinned numeric PairSync sessions continue to use direct TLS.
+
 - Finish independent directories in parallel and check nested PairSync selections using a private folder index. The `stage-v4` helper authenticates the index before use and preserves the existing Undo fingerprint.
 
 - Provide an optional metadata receipt and native staging check for PairSync. Its private peer handles live directory changes. Ordinary Whisk copies retain their existing behavior.

@@ -4,7 +4,11 @@
 
 <h1 align="center">Whisk</h1>
 
-<p align="center">Copy files and directories locally or between machines with SSH.</p>
+<p align="center">Copy over SSH or locally. Compare, sync, mirror, and verify local folders.</p>
+
+The [published 0.3.0 release](#whisk-030) provides Copy. For the folder commands and dual-pane Mac app, [build this checkout](#build-from-source). Check `./target/release/whisk --help` for `sync|mirror` before trying the examples. A copy-only executable can interpret a command name as a source file.
+
+## Copy
 
 ```sh
 whisk photos backup/
@@ -18,7 +22,31 @@ With one source, a trailing slash on the **destination** appends the source name
 | `whisk photos vacation` | Creates `vacation` containing the files from `photos`. |
 | `whisk report.pdf archive/annual.pdf` | Copies and renames one file inside `archive`. |
 
-The parent directory must exist. Whisk refuses to merge or overwrite an existing target. A slash on the source requires a directory and leaves the layout unchanged.
+The parent directory must exist. Copy refuses to merge or overwrite an existing target. A slash on the source requires a directory and leaves the layout unchanged. The development CLI also accepts `whisk copy SOURCE DEST`. Prefix a first source named `copy`, `compare`, `sync`, `mirror`, or `verify` with `./` or use `whisk -- SOURCE DEST`.
+
+## Review two folders
+
+Choose two existing, separate local folders. The first is the source. Folder commands operate on **contents**, including hidden items, regardless of trailing slashes.
+
+```sh
+./target/release/whisk compare photos backup/photos
+./target/release/whisk sync --dry-run --checksum photos backup/photos
+```
+
+`sync` proposes additions, updates, and metadata repairs. It keeps destination-only items. `mirror` also proposes removing destination-only items. Both preview by default. Check the direction and every change, especially `delete`. **Stop other writers. Updates can replace newer files. There is no Undo.**
+
+To authorize that exact preview, replace `PLAN_ID` with its 32-character ID. Keep the command, paths, and comparison options the same.
+
+```sh
+./target/release/whisk sync --apply PLAN_ID --checksum photos backup/photos
+./target/release/whisk verify photos backup/photos
+```
+
+The default comparison uses size and modification time for regular-file contents. Same-size edits with a restored timestamp can escape that check. `--checksum` and `verify` read every in-scope regular file with **XXH3-128**. This detects accidental changes in trusted folders. It offers no protection against deliberate collisions. Verify exits nonzero for differences, including extras retained by Sync, skips, and errors. Repeat `--exclude NAME` to protect exact basenames on both sides.
+
+In **Folders** on the Mac, choose both folders, set the direction with the arrows, and use **Compare**, **Verify**, **Preview Sync**, or **Preview Mirror**. The review covers both entire folders. Selecting a row shows its full path. Mirror requires an additional confirmation. Use **Copy & SSH** for new targets, exact copy exclusions, or remote transfers.
+
+See [supported metadata and interruption recovery](docs/verification.md#reviewed-folder-jobs) before using folder commands on important data. Use a separate backup.
 
 ## Copy several items at once
 
@@ -69,6 +97,8 @@ Build with current stable Rust, Cargo, a C compiler, and CMake on macOS or Linux
 cargo build --release --locked --bin whisk
 ./target/release/whisk --help
 ```
+
+For the Mac app, run `./scripts/build-dev-macos.sh` with Xcode installed. It prints the path of an ad hoc signed **Whisk Dev.app** under `target/`. The development bundle has separate preferences and no update feed. It contains the matching CLI. Linux folder jobs require `openat2` (kernel 5.6 or later) and filesystem support for the requested atomic renames.
 
 Run a disposable example from the checkout.
 

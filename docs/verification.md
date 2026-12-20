@@ -1,4 +1,22 @@
-# Verify a local copy
+# Verify transfers
+
+## Reviewed folder jobs
+
+For two quiescent local folders, run `./target/release/whisk verify LEFT RIGHT`. Success requires the same in-scope names, regular-file data (XXH3-128), literal symlink text, file and directory permissions, and modification times including symlinks. The containers themselves are outside the comparison. The check reads files from the filesystem; the OS can serve warm pages. There is no durable-media guarantee.
+
+Use trusted, locally mounted filesystems. Stop writers and keep a separate backup. The engine requires precise timestamps, descriptor-relative lookup, locking, and atomic rename support. Type changes, unresolved hard links, privileged modes, and ambiguous names can block work. Special files are skipped; Mirror blocks deletions in a plan with skips. Exclusions protect both sides and prevent removal of enclosing folders. A retained parent can appear as an extra. An incomplete traversal, mount boundary, or detected cloud placeholder stops the job.
+
+Folder jobs cover the regular data fork and the attributes above. They do not compare ownership, ACLs, extended attributes, resource forks, creation times, flags, or sparse layout. An APFS clone can inherit extra attributes; a streamed replacement can lose them. Keep data needing these attributes out of scope. For an independent check on disposable fixtures, compare file bytes with `cmp`, link text with `readlink`, and permissions and nanosecond modification times with `os.lstat` in Python.
+
+### Interrupted publication
+
+Stop in the app or press Ctrl-C in the terminal to request cancellation. Before publication, Whisk can discard positively identified, unchanged private slots. A stop during publication can leave some changes visible. A staging progress count alone does not confirm success.
+
+If Whisk reports an unfinished `.whisk-transaction`, stop other writers and confirm no job is active. **Preserve the entire directory, including its journal.** Each numbered slot maps to a relative path in the journal. Compare the recorded `source`, `destination`, and `staged` device and inode numbers to `os.lstat` results. A slot can contain staged data, the previous destination, or an unexpected occupant. A `begin` without `done` has an uncertain outcome. Directory attributes are finalized separately, after child operations. `committed` indicates publication finished and cleanup may remain. A process crash can leave partial records; identities alone cannot establish content equality.
+
+Inspect the live source, live destination, and corresponding slots independently. Keep any unique or uncertain contents in a separate safe location. After reconciliation, move the transaction outside both roots on the same volume. Compare again and review a fresh plan. Whisk neither automatically replays the journal nor offers Undo.
+
+## Verify a local copy
 
 Whisk checks the sender and receiver results, archive structure, entry count, and stream byte count. A successful exit can include skipped entries. A standalone special file or a batch consisting entirely of special files produces no destination. Confirm the final counts and inspect any reported skips. It does not include a separate content comparison or a durable media flush. Keep the source until you verify the copy.
 
