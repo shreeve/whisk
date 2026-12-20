@@ -646,6 +646,47 @@ final class WorkspaceTests: XCTestCase {
         }
     }
 
+    func testLogNamesNewArrivalBeforeTransfer() async throws {
+        let ws = try await workspace()
+        defer { ws.stop() }
+        ws.left.selectAll()
+        ws.preview()
+        try await waitFor { !ws.isWorking }
+        let review = try XCTUnwrap(ws.review)
+        let path = ws.right.path + "/café"
+        try write(path, "late arrival")
+        ws.apply(review)
+        try await waitFor { !ws.isWorking }
+        let entry = try XCTUnwrap(ws.log.entries.last)
+        XCTAssertTrue(entry.isError)
+        XCTAssertTrue(entry.message.contains("Destination item appeared: café (This Mac)"), entry.message)
+        XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), "late arrival")
+    }
+
+    func testLogNamesChangedItemAndMachineBeforeTransfer() async throws {
+        for sourceChanged in [true, false] {
+            let ws = try await workspace()
+            defer { ws.stop() }
+            let name = "café"
+            let target = ws.right.path + "/" + name
+            try write(target, "old content")
+            ws.right.refresh()
+            try await waitFor { ws.canPreview }
+            ws.left.selectAll()
+            ws.preview()
+            try await waitFor { !ws.isWorking }
+            let review = try XCTUnwrap(ws.review)
+            try write(sourceChanged ? ws.left.path + "/" + name : target, "late edit")
+            ws.apply(review)
+            try await waitFor { !ws.isWorking }
+            let entry = try XCTUnwrap(ws.log.entries.last)
+            let side = sourceChanged ? "Source" : "Destination"
+            XCTAssertTrue(entry.isError)
+            XCTAssertTrue(entry.message.contains("\(side) item changed: café (This Mac)"), entry.message)
+            XCTAssertEqual(try String(contentsOfFile: target, encoding: .utf8), sourceChanged ? "old content" : "late edit")
+        }
+    }
+
     func testReviewPausesForEveryDeletionUntilApproved() async throws {
         let ws = try await workspace()
         defer { ws.stop() }

@@ -60,6 +60,10 @@ final class QuickCopyTests: XCTestCase {
             let data = try XCTUnwrap(random.read(upToCount: size))
             try data.write(to: URL(fileURLWithPath: folder + "/file-\(i)"))
         }
+        if !large {
+            try FileManager.default.linkItem(atPath: source + "/" + tree + "/g-0/file-0",
+                                             toPath: source + "/" + tree + "/alias")
+        }
         let calls = local + "/calls"
         let wrapper = local + "/wrapper"
         try write(wrapper, """
@@ -96,14 +100,17 @@ final class QuickCopyTests: XCTestCase {
                 print("FAST \(key) \(push ? "push" : "pull") first=\(first ?? -1) copy=\(copy ?? -1) total=\(total) bytes=\(receipt.bytes)")
                 XCTAssertNotNil(first)
                 let lastFile = await timing.lastFile
-                XCTAssertEqual(lastFile?.files, count + (large || mixed ? 0 : 1))
+                XCTAssertEqual(lastFile?.files, count + (large ? 0 : mixed ? 1 : 2))
                 XCTAssertTrue(lastFile?.path?.hasPrefix(tree + "/") == true || lastFile?.path == "second/.dot")
-                XCTAssertEqual(receipt.files, count + (large ? 0 : 1))
+                XCTAssertEqual(receipt.files, count + (large ? 0 : 2))
                 XCTAssertEqual(receipt.bytes, Int64(count * size + (large ? 0 : 3)))
                 XCTAssertEqual(receipt.usedRsync, mixed)
                 XCTAssertEqual(try String(contentsOfFile: calls, encoding: .utf8), "copy\n")
                 XCTAssertTrue(store.hasLatest)
                 if !push && !large {
+                    let original = try FileManager.default.attributesOfItem(atPath: back + "/" + tree + "/g-0/file-0")
+                    let alias = try FileManager.default.attributesOfItem(atPath: back + "/" + tree + "/alias")
+                    XCTAssertEqual(try XCTUnwrap(original[.systemFileNumber] as? NSNumber), alias[.systemFileNumber] as? NSNumber)
                     for (name, value) in links {
                         let path = back + "/" + tree + "/" + name
                         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: path), value)
@@ -188,6 +195,7 @@ final class QuickCopyTests: XCTestCase {
                     XCTAssertTrue(error is CancellationError)
                     XCTAssertFalse(FileManager.default.fileExists(atPath: output + "/dir"))
                 } else if scenario == "late" {
+                    XCTAssertTrue(error.localizedDescription.contains("dir (This Mac)"), error.localizedDescription)
                     XCTAssertEqual(try String(contentsOfFile: output + "/dir", encoding: .utf8), "late")
                 } else { throw error }
                 XCTAssertFalse(store.hasLatest)

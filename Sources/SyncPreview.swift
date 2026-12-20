@@ -106,14 +106,15 @@ struct SyncPreview: Equatable, Sendable {
         }
         let reportProgress = transferBytes > 0 ? await RsyncProgress.supported.value : false
         // No parent stamp protects a top-level addition in a selection or Undo.
-        if plan.scope != .folder, !paths.rootChanged,
-           !(try await plan.destination.existingPaths(paths.added.filter(\.isItemName))).isEmpty {
-            throw UserError("A new item appeared at the destination. Review a new preview before syncing.")
+        if plan.scope != .folder, !paths.rootChanged {
+            try await plan.destination.requireVacant(paths.added.filter(\.isItemName))
         }
         let current = try await plan.versions(of: paths)
-        guard current.source == sourceVersions, current.destination == destinationVersions,
-              try await plan.validateFolders(reviewed: paths) == folders else {
-            throw UserError("The folders or proposed changes have changed. Review a new preview before syncing.")
+        let root = plan.scope == .folder || paths.rootChanged ? ["."] : []
+        try sourceVersions.requireMatch(current.source, paths: root + paths.incoming, side: "Source", at: plan.source)
+        try destinationVersions.requireMatch(current.destination, paths: root + paths.before, side: "Destination", at: plan.destination)
+        guard try await plan.validateFolders(reviewed: paths) == folders else {
+            throw UserError("A folder changed. Review a new preview before syncing.")
         }
         return plan.command(dryRun: false, deletionLimit: deletions, folders: folders,
                             reportProgress: reportProgress, reviewed: paths, excluding: excluding, beforeTransfer: beforeTransfer)
@@ -178,6 +179,12 @@ extension SyncEndpoint {
             }
         }
         return zip(paths, kinds).map { SkippedItem(path: $0, kind: $1) }.sorted { $0.path < $1.path }
+    }
+
+    func requireVacant(_ names: [String]) async throws {
+        if let name = try await existingPaths(names).min() {
+            throw UserError("Destination item appeared: \(name.displayPath) (\(machine.displayPath)). Review a new preview before syncing.")
+        }
     }
 
     func existingPaths(_ names: [String]) async throws -> Set<String> {

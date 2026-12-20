@@ -243,7 +243,8 @@ struct ParallelStage: Sendable {
             input = [batch.token, batch.seal, batch.named ? "named" : "numbered", String(batch.names.count)] + batch.names + input
             program = Self.treeChecks + "\n" + Self.publishTrees + "\n" + program
         }
-        _ = try await command(target, program, input, beforeLaunch: beforeLaunch).run().output()
+        let result = try await command(target, program, input, beforeLaunch: beforeLaunch).run()
+        _ = try result.treeOutput(at: target, numberedRoots: batch?.named == false ? batch?.names : nil)
     }
 
     func discard() async throws {

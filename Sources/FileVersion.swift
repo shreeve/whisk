@@ -42,6 +42,34 @@ enum FileVersions: Equatable, Encodable, Sendable {
         }
     }
 
+    func requireMatch(_ current: Self, paths: @autoclosure () -> [String], side: String, at endpoint: SyncEndpoint) throws {
+        guard self != current else { return }
+        let ordered = paths()
+        if let index = firstDifference(from: current), ordered.indices.contains(index) {
+            let path = ordered[index] == "." ? endpoint.dir : ordered[index]
+            throw UserError("\(side) item changed: \(path.displayPath) (\(endpoint.machine.displayPath)). Review a new preview before syncing.")
+        }
+        throw UserError("\(side) changed. Review a new preview before syncing.")
+    }
+
+    /// Locate a mismatch only after validation failed. Remote stamps have one
+    /// line per path, so avoid splitting a multi-million-entry string.
+    private func firstDifference(from other: Self) -> Int? {
+        switch (self, other) {
+        case let (.local(before, _), .local(after, _)):
+            return zip(before, after).enumerated().first { $0.element.0 != $0.element.1 }?.offset
+        case let (.remote(before), .remote(after)):
+            var row = 0
+            for (a, b) in zip(before.utf8, after.utf8) {
+                if a != b { return row }
+                if a == 10 { row += 1 }
+            }
+            return row
+        default:
+            return nil
+        }
+    }
+
     /// New siblings change directory timestamps. An undo can preserve them,
     /// but must never silently reset a later change of permissions or ownership.
     private static func folderAccess(_ dir: String) throws -> String {

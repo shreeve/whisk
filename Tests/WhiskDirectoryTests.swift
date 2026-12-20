@@ -36,7 +36,7 @@ final class WhiskDirectoryTests: XCTestCase {
         try createFolder(source + "/" + tree + "/empty")
         let random = try FileHandle(forReadingFrom: URL(fileURLWithPath: "/dev/urandom"))
         defer { try? random.close() }
-        for i in 0..<count {
+        for i in 0..<(large ? count : count - 1) {
             let parent = source + "/" + tree + "/group-\(i / 128)"
             if i % 128 == 0 { try createFolder(parent) }
             let data = try XCTUnwrap(random.read(upToCount: size))
@@ -45,6 +45,9 @@ final class WhiskDirectoryTests: XCTestCase {
         }
         try write(source + "/not selected", "stay here")
         if !large {
+            // Keep the reviewed file count and logical bytes fixed, with one shared inode.
+            try FileManager.default.linkItem(atPath: source + "/" + tree + "/group-0/item-0",
+                                             toPath: source + "/" + tree + "/alias")
             try createFolder(source + "/sibling")
             try createFolder(source + "/sibling/empty")
             try FileManager.default.createSymbolicLink(atPath: source + "/sibling/link", withDestinationPath: "empty")
@@ -118,6 +121,70 @@ final class WhiskDirectoryTests: XCTestCase {
         let result = try await stage.command(stage.source, script, fields).run()
         XCTAssertNotEqual(result.status, 0)
         XCTAssertEqual(result.failure, "Incomplete folder")
+    }
+
+    func testTreeSealCountsOnlyInternalHardLinksAndRechecksBeforePublish() async throws {
+        let base = try temporaryDirectory()
+        let source = base + "/src"
+        let target = base + "/dst"
+        try createFolder(source)
+        try createFolder(target)
+        let plan = try SyncPlan(from: .init(dir: source), to: .init(dir: target), mode: .update, scope: .folder)
+        let stage = ParallelStage(plan: plan, folders: try await plan.validateFolders(),
+                                  journal: URL(fileURLWithPath: base + "/journal"))
+        try stage.record()
+        let token = "tree-" + UUID().uuidString
+        let parent = try await stage.command(stage.target, ParallelStage.create, [token, "0", "whisk"]).run().output()
+        addTeardownBlock { try await stage.discard() }
+        let tree = stage.root + "/" + token
+        try createFolder(tree)
+        try createFolder(tree + "/Code")
+        try write(tree + "/Code/a", "hello!")
+        try write(tree + "/Code/unrelated", "hello!")
+        for name in ["b", "c"] {
+            try FileManager.default.linkItem(atPath: tree + "/Code/a", toPath: tree + "/Code/" + name)
+        }
+        let script = ParallelStage.treeChecks + "\n" + ParallelStage.sealTree
+        let output = try await stage.command(stage.target, script, [token, parent]).run().output()
+        let seal = try ParallelStage.TreeSeal(output)
+        XCTAssertEqual(seal.repeatedBytes, 12)
+        let batch = ParallelStage.StagedBatch(names: ["Code"], token: token, seal: seal.digest, named: true)
+        try FileManager.default.linkItem(atPath: tree + "/Code/b", toPath: base + "/outside")
+        do {
+            try await stage.publish([], directories: [], batch: batch, beforeLaunch: {})
+            XCTFail("An external link must block publication")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("Hard link outside staged folder"))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target + "/Code"))
+        XCTAssertEqual(try String(contentsOfFile: base + "/outside", encoding: .utf8), "hello!")
+    }
+
+    func testNumberedTreeReportsOriginalPathOnPublicationFailure() async throws {
+        let base = try temporaryDirectory()
+        let source = base + "/src", target = base + "/dst"
+        try createFolder(source)
+        try createFolder(target)
+        let plan = try SyncPlan(from: .init(dir: source), to: .init(dir: target), mode: .update, scope: .folder)
+        let stage = ParallelStage(plan: plan, folders: try await plan.validateFolders(),
+                                  journal: URL(fileURLWithPath: base + "/journal"))
+        try stage.record()
+        let token = "tree-" + UUID().uuidString
+        _ = try await stage.command(stage.target, ParallelStage.create, [token, "0", "whisk"]).run().output()
+        addTeardownBlock { try await stage.discard() }
+        let tree = stage.root + "/" + token
+        try createFolder(tree)
+        try createFolder(tree + "/0")
+        XCTAssertEqual(mkfifo(tree + "/0/café\npipe", 0o600), 0)
+        let batch = ParallelStage.StagedBatch(names: ["Code"], token: token, seal: "unused")
+        do {
+            try await stage.publish([], directories: [], batch: batch, beforeLaunch: {})
+            XCTFail("A FIFO inside a private copy must stop publication")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("Code/café\\npipe (This Mac)"), error.localizedDescription)
+            XCTAssertFalse(error.localizedDescription.contains("\n"))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target + "/Code"))
     }
 
     func testBatchGrouping() throws {

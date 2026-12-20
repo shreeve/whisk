@@ -2,6 +2,12 @@
 
 Dates use Mountain Time. Development builds use the date the version first appeared in Git.
 
+## 0.14.1 · December 19, 2026
+
+- Whisk copies can preserve hard links inside a folder without forcing PairSync to start over with rsync. PairSync verifies that all linked names stay inside the private copy.
+- Show Log identifies the first affected path and Mac when a reviewed item changes, a new item appears at the destination, or a staged entry fails validation.
+- PairSync includes Whisk 0.3.0. No separate Whisk update is needed for these fixes.
+
 ## 0.14.0 · December 19, 2026
 
 - PairSync includes the Whisk 0.3.0 command-line helper. Enable **Use Whisk on Thunderbolt** in Sync settings to use it. A matching private helper on the other Mac leaves standalone Whisk untouched.

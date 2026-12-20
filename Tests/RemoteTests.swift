@@ -446,6 +446,34 @@ final class RemoteTests: XCTestCase {
         await assertStale(preview)
     }
 
+    func testTransientLockReportsItsChangedDirectoryBeforeWriting() async throws {
+        let host = try await connect()
+        for upload in [true, false] {
+            let base = try temporaryDirectory()
+            let source = base + "/src", target = base + "/dst"
+            try createFolder(source)
+            try createFolder(target)
+            try createFolder(source + "/Code")
+            try createFolder(source + "/Code/.git")
+            try write(source + "/Code/.git/index", "unchanged")
+            let plan = try SyncPlan(from: .init(host: upload ? nil : host, dir: source),
+                                    to: .init(host: upload ? host : nil, dir: target),
+                                    mode: .update, scope: .selection(["Code"]))
+            let preview = try await plan.preview()
+            let lock = source + "/Code/.git/index.lock"
+            try write(lock, "temporary")
+            try FileManager.default.removeItem(atPath: lock)
+            do {
+                _ = try await preview.verifiedCommand()
+                XCTFail("A changed directory must invalidate the plan")
+            } catch {
+                let message = "Source item changed: Code/.git (\(plan.source.machine))"
+                XCTAssertTrue(error.localizedDescription.contains(message), error.localizedDescription)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target + "/Code"))
+        }
+    }
+
     func testRemoteUndoAcrossMetadataReaders() async throws {
         let host = try await connect()
         var legacy = host

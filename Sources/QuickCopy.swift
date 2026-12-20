@@ -86,24 +86,26 @@ struct QuickCopy: Sendable {
                     return nil
                 }
             }
-            let seal = try await stage.command(plan.destination, ParallelStage.treeChecks + "\n" + ParallelStage.sealTree,
-                                               [token, parent]).run().output()
+            let result = try await stage.command(plan.destination, ParallelStage.treeChecks + "\n" + ParallelStage.sealTree,
+                                                 [token, parent]).run().treeOutput(at: plan.destination)
+            let seal = try ParallelStage.TreeSeal(result)
             canFallBack = false
-            let verified = try await verify(plan, roots: roots, staged: staged, receipt: receipt)
+            let verified = try await verify(plan, roots: roots, staged: staged, receipt: receipt, repeatedBytes: seal.repeatedBytes)
             let paths = RecoveryPaths(additions: verified.paths, alongside: rest?.paths)
             let saved = try await store.capture(plan, folders: folders, paths: paths, preview: rest)
             try await store.verifyArchive(saved)
             let command: Command?
             if let rest, !rest.changes.isEmpty { command = try await rest.verifiedCommand() }
             else { command = nil }
-            guard try await plan.validateFolders() == folders,
-                  try await FileVersions(roots, at: plan.source) == sourceIDs,
-                  try await plan.destination.existingPaths(roots).isEmpty else {
-                throw UserError("A selected folder changed or its destination appeared. Preview again.")
+            guard try await plan.validateFolders() == folders else {
+                throw UserError("A selected folder changed. Preview again.")
             }
+            let current = try await FileVersions(roots, at: plan.source)
+            try sourceIDs.requireMatch(current, paths: roots, side: "Source", at: plan.source)
+            try await plan.destination.requireVacant(roots)
             try Task.checkCancellation()
             try await willPublish()
-            let batch = ParallelStage.StagedBatch(names: roots, token: token, seal: seal, named: true)
+            let batch = ParallelStage.StagedBatch(names: roots, token: token, seal: seal.digest, named: true)
             try await stage.publish([], directories: [], batch: batch) {
                 try folders.checkLocalFolders(of: plan)
                 try store.begin(undoing: nil)
@@ -140,7 +142,8 @@ struct QuickCopy: Sendable {
     // One unfiltered checksum pass over just the copied roots also gives us
     // the exact Undo manifest. No preflight walk or per-file include rules.
     private static func verify(_ plan: SyncPlan, roots: [String], staged: SyncEndpoint,
-                               receipt: WhiskTransfer.Receipt) async throws -> (paths: Set<String>, files: Int, skipped: [SkippedItem]) {
+                               receipt: WhiskTransfer.Receipt, repeatedBytes: Int64) async throws
+        -> (paths: Set<String>, files: Int, skipped: [SkippedItem]) {
         let check = try SyncPlan(from: plan.source, to: staged, mode: .mirror, scope: .selection(roots),
                                  checksum: true, sparseFiles: plan.sparseFiles)
         let folders = try await check.validateFolders()
@@ -166,10 +169,11 @@ struct QuickCopy: Sendable {
                 bytes += entry.size
             }
         }
+        // rsync lists every name. Whisk sends the contents of linked files once.
         // Only a confirmed special entry may be missing from the private copy.
         let skipped = try await plan.source.specialItems(missingSpecials)
         guard skipped == receipt.skipped, allowed.isSubset(of: paths),
-              paths.count + 1 == receipt.entries, bytes == receipt.bytes else {
+              paths.count + 1 == receipt.entries, bytes - repeatedBytes == receipt.bytes else {
             throw UserError("Whisk and rsync reported different contents.")
         }
         return (paths, files, skipped)

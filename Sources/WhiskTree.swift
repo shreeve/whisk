@@ -15,6 +15,13 @@ struct WhiskTree: Sendable {
         }
     }
 
+    // Private clones use numeric roots. Only translate them for display.
+    static func reviewedPath(_ path: String, roots: [String]) -> String? {
+        let first = path.firstComponent
+        guard let index = Int(first), roots.indices.contains(index), String(index) == first else { return nil }
+        return roots[index] + path.dropFirst(first.count)
+    }
+
     static func candidates(_ changes: [FileChange]) -> [WhiskTree] {
         let added = Set(changes.lazy.filter { $0.kind == .add && $0.isDirectory }.map(\.name))
         // Avoid clone and helper overhead on small jobs. Also batch flat selections.
@@ -46,7 +53,31 @@ struct WhiskTree: Sendable {
     }
 }
 
+extension ToolResult {
+    // On failure the helper writes the literal relative path separately from
+    // stderr, so newlines and Unicode survive until displayPath escapes them.
+    func treeOutput(at endpoint: SyncEndpoint, numberedRoots: [String]? = nil) throws -> String {
+        guard status != 0, out.hasPrefix("entry\0") else { return try output() }
+        let raw = String(out.dropFirst(6))
+        let name = numberedRoots.flatMap { WhiskTree.reviewedPath(raw, roots: $0) } ?? raw
+        throw UserError("\(failure): \(name.displayPath) (\(endpoint.machine.displayPath))")
+    }
+}
+
 extension ParallelStage {
+    struct TreeSeal {
+        let digest: String
+        let repeatedBytes: Int64
+
+        init(_ output: String) throws {
+            let parts = output.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 2, parts[0].count == 64, parts[0].allSatisfy(\.isHexDigit),
+                  let bytes = Int64(parts[1]), bytes >= 0 else { throw UserError("Invalid folder receipt.") }
+            digest = String(parts[0])
+            repeatedBytes = bytes
+        }
+    }
+
     struct StagedBatch {
         let names: [String]
         let token: String
@@ -62,39 +93,39 @@ extension ParallelStage {
         let manifest = [".", "d"] + trees.enumerated().flatMap { $1.manifest(index: $0) }
         try snapshot.record()
         let fields = [token, String(names.count)] + names + manifest
-        _ = try await snapshot.command(source, Self.treeChecks + "\n" + Self.cloneTree, fields).run().output()
+        let clone = try await snapshot.command(source, Self.treeChecks + "\n" + Self.cloneTree, fields)
+            .run().treeOutput(at: source, numberedRoots: names)
+        guard let repeated = Int64(clone), repeated >= 0, repeated <= size else { throw UserError("Invalid clone size.") }
         try record()
         let parent = try await command(target, Self.create, [token, "0", "whisk"]).run().output()
         let upload = source.host == nil
         let original = snapshot.root + "/" + token
         let destination = root + "/" + token
         let file = SFTP.File(local: upload ? original : destination, remote: upload ? destination : original,
-                             upload: upload, size: size, localID: "", sparse: false)
+                             upload: upload, size: size - repeated, localID: "", sparse: false)
         await onCopy()
         try await engine.copy(file, sourceID: nil, entries: manifest.count / 2) { sample in
             // The snapshot uses numeric root names. Show the reviewed paths in the UI.
             var display = sample
-            if let path = sample.path {
-                let parts = path.split(separator: "/", maxSplits: 1)
-                if let first = parts.first, let index = Int(first), names.indices.contains(index) {
-                    display.path = names[index] + path.dropFirst(first.count)
-                } else {
-                    display.path = nil
-                }
-            }
+            display.path = sample.path.flatMap { WhiskTree.reviewedPath($0, roots: names) }
             await progress(display)
         }
-        let seal = try await command(target, Self.treeChecks + "\n" + Self.sealTree,
-                                    [token, parent] + manifest).run().output()
-        guard seal.count == 64, seal.allSatisfy(\.isHexDigit) else { throw UserError("Invalid folder receipt.") }
-        return StagedBatch(names: names, token: token, seal: seal)
+        let result = try await command(target, Self.treeChecks + "\n" + Self.sealTree,
+                                       [token, parent] + manifest).run().treeOutput(at: target, numberedRoots: names)
+        let seal = try TreeSeal(result)
+        guard seal.repeatedBytes == repeated else { throw UserError("Hard links differ from the source clone.") }
+        return StagedBatch(names: names, token: token, seal: seal.digest)
     }
 
     // The source clone isolates a changing live tree. Check every byte of every
     // path against the preview before sending, then independently on receipt.
     static let treeChecks = #"""
     require "digest/sha2"
-    def scan(path, name, approved, digest, original)
+    def entry_error(reason, name)
+      STDOUT.binmode.write("entry\0", name) unless name == "."
+      abort reason
+    end
+    def scan(path, name, approved, digest, original, links)
       s = File.lstat(path)
       # The private source clone may contain special entries omitted from the review.
       return if original && !approved.key?(name) && (s.pipe? || s.socket? || s.chardev? || s.blockdev?)
@@ -102,36 +133,52 @@ extension ParallelStage {
         "d"
       elsif s.symlink?
         "l"
-      elsif s.file? && s.nlink == 1 && s.blocks * 512 >= s.size
+      elsif s.file?
+        entry_error("Sparse file requires rsync", name) if s.blocks * 512 < s.size
+        if s.nlink > 1
+          group = links[identity(s)] ||= [s.nlink, 0, s.size, name]
+          entry_error("Hard link changed", name) unless group[0] == s.nlink && group[2] == s.size
+          group[1] += 1
+        end
         s.size.to_s
+      else
+        entry_error("Unsupported #{s.ftype}", name)
       end
-      abort "Unsupported folder entry" unless kind && s.mode & 07000 == 0
-      abort "Folder differs from preview" if approved && approved.delete(name) != kind
+      entry_error("Special permissions require rsync", name) unless s.mode & 07000 == 0
+      entry_error("Folder differs from preview", name) if approved && approved.delete(name) != kind
       if original && name != "."
         index, tail = name.split("/", 2)
         source = original.fetch(Integer(index))
         source += "/" + tail if tail
         if s.symlink?
-          abort "Link differs from source" unless File.readlink(path) == File.readlink(source)
+          entry_error("Link differs from source", name) unless File.readlink(path) == File.readlink(source)
         end
         live = File.lstat(source)
-        abort "Unsupported source metadata" unless live.gid == Process.gid && live.mode == s.mode
+        entry_error("Unsupported source metadata", name) unless live.gid == Process.gid && live.mode == s.mode
         # clonefile can reset the modification time of populated folders.
         File.utime(live.mtime, live.mtime, path) if s.directory? && live.mtime != s.mtime
       end
-      digest << name << "\0" << kind << "\0" << stamp(s) << "\0"
+      digest << name << "\0" << kind << "\0" << stamp(s) << "\0" << s.nlink.to_s << "\0"
       return unless s.directory?
       Dir.children(path, encoding: Encoding::BINARY).sort.each do |child|
-        scan(path + "/" + child, name == "." ? child : name + "/" + child, approved, digest, original)
+        scan(path + "/" + child, name == "." ? child : name + "/" + child, approved, digest, original, links)
       end
+    rescue SystemCallError => error
+      entry_error("Cannot inspect entry (#{error.class})", name)
     end
     def check_tree(path, manifest = nil, original = nil)
       # Expanding every path and type as an argument overflows the Ruby stack on large trees.
       approved = manifest.each_slice(2).to_h if manifest
       digest = Digest::SHA256.new
-      scan(path, ".", approved, digest, original)
-      abort "Incomplete folder" if approved && !approved.empty?
-      digest.hexdigest
+      links = {}
+      scan(path, ".", approved, digest, original, links)
+      entry_error("Incomplete folder", approved.each_key.first) if approved && !approved.empty?
+      # Whisk sends one payload per inode. Every alias must belong to this private tree.
+      repeated = links.values.sum do |expected, seen, size, first|
+        entry_error("Hard link outside staged folder", first) unless seen == expected
+        (seen - 1) * size
+      end
+      [digest.hexdigest, repeated]
     end
     """#
 
@@ -148,16 +195,16 @@ extension ParallelStage {
     # CLONE_NOFOLLOW_ANY. Never fall back to a second full copy on the source.
     Dir.mkdir(dest, 0700)
     names.each_with_index do |name, index|
-      abort "Can't clone the source folder" unless clone.call(name, dest + "/" + index.to_s, 8) == 0
+      entry_error("Can't clone the source folder", index.to_s) unless clone.call(name, dest + "/" + index.to_s, 8) == 0
     end
-    check_tree(dest, fields, names)
+    print check_tree(dest, fields, names).last
     """#
 
     static let sealTree = #"""
     token, parent, *manifest = fields
     private_dir(root)
     abort unless identity(File.lstat(root)) == parent
-    print check_tree(root + "/" + token, manifest.empty? ? nil : manifest)
+    print check_tree(root + "/" + token, manifest.empty? ? nil : manifest).join(":")
     """#
 
     static let publishTrees = #"""
@@ -167,14 +214,15 @@ extension ParallelStage {
     private_dir(root)
     token, sealed, layout = fields.shift(3)
     batch = root + "/" + token
-    abort "The staged folder changed" unless check_tree(batch) == sealed
+    abort "The staged folder changed" unless check_tree(batch).first == sealed
     names = fields.shift(Integer(fields.shift))
     names.each_with_index do |name, index|
-      path = batch + "/" + (layout == "named" ? name : index.to_s)
+      item = layout == "named" ? name : index.to_s
+      path = batch + "/" + item
       Dir.chdir(".") do
         leaf = parents(name) {}
         # RENAME_EXCL fails even if a late arrival is an empty folder.
-        abort "Can't publish new folder" unless move.call(path, leaf, 4) == 0
+        entry_error("Can't publish new folder", item) unless move.call(path, leaf, 4) == 0
       end
     end
     """#

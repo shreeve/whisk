@@ -118,7 +118,7 @@ Install = component
         details
           summary 'Do I need Whisk?'
           p
-            'PairSync 0.14.0 includes Whisk 0.3.0. To turn on acceleration, enable Accelerate additions over SSH and Use Whisk on Thunderbolt in Settings → Sync. PairSync updates its built-in helper. The standalone Whisk app updates separately.'
+            'PairSync includes Whisk 0.3.0. To turn on acceleration, enable Accelerate additions over SSH and Use Whisk on Thunderbolt in Settings → Sync. PairSync updates its built-in helper. The standalone Whisk app updates separately.'
         details
           summary 'How do I check for updates?'
           p 'Choose PairSync → Check for Updates. The app also checks daily and asks before installing. Update rsync separately.'
