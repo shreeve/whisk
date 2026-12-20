@@ -5,37 +5,93 @@ import UniformTypeIdentifiers
 struct TransferWindow: View {
     @ObservedObject var model: TransferModel
     let updates: SPUUpdater?
-    @State private var options = false
+    @State private var copy = false
     @State private var settings = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                WhiskBadge(size: 32)
+                Text("Whisk").font(.system(size: 17, weight: .semibold))
+                Spacer()
+                Picker("Workspace", selection: $copy) {
+                    Text("Folders").tag(false)
+                    Text("Copy & SSH").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+                Button { settings.toggle() } label: { Image(systemName: "gearshape").font(.title3) }
+                    .accessibilityLabel("Settings").keyboardShortcut(",")
+                    .popover(isPresented: $settings) {
+                        UpdateSettings(updates: updates).modifier(KeyboardFocus())
+                    }
+            }
+            .overlay {
+                if copy {
+                    Button {
+                        if let text = model.request.command {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(text, forType: .string)
+                        }
+                    } label: { Label("Copy Command", systemImage: "terminal") }
+                    .disabled(model.request.arguments == nil)
+                } else {
+                    HStack(spacing: 10) {
+                        direction(reversed: true)
+                        Button("Preview Sync…") { model.preview(.sync) }
+                            .buttonStyle(.borderedProminent).controlSize(.large)
+                            .keyboardShortcut(.return, modifiers: .command)
+                            .help("Review changes to the entire destination folder. Keep extra items.")
+                            .disabled(model.pair.job(.sync) == nil)
+                        direction(reversed: false)
+                    }.environment(\.layoutDirection, .leftToRight)
+                }
+            }
+            .disabled(model.running || model.review != nil)
+            .padding(.horizontal, 22).frame(height: 62).background(.bar)
+            Divider()
+            if copy {
+                CopyWorkspace(model: model)
+            } else {
+                FolderWorkspace(model: model)
+            }
+        }
+        .frame(minWidth: 820, idealWidth: 1000, minHeight: 540, idealHeight: 650)
+        .onChange(of: copy) { _ in model.clearResult() }
+        .modifier(KeyboardFocus())
+    }
+
+    private func direction(reversed: Bool) -> some View {
+        let selected = model.pair.reversed == reversed
+        let label = reversed ? "From right to left" : "From left to right"
+        return Button { model.pair.reversed = reversed } label: {
+            Image(systemName: reversed ? "arrow.left" : "arrow.right")
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 34, height: 34)
+                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                .background(selected ? Color.accentColor.opacity(0.14) : Color.clear, in: Circle())
+                .overlay(Circle().stroke(.quaternary))
+        }
+        .buttonStyle(.plain).accessibilityLabel(label).help(label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .keyboardShortcut(reversed ? .leftArrow : .rightArrow, modifiers: [.command, .option])
+    }
+}
+
+private struct CopyWorkspace: View {
+    @ObservedObject var model: TransferModel
+    @State private var options = false
     @State private var exclude = ""
     @State private var details = false
     @State private var review: CopyReview?
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                WhiskBadge(size: 32)
-                Text("Whisk").font(.system(size: 17, weight: .semibold))
-                Spacer()
-                Button {
-                    if let text = model.request.command {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(text, forType: .string)
-                    }
-                } label: { Label("Copy Command", systemImage: "terminal") }
-                .disabled(model.request.arguments == nil)
-                Button { settings.toggle() } label: { Image(systemName: "gearshape").font(.title3) }
-                    .accessibilityLabel("Settings").popover(isPresented: $settings) {
-                        UpdateSettings(updates: updates).disabled(model.running)
-                    }
-            }.padding(.leading, 22).padding(.trailing, 20).frame(height: 58).background(.bar)
-            Divider()
             HStack(spacing: 0) {
                 LocationPane(location: $model.request.source, isSource: true, allowSSH: !model.request.destination.remote)
                 Divider()
                 LocationPane(location: $model.request.destination, isSource: false, allowSSH: !model.request.source.remote)
             }
-            .frame(height: 242)
+            .frame(minHeight: 242, maxHeight: .infinity)
             .overlay {
                 Image(systemName: "arrow.right").font(.title2.weight(.semibold)).foregroundColor(.accentColor)
                     .frame(width: 42, height: 42).background(.regularMaterial, in: Circle())
@@ -110,17 +166,17 @@ struct TransferWindow: View {
                         Button(model.success && model.skippedCount > 0 ? "\(model.skippedCount) skipped" : "Details") { details.toggle() }
                             .popover(isPresented: $details) {
                                 ScrollView { Text(model.log).textSelection(.enabled).frame(maxWidth:.infinity, alignment:.leading) }
-                                    .padding().frame(width: 520, height: 240)
+                                    .padding().frame(width: 520, height: 240).modifier(KeyboardFocus())
                             }
                     }
                 }.padding(14)
             }
-        }.frame(width: 680).fixedSize(horizontal: false, vertical: true)
+        }
         .sheet(item: $review) { snapshot in
             ReviewSheet(review: snapshot) {
                 review = nil
                 model.start(reviewed: snapshot.request)
-            }
+            }.modifier(KeyboardFocus())
         }
         .onChange(of: options) { open in if !open { exclude = "" } }
     }
@@ -288,6 +344,7 @@ struct LocationPane: View {
 
 struct UpdateSettings: View {
     let updates: SPUUpdater?
+    @AppStorage("showKeyboardFocus") private var showKeyboardFocus = false
     @State private var automatic = true
     @State private var available = false
     var body: some View {
@@ -295,6 +352,7 @@ struct UpdateSettings: View {
             WhiskBadge(size: 94)
             Text("Whisk " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""))
                 .font(.headline)
+            Toggle("Show keyboard focus", isOn: $showKeyboardFocus)
             if let updates {
                 Group {
                     Toggle("Automatically check for updates", isOn: $automatic)
