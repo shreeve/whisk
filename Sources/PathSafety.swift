@@ -163,6 +163,7 @@ struct DestinationNames {
     private static let comparisonLocale = Locale(identifier: "en_US_POSIX")
     private let caseSensitive: Bool
     private var spellings: [String: String] = [:]
+    private var overflow: SpellingIndex?
 
     init(directory: SyncEndpoint) {
         caseSensitive = directory.isLocal && pathconf(directory.dir, _PC_CASE_SENSITIVE) == 1
@@ -172,7 +173,16 @@ struct DestinationNames {
         // APFS folds forms such as ß/ss and σ/ς that lowercasing misses.
         // String equality also recognizes canonically equivalent Unicode.
         let key = caseSensitive ? name : name.folding(options: .caseInsensitive, locale: Self.comparisonLocale)
-        if let other = spellings.updateValue(name, forKey: key), !other.utf8.elementsEqual(name.utf8) {
+        let prior: String?
+        if spellings.count < 32_768 {
+            prior = spellings.updateValue(name, forKey: key)
+        } else if let existing = spellings[key] {
+            prior = existing
+        } else {
+            if overflow == nil { overflow = try SpellingIndex() }
+            prior = try overflow?.add(key: key, name: name)
+        }
+        if let other = prior, !other.utf8.elementsEqual(name.utf8) {
             if other == name {
                 throw UserError("“\(name.displayPath)” has two different Unicode spellings. Rename one of the items before syncing.")
             }

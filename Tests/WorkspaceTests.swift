@@ -605,6 +605,8 @@ final class WorkspaceTests: XCTestCase {
                 let ws = try await workspace()
                 defer { ws.stop() }
                 ws.chooseDirection(direction)
+                XCTAssertFalse(ws.verifyContents)
+                ws.verifyContents = direction == .leftToRight
                 ws.checksum = checksum
                 ws.source.selectAll()
                 let item = try XCTUnwrap(ws.source.visibleItems.first)

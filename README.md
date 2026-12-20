@@ -4,7 +4,7 @@
 </h1>
 
 <p align="center">
-  Sync two folders on your Mac or over SSH. Preview every change and undo the last verified sync.
+  Sync two folders on your Mac or over SSH. Preview every change and undo the last successful sync.
 </p>
 
 <p align="center">
@@ -24,7 +24,7 @@
 
 **Apple silicon · macOS 27 or later · rsync 3**
 
-[PairSync 0.14.1](https://github.com/shreeve/pairsync/releases/tag/v0.14.1) includes Whisk 0.3.0 for optional [Thunderbolt acceleration](#how-pairsync-chooses-a-transfer). The app and disk image are signed with Developer ID and notarized by Apple. PairSync updates its built-in helper. If you also use the standalone Whisk app, update it separately through **Whisk → Check for Updates…**.
+[PairSync 0.15.0](https://github.com/shreeve/pairsync/releases/tag/v0.15.0) includes Whisk 0.3.0 for optional [Thunderbolt acceleration](#how-pairsync-chooses-a-transfer). The app and disk image are signed with Developer ID and notarized by Apple. PairSync updates its built-in helper. If you also use the standalone Whisk app, update it separately through **Whisk → Check for Updates…**.
 
 ### Homebrew
 
@@ -58,7 +58,7 @@ When you open a folder, the previous list stays visible until the new one is rea
 2. Click **←** or **→** beside the center button in the top toolbar. The arrows only set direction. Look for **To** beside the receiving machine. Hover over the center button for the full destination path.
 3. Click to check or uncheck an item. **Shift-click** selects a range. **⌘-click** toggles another item and **⇧⌘-click** adds a separate range. **All** selects visible entries. A checked folder includes its hidden contents.
 4. Click **Copy** for new items or **Sync** when any name already exists at the destination. The button changes automatically. With nothing checked, PairSync asks before using the entire folder, including hidden items. **Cancel** is the default.
-5. After a verified sync, PairSync clears the source checks. To keep them, enable **Settings → Sync → Keep source items selected after a successful sync**. A cancelled or partial sync leaves them in place.
+5. After a successful sync, PairSync clears the source checks. To keep them, enable **Settings → Sync → Keep source items selected after a successful sync**. A cancelled or partial sync leaves them in place.
 
 ### Copy and Sync
 
@@ -102,13 +102,24 @@ For example, selecting **Artwork** can offer to remove two extra files inside `A
 | Symbolic link, including an absolute or broken link | Preserve the link text. Opening it later can lead outside the destination. |
 | Named pipe (FIFO), Unix socket, character device, or block device | Skip and report the type and path. Keep any matching destination item and its contents. |
 
-Click the skipped count in the preview or completion bar for details. If a quick operation has nothing to copy, check **Show Log**. PairSync uses rsync archive mode for ordinary copies and recovery. Affected file contents are checked by checksum before automatic Undo becomes available. Sync and recovery can omit macOS ACLs, extended attributes, resource forks, and hard-link relationships.
+Click the skipped count in the preview or completion bar for details. If a quick operation has nothing to copy, check **Show Log**. PairSync uses rsync archive mode for ordinary copies and recovery. Sync and recovery can omit macOS ACLs, extended attributes, resource forks, and hard-link relationships.
+
+### Comparison and verification
+
+PairSync checks the transfer result, file counts, and metadata without a second full content read by default. Direct Whisk copies check the staged tree against the transfer receipt before publication. Reviewed syncs check affected paths against the source. Recovery backups and Undo still use checksums.
+
+Two **Settings → Sync** options control different reads.
+
+- **Compare file contents by checksum** checks existing files during planning, even when size and modification time match. It forces a full comparison.
+- **Verify contents after transfer** rereads the affected files on both sides to check the result. Enable it when you need an independent content check. With it off, a same-size edit with an unchanged timestamp can escape a metadata comparison.
+
+On supported Macs a repeat preview can skip unchanged subfolders after a clean comparison. PairSync checks the change history on both sides. A gap in that history triggers a fresh comparison. This is a live filesystem, so pause other writers during a migration.
 
 ## How PairSync chooses a transfer
 
-PairSync checks the selected names first. With Whisk enabled on a verified cable, Copy and Quick Sync stream eligible missing items together without a recursive dry run. For a mixed Quick Sync, rsync compares the other selected names in parallel. PairSync verifies the private copy by checksum and uses the resulting paths for Undo before publishing the new items. The byte counter starts without a total because the stream discovers the files as it goes. The **Thunderbolt** label shows which connection is active. During a copy, the badge beside the progress bar identifies the engine moving data. The completed transfer and **Show Log** record which engines contributed.
+PairSync checks the selected names first. With Whisk enabled on a verified cable, Copy and Quick Sync stream eligible missing items together without a recursive dry run. For a mixed Quick Sync, rsync compares the other selected names in parallel. PairSync checks the private copy before publishing the new items and records what it needs for Undo. The byte counter starts without a total because the stream discovers the files as it goes. The **Thunderbolt** label shows which connection is active. During a copy, the badge beside the progress bar identifies the engine moving data. The completed transfer and **Show Log** record which engines contributed.
 
-- **Whisk** can send thousands of new files and folders in one encrypted stream. Enable both **Settings → Sync → Accelerate additions over SSH** and **Use Whisk on Thunderbolt**. The second option is off by default. Every packaged 0.14.1 build includes the [Whisk](https://github.com/shreeve/whisk) command-line helper. On compatible Macs, PairSync uses the verified SSH login to install a matching private copy at `~/.local/lib/pairsync/0.3.0/whisk` on the peer. Updating PairSync updates its bundled helper. The standalone Whisk app and CLI remain independent.
+- **Whisk** can send thousands of new files and folders in one encrypted stream. Enable both **Settings → Sync → Accelerate additions over SSH** and **Use Whisk on Thunderbolt**. The second option is off by default. Every packaged 0.15.0 build includes the [Whisk](https://github.com/shreeve/whisk) command-line helper. On compatible Macs, PairSync uses the verified SSH login to install a matching private copy at `~/.local/lib/pairsync/0.3.0/whisk` on the peer. Updating PairSync updates its bundled helper. The standalone Whisk app and CLI remain independent.
 - **SFTP** can use up to four channels for eligible new files of at least 256 MiB when Whisk is unavailable or disabled.
 - **rsync** handles changes to existing files, so it can reuse matching blocks. It also handles local copies, reviewed deletions, Undo, and replacements. Turn off **Accelerate additions over SSH** to use rsync alone.
 
@@ -116,11 +127,11 @@ For a reviewed sync that keeps extras, PairSync batches additions when there are
 
 Acceleration requires rsync 3 and compatible system Ruby on both Macs, plus a destination on the same volume as private temporary storage. Reviewed batches also require a source that supports APFS clones into temporary storage. The direct path for missing items skips the source clone. Whisk can preserve multiple names for the same file inside a copied folder. PairSync checks that every hard link stays inside the staged batch. A link outside the batch or a sparse file detected during staging can send the job back to rsync. For a fully allocated large addition on a verified cable, Whisk takes priority even when an archive has a compressible header or padding. When choosing between parallel SFTP and rsync, PairSync favors rsync compression only if all three samples compress well. **Show Log** explains why a transfer used a fallback. When a staged entry fails validation or a reviewed item changes, the log identifies the first affected path and machine when available. Hover over a shortened line to read its full text.
 
-For reviewed changes, PairSync rechecks the affected paths before writing to the destination. Each staged item requires a free name. Some staging errors allow a retry with rsync after cleanup and revalidation. A failed checksum stops the operation. Once publication begins, an error stops the sync. Check the log for partial changes. Direct Copy verifies the private staging copy before publication. Reviewed syncs verify the affected files after transfer. A successful verified sync produces one Undo record. After an interruption, the next eligible accelerated sync with the same Mac can clean up leftover staging files.
+For reviewed changes, PairSync rechecks the affected paths before writing to the destination. Each staged item requires a free name. Some staging errors allow a retry with rsync after cleanup and revalidation. A failed checksum stops the operation. Once publication begins, an error stops the sync. Check the log for partial changes. Direct Copy verifies the private staging copy before publication. Reviewed syncs verify the affected files after transfer. A successful sync produces one Undo record. After an interruption, the next eligible accelerated sync with the same Mac can clean up leftover staging files.
 
 ## Follow a transfer
 
-The status bar shows the current step and elapsed time. During staging you can see the average rate. The byte count appears before the filename. Both refresh up to twice a second during a transfer. The counter combines staged files with progress from supported rsync clients. Compression and reuse of existing data can reduce actual network traffic. Saving recovery files and verifying changes can take time even after the copy reaches 100%.
+The status bar shows elapsed time. Comparison and finalization show item counts and rates as records arrive. A progress bar shows the fraction complete when the total is known. A first scan counts items as it discovers them. During staging you can see the average rate. The byte count appears before the filename. Both refresh up to twice a second during a transfer. The counter combines staged files with progress from supported rsync clients. Compression and reuse of existing data can reduce actual network traffic. Saving recovery files and verifying changes can take time even after the copy reaches 100%.
 
 PairSync remembers whether you left the log open or closed. It records file changes either way and keeps up to 10,000 recent lines. Scroll up in **Show Log** to pause following. Scroll back to the bottom or turn on **Follow output** to resume. Hover over a shortened line for the full path.
 
@@ -136,7 +147,7 @@ Before a sync or undo, PairSync saves the previous versions in a dated folder un
 
 With sparse files enabled, PairSync can speed up backups of large files at the top level of a local destination. When the recovery folder is on the same APFS volume, PairSync can clone those files into the archive. Each copy stays independent as the original changes. PairSync still verifies the saved contents by checksum.
 
-Only the most recent successfully verified sync has automatic undo. PairSync checks for later edits, recreated files, changed access permissions, and moved folders. It stops if it cannot verify that restoration is safe. Cancelled and partial transfers can leave some changes in place.
+Only the most recent successful sync has automatic undo. PairSync checks for later edits, recreated files, changed access permissions, and moved folders. It stops if it cannot verify that restoration is safe. Cancelled and partial transfers can leave some changes in place.
 
 For an older sync, a partial transfer, or a conflict, choose **Sync → Show Recovery Files**. Open the dated folder and inspect `Before`. Copy the versions you need to a separate folder for comparison. `Recovery.json` lists the original destination and affected paths. Files added by the sync have no previous version. Dated copies remain until you remove them in Finder. Removing the latest copy prevents automatic undo.
 

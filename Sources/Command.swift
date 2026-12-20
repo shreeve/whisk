@@ -54,6 +54,18 @@ struct Command: Sendable {
     }
 
     func run(stream: Output? = nil) async throws -> ToolResult {
+        try await execute(stream: stream, meter: nil, captureErrors: false)
+    }
+
+    func captured(meter: ScanMeter?) async throws -> ToolResult {
+        try await execute(stream: nil, meter: meter)
+    }
+
+    func readRows(_ rows: @escaping @Sendable ([String]) async -> Void) async throws -> ToolResult {
+        try await execute(stream: { lines, _ in await rows(lines) }, meter: nil, captureErrors: true)
+    }
+
+    private func execute(stream: Output?, meter: ScanMeter?, captureErrors: Bool = false) async throws -> ToolResult {
         try Task.checkCancellation()
         // Foundation raises an Objective-C exception for oversized argument lists.
         guard arguments.count + (fileArgument == nil ? 0 : 1) < 4096,
@@ -97,8 +109,8 @@ struct Command: Sendable {
         // Register after launch. If cancellation raced with run(), Swift immediately
         // invokes the handler. Always reap the child and drain both pipes before return.
         return try await withTaskCancellationHandler {
-            async let stdout = Self.drain(out, isError: false, stream: stream)
-            async let stderr = Self.drain(err, isError: true, stream: stream)
+            async let stdout = Self.drain(out, isError: false, stream: stream, meter: meter)
+            async let stderr = Self.drain(err, isError: true, stream: captureErrors ? nil : stream)
             let result = await ToolResult(status: status.value, out: stdout, err: stderr)
             try Task.checkCancellation()
             return result
@@ -174,7 +186,9 @@ struct Command: Sendable {
 
     /// Blocking reads stay off Swift's cooperative pool. Split at byte boundaries
     /// before decoding so multi-byte characters and partial lines survive.
-    private static func drain(_ pipe: Pipe, isError: Bool, stream: Output?) async -> String {
+    private static func drain(_ pipe: Pipe, isError: Bool, stream: Output?, meter: ScanMeter? = nil) async -> String {
+        var meter = meter
+        var offset = 0
         let handle = pipe.fileHandleForReading
         var pending = Data()
         while true {
@@ -183,6 +197,11 @@ struct Command: Sendable {
             }
             if chunk.isEmpty { break }
             pending.append(chunk)
+            if meter != nil, chunk.contains(10), let end = pending.lastIndex(of: 10) {
+                let rows = pending[offset..<end].split(separator: 10)
+                await meter?.observe(rows)
+                offset = end + 1
+            }
             // rsync redraws a single line with carriage returns during a large
             // file. Captured commands must still return the original bytes.
             guard let stream, let end = pending.lastIndex(where: { $0 == 10 || $0 == 13 }) else { continue }
@@ -190,6 +209,7 @@ struct Command: Sendable {
             pending.removeSubrange(...end)
             if !lines.isEmpty { await stream(lines, isError) }
         }
+        if offset < pending.count { await meter?.observe([pending[offset...]]) }
         let text = String(decoding: pending, as: UTF8.self)
         guard let stream else { return text }
         if !text.isEmpty { await stream([text], isError) }

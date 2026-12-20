@@ -56,7 +56,7 @@ enum Activity: String {
     case saving = "Saving recovery files…"
     case transferring = "Syncing…"
     case restoring = "Restoring files…"
-    case finishing = "Verifying synced files…"
+    case finishing = "Finalizing…"
     case stopping = "Stopping…"
     case inspecting = "Checking item…"
     case deleting = "Removing item…"
@@ -178,7 +178,7 @@ struct TransferResult {
     let rightRevision: UUID
 
     var title: String {
-        if verified { return undo ? "Restore verified" : "Sync verified" }
+        if verified { return undo ? "Restore verified" : "Sync completed" }
         return undo ? "Check restored files" : "Check the destination"
     }
 }
@@ -227,6 +227,11 @@ final class Workspace {
     private var engines = [TransferEngine]()
     private(set) var transferEngine: TransferEngine?
     private var progressDisplay: ProgressDisplay?
+    private(set) var scanProgress: ScanProgress?
+    private(set) var updatingExisting = false
+    private func scanUpdate(_ sample: ScanProgress) {
+        if !Task.isCancelled { scanProgress = sample }
+    }
     var progress: TransferProgress? { progressDisplay?.visible }
     private(set) var transferTarget: SyncEndpoint?
     private var result: TransferResult?
@@ -247,6 +252,9 @@ final class Workspace {
             left.setShowHidden(showHidden)
             right.setShowHidden(showHidden)
         }
+    }
+    var verifyContents: Bool {
+        didSet { defaults.set(verifyContents, forKey: "verifyContents") }
     }
     var checksum: Bool {
         didSet { defaults.set(checksum, forKey: "checksum") }
@@ -283,6 +291,7 @@ final class Workspace {
         browserSize = defaults.string(forKey: "browserSize").flatMap(BrowserSize.init(rawValue:)) ?? .large
         let showHidden = defaults.bool(forKey: "showHidden")
         self.showHidden = showHidden
+        verifyContents = defaults.bool(forKey: "verifyContents")
         checksum = defaults.bool(forKey: "checksum")
         confirmNewCopies = defaults.object(forKey: "confirmNewCopies") as? Bool ?? true
         keepSelection = defaults.bool(forKey: "keepSelection")
@@ -400,7 +409,10 @@ final class Workspace {
                try await self.copyMissing(plan, copyOnly: intent == .copy, leftID: leftID, rightID: rightID) {
                 return
             }
-            let preview = try await self.recovery.preview(plan, optionalDeletions: intent == .preview)
+            let preview = try await self.recovery.preview(plan, optionalDeletions: intent == .preview) { sample in
+                await self.scanUpdate(sample)
+            }
+            self.scanProgress = nil
             let keeping = try await preview.keepingExtras()
             try Task.checkCancellation()
             try self.requireCurrent(leftID, rightID)
@@ -443,7 +455,7 @@ final class Workspace {
             if transferStarted && !refreshed { destination.refresh() }
         }
         let receipt = try await QuickCopy.run(plan, store: recovery, whisk: whiskExecutable,
-                                              copyOnly: copyOnly, willPublish: {
+                                              copyOnly: copyOnly, deep: verifyContents, willPublish: {
             try await MainActor.run {
                 try self.requireCurrent(leftID, rightID)
                 try Task.checkCancellation()
@@ -463,14 +475,25 @@ final class Workspace {
                     }
                     self.progressDisplay?.update { $0.stage(bytes: sample.bytes, name: sample.detail ?? "New items") }
                 case .applying(let staged, let total):
+                    self.scanProgress = nil
+                    self.updatingExisting = true
                     self.log.append("rsync • Applying changes to existing or unsupported items.")
                     self.activity = .transferring
                     self.transferEngine = .rsync
                     self.progressDisplay = ProgressDisplay(total: total, staged: staged)
+                case .rsync(let sample, let bytes, let item):
+                    self.progressDisplay?.update { $0.update(bytes: bytes, item: item, sample: sample) }
+                case .progress(let sample):
+                    self.scanUpdate(sample)
                 case .checking:
+                    if self.activity == .transferring {
+                        self.log.append(self.transferEngine == .whisk ? "Whisk finished • Checking staged items" : "rsync finished • Finalizing changes")
+                    }
+                    self.scanProgress = nil
                     self.progressDisplay = nil
                     self.activity = .finishing
                 case .fallback(let reason):
+                    self.scanProgress = nil
                     self.log.append("Using the standard comparison. " + reason)
                     self.activity = .planning
                 }
@@ -577,6 +600,7 @@ final class Workspace {
             }
         }, engineChanged: { engine in
             await MainActor.run {
+                self.updatingExisting = engine == .rsync && (preview.counts[.update] ?? 0) > 0
                 self.transferEngine = engine
                 if !self.engines.contains(engine) { self.engines.append(engine) }
             }
@@ -603,7 +627,9 @@ final class Workspace {
         case 0:
             self.activity = .finishing
             do {
-                try await transfer.finish()
+                try await transfer.finish(deep: self.verifyContents) { sample in
+                    await self.scanUpdate(sample)
+                }
                 verified = true
                 if undo == nil, !self.keepSelection, !Task.isCancelled,
                    case .selection = preview.plan.scope,
@@ -682,6 +708,8 @@ final class Workspace {
         job = Task {
             defer {
                 self.progressDisplay = nil
+                self.scanProgress = nil
+                self.updatingExisting = false
                 self.transferTarget = nil
                 self.activity = .idle
                 job = nil

@@ -146,8 +146,9 @@ struct ContentView: View {
         HStack(spacing: 14) {
             if workspace.isWorking {
                 ProgressView().controlSize(.small).accessibilityHidden(true)
-                if let step = workspace.activity.step {
-                    Text("Step \(step) of 3")
+                if let target = workspace.transferTarget {
+                    Text("To \(target.folderName)")
+                        .lineLimit(1).truncationMode(.middle).help(target.label.displayPath)
                         .accessibilityIdentifier("transfer.step")
                 } else {
                     Text(workspace.activity.rawValue)

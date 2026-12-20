@@ -6,7 +6,9 @@ struct QuickCopy: Sendable {
     enum Event: Sendable {
         case copying(WhiskTransfer.Sample)
         case checking
+        case progress(ScanProgress)
         case applying(Int64, Int64)
+        case rsync(RsyncProgress?, Int64?, String?)
         case fallback(String)
     }
 
@@ -24,7 +26,7 @@ struct QuickCopy: Sendable {
     end
     """#
 
-    static func run(_ plan: SyncPlan, store: RecoveryStore, whisk: String?, copyOnly: Bool = false,
+    static func run(_ plan: SyncPlan, store: RecoveryStore, whisk: String?, copyOnly: Bool = false, deep: Bool = false,
                     willPublish: @Sendable () async throws -> Void,
                     report: @escaping @Sendable (Event) async -> Void) async throws -> QuickCopy? {
         guard case .selection(let names) = plan.scope,
@@ -86,13 +88,19 @@ struct QuickCopy: Sendable {
                     return nil
                 }
             }
-            let result = try await stage.command(plan.destination, ParallelStage.treeChecks + "\n" + ParallelStage.sealTree,
-                                                 [token, parent]).run().treeOutput(at: plan.destination)
-            let seal = try ParallelStage.TreeSeal(result)
+            let summary = try await stage.summarize(token, parent: parent, roots: roots, receipt: receipt) {
+                await report(.progress($0))
+            }
             canFallBack = false
-            let verified = try await verify(plan, roots: roots, staged: staged, receipt: receipt, repeatedBytes: seal.repeatedBytes)
-            let paths = RecoveryPaths(additions: verified.paths, alongside: rest?.paths)
-            let saved = try await store.capture(plan, folders: folders, paths: paths, preview: rest)
+            if deep {
+                try await verify(plan, roots: roots, staged: staged, receipt: receipt, repeatedBytes: summary.seal.repeatedBytes,
+                                 meter: ScanMeter("Comparing checksums", total: receipt.entries - 1 + receipt.skipped.count) {
+                    await report(.progress($0))
+                })
+            }
+            let paths = RecoveryPaths(additions: selected, alongside: rest?.paths)
+            var saved = try await store.capture(plan, folders: folders, paths: paths, preview: rest)
+            saved.copiedTrees = summary.trees
             try await store.verifyArchive(saved)
             let command: Command?
             if let rest, !rest.changes.isEmpty { command = try await rest.verifiedCommand() }
@@ -105,31 +113,43 @@ struct QuickCopy: Sendable {
             try await plan.destination.requireVacant(roots)
             try Task.checkCancellation()
             try await willPublish()
-            let batch = ParallelStage.StagedBatch(names: roots, token: token, seal: seal.digest, named: true)
-            try await stage.publish([], directories: [], batch: batch) {
+            let batch = ParallelStage.StagedBatch(names: roots, token: token, seal: summary.seal.digest, named: true)
+            await report(.checking)
+            let publishing = ScanMeter("Publishing items", total: receipt.entries - 1, report: { await report(.progress($0)) })
+            try await stage.publish([], directories: [], batch: batch, meter: publishing) {
                 try folders.checkLocalFolders(of: plan)
                 try store.begin(undoing: nil)
             }
             try await stage.discard()
-            if let command {
-                await report(.applying(receipt.bytes, receipt.bytes + (rest?.transferBytes ?? 0)))
-                _ = try await command.run().output()
+            if let command, let rest {
+                let sum = receipt.bytes.addingReportingOverflow(rest.transferBytes)
+                let total = sum.overflow ? Int64.max : sum.partialValue
+                await report(.applying(receipt.bytes, total))
+                _ = try await command.readRows { lines in
+                    let sample = lines.reversed().lazy.compactMap(RsyncProgress.init).first
+                    let item = lines.reversed().first(where: { $0.hasPrefix("PS|") }).flatMap {
+                        try? FileChange($0[...]).displayPath
+                    }
+                    let bytes = sample.map { receipt.bytes + min($0.bytes, total - receipt.bytes) }
+                    await report(.rsync(sample, bytes, item))
+                }.output()
                 await report(.checking)
             }
             let stamp = try await store.fingerprint(paths.after, at: plan.destination)
             if let rest, !rest.changes.isEmpty {
                 let check = try SyncPlan(from: plan.source, to: plan.destination, mode: .mirror,
-                                         scope: .recovery(rest.paths.all), checksum: true, sparseFiles: plan.sparseFiles)
-                let result = try await check.preview()
+                                         scope: .recovery(rest.paths.all), checksum: deep, sparseFiles: plan.sparseFiles)
+                let result = try await check.preview(meter: ScanMeter(deep ? "Comparing checksums" : "Checking metadata",
+                                                                    total: rest.paths.after.count) { await report(.progress($0)) })
                 guard result.folders == folders, result.changes.allSatisfy({ $0.name == "." }),
                       try await store.fingerprint(paths.after, at: plan.destination) == stamp else {
                     throw UserError("Destination changed during verification.")
                 }
             }
             try await store.complete(saved, stamp: stamp)
-            return QuickCopy(files: verified.files + (rest?.transferFiles ?? 0),
+            return QuickCopy(files: summary.files + (rest?.transferFiles ?? 0),
                              bytes: receipt.bytes + (rest?.transferBytes ?? 0), usedRsync: command != nil,
-                             skippedItems: (verified.skipped + (rest?.skippedItems ?? [])).sorted { $0.path < $1.path })
+                             skippedItems: (receipt.skipped + (rest?.skippedItems ?? [])).sorted { $0.path < $1.path })
         } catch {
             if stage.recorded { try await stage.discard() }
             try Task.checkCancellation()
@@ -139,20 +159,18 @@ struct QuickCopy: Sendable {
         }
     }
 
-    // One unfiltered checksum pass over just the copied roots also gives us
-    // the exact Undo manifest. No preflight walk or per-file include rules.
+    // Optional independent content comparison before publication.
     private static func verify(_ plan: SyncPlan, roots: [String], staged: SyncEndpoint,
-                               receipt: WhiskTransfer.Receipt, repeatedBytes: Int64) async throws
-        -> (paths: Set<String>, files: Int, skipped: [SkippedItem]) {
+                               receipt: WhiskTransfer.Receipt, repeatedBytes: Int64, meter: ScanMeter) async throws {
         let check = try SyncPlan(from: plan.source, to: staged, mode: .mirror, scope: .selection(roots),
                                  checksum: true, sparseFiles: plan.sparseFiles)
         let folders = try await check.validateFolders()
-        let output = try await check.command(dryRun: true, folders: folders).run().output()
+        let output = try await check.command(dryRun: true, folders: folders).captured(meter: meter).output()
         let allowed = Set(roots)
         var paths = Set<String>()
         var missingSpecials = [String]()
         var names = DestinationNames(directory: plan.destination)
-        var files = 0, bytes: Int64 = 0
+        var bytes: Int64 = 0
         for line in output.split(separator: "\n") {
             try Task.checkCancellation()
             let entry = try FileChange(line)
@@ -165,7 +183,6 @@ struct QuickCopy: Sendable {
             }
             try names.insert(entry.name)
             if !entry.isLink && !entry.isDirectory {
-                files += 1
                 bytes += entry.size
             }
         }
@@ -176,6 +193,33 @@ struct QuickCopy: Sendable {
               paths.count + 1 == receipt.entries, bytes - repeatedBytes == receipt.bytes else {
             throw UserError("Whisk and rsync reported different contents.")
         }
-        return (paths, files, skipped)
+    }
+}
+
+extension ParallelStage {
+    struct Summary {
+        let seal: TreeSeal
+        let trees: CopiedTrees
+        let files: Int
+    }
+
+    func summarize(_ token: String, parent: String, roots: [String], receipt: WhiskTransfer.Receipt,
+                   progress: @escaping ScanProgress.Report) async throws -> Summary {
+        let program = Self.treeChecks + "\n" + Self.summarizeTree
+        let meter = ScanMeter("Checking staged items", total: receipt.entries - 1, report: progress)
+        let output = try await command(target, program, [token, parent] + roots).captured(meter: meter)
+        let result = try output.treeOutput(at: target)
+        let invalid = UserError("Whisk’s receipt does not match the staged items.")
+        guard let last = result.split(separator: "\n").last else { throw invalid }
+        let fields = last.split(separator: ":")
+        guard fields.count == 6, fields[2].count == 64, fields[2].allSatisfy(\.isHexDigit),
+              let count = Int(fields[3]), count == receipt.entries - 1, count >= roots.count,
+              let files = Int(fields[4]), (0...count).contains(files),
+              let bytes = Int64(fields[5]), bytes >= 0 else { throw invalid }
+        let seal = try TreeSeal(fields[0] + ":" + fields[1])
+        let allowed = Set(roots)
+        guard bytes - seal.repeatedBytes == receipt.bytes,
+              receipt.skipped.allSatisfy({ allowed.contains($0.path.firstComponent) }) else { throw invalid }
+        return Summary(seal: seal, trees: CopiedTrees(roots: roots, digest: String(fields[2])), files: files)
     }
 }

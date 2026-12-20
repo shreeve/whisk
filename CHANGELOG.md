@@ -2,6 +2,13 @@
 
 Dates use Mountain Time. Development builds use the date the version first appeared in Git.
 
+## 0.15.0 · December 20, 2026
+
+- PairSync skips the extra content reread after ordinary transfers by default. Turn on **Verify contents after transfer** for a separate checksum comparison. Recovery backups and Undo still use checksums.
+- Large comparisons process rows in batches. Repeat previews on compatible Macs can skip unchanged folders using both Macs’ filesystem event histories.
+- Whisk records a compact Undo receipt for newly copied folders. Existing files keep rsync delta updates. Approved extra deletions run after transfers.
+- Progress shows the current phase, item count, and rate, with a percentage and time estimate when totals are available.
+
 ## 0.14.1 · December 19, 2026
 
 - Whisk copies can preserve hard links inside a folder without forcing PairSync to start over with rsync. PairSync verifies that all linked names stay inside the private copy.

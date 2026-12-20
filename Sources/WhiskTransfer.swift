@@ -61,7 +61,7 @@ struct WhiskTransfer: Sendable {
         var detail: String? {
             guard let path else { return nil }
             guard let files else { return path.displayPath }
-            return "File \(files.formatted())  ·  \(path.displayPath)"
+            return "\(Units.scale(Double(files), unit: "")) \(files == 1 ? "file" : "files")  ·  \(path.displayPath)"
         }
     }
 

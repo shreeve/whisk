@@ -104,7 +104,13 @@ struct SyncPreview: Equatable, Sendable {
         if checkBeforeDeleting {
             try await plan.source.requireReadable(changes.filter(\.transfersFile).map(\.name))
         }
+        try await validateApprovedPaths()
         let reportProgress = transferBytes > 0 ? await RsyncProgress.supported.value : false
+        return plan.command(dryRun: false, deletionLimit: deletions, folders: folders,
+                            reportProgress: reportProgress, reviewed: paths, excluding: excluding, beforeTransfer: beforeTransfer)
+    }
+
+    func validateApprovedPaths() async throws {
         // No parent stamp protects a top-level addition in a selection or Undo.
         if plan.scope != .folder, !paths.rootChanged {
             try await plan.destination.requireVacant(paths.added.filter(\.isItemName))
@@ -116,8 +122,6 @@ struct SyncPreview: Equatable, Sendable {
         guard try await plan.validateFolders(reviewed: paths) == folders else {
             throw UserError("A folder changed. Review a new preview before syncing.")
         }
-        return plan.command(dryRun: false, deletionLimit: deletions, folders: folders,
-                            reportProgress: reportProgress, reviewed: paths, excluding: excluding, beforeTransfer: beforeTransfer)
     }
 }
 
@@ -206,35 +210,19 @@ extension SyncPlan {
         return try await (incoming, outgoing)
     }
 
-    func preview(optionalDeletions: Bool = false) async throws -> SyncPreview {
+    func preview(optionalDeletions: Bool = false, meter: ScanMeter? = nil, pruning: [String] = [],
+                 index: ComparisonIndex? = nil) async throws -> SyncPreview {
         try requireRsync()
         let folders = try await validateFolders()
-        let result = try await command(dryRun: true, folders: folders).run()
-        let output = try (source.host ?? destination.host).map { try result.sshOutput(for: $0.name) } ?? result.output()
-        var changes: [FileChange] = []
-        var specials = [String]()
-        var deleted = Set<String>()
-        var newDirectories = Set<String>()
-        var names = DestinationNames(directory: destination)
-        let allowed: Set<String>? = if case .recovery(let paths) = scope { Set(paths) } else { nil }
-        let selected: Set<String>? = if case .selection(let items) = scope { Set(items) } else { nil }
-        for line in output.split(separator: "\n") {
-            try Task.checkCancellation()
-            let change = try FileChange(line)
-            if let allowed, change.name != ".", !allowed.contains(change.name) {
-                throw UserError("Recovery stopped because rsync included an unexpected path, “\(change.displayPath)”.")
-            }
-            if let selected, change.name != ".", !selected.contains(change.name.firstComponent) {
-                throw UserError("The preview included an unselected path, “\(change.displayPath)”. Refresh the folder.")
-            }
-            // openrsync can report the same deletion twice for a type replacement.
-            if change.kind == .delete, !deleted.insert(change.path).inserted { continue }
-            try names.insert(change.name)
-            if change.isSpecial { specials.append(change.name) }
-            if change.unchanged { continue }
-            if change.kind == .add, change.isDirectory { newDirectories.insert(change.name) }
-            changes.append(change)
+        let rows = ComparisonRows(plan: self, meter: meter)
+        let result = try await command(dryRun: true, folders: folders, pruning: pruning).readRows { batch in
+            await rows.consume(batch)
         }
+        _ = try (source.host ?? destination.host).map { try result.sshOutput(for: $0.name) } ?? result.output()
+        let comparison = try await rows.finish()
+        var changes = comparison.changes
+        let specials = comparison.specials
+        let newDirectories = comparison.newDirectories
 
         // A special entry replacing a folder also produces proposed deletions for its
         // children. Keep the entire destination subtree out of the reviewed set.
@@ -292,6 +280,10 @@ extension SyncPlan {
         let ordered = FileChange.Kind.allCases.flatMap { groups[$0] ?? [] }
         let paths = RecoveryPaths(ordered)
         let stamps = try await versions(of: paths)
+        if let index, changes.isEmpty, skipped.isEmpty {
+            try Task.checkCancellation()
+            index.save(summary: comparison.summary)
+        }
         return SyncPreview(plan: self, folders: folders, changes: ordered, counts: counts,
                            transferBytes: bytes, transferFiles: files, skippedItems: skipped, paths: paths,
                            sourceVersions: stamps.source, destinationVersions: stamps.destination,

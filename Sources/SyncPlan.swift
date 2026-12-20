@@ -99,7 +99,7 @@ struct SyncPlan: Equatable, Sendable {
     /// reviewed paths and the parents needed to reach them.
     func command(dryRun: Bool, deletionLimit: Int = 0, folders: FolderPair? = nil,
                  reportProgress: Bool = false, reviewed: RecoveryPaths? = nil, excluding: Set<String> = [],
-                 beforeTransfer: (@Sendable () throws -> Void)? = nil) -> Command {
+                 pruning: [String] = [], beforeTransfer: (@Sendable () throws -> Void)? = nil) -> Command {
         var args = mode.rsyncFlags + ["--itemize-changes", "--out-format=PS|%i|%l|%M|%n"]
         // --force exposes children displaced by a folder-to-file replacement
         // without asking rsync to delete unrelated extras. Only enable it on
@@ -110,11 +110,17 @@ struct SyncPlan: Equatable, Sendable {
         if checksum { args.append("--checksum") }
         if sparseFiles { args.append("-S") }
         if dryRun {
+            // Keep the boundary directory visible for case collisions and
+            // attribute checks. Never carry cache filters into a writer.
+            for path in pruning {
+                args.append("--exclude=/" + path + "/*")
+            }
             // -ii also reports unchanged entries. One can collide with a new
             // or deleted entry when the two volumes have different case rules.
             args += ["--dry-run", "--itemize-changes"]
         } else {
             if reportProgress { args += RsyncProgress.options }
+            if mode == .mirror, deletionLimit > 0 { args.append("--delete-after") }
             if mode == .mirror || reviewed?.removed.isEmpty == false { args.append("--max-delete=\(deletionLimit)") }
         }
         let remote = source.host != nil ? source : destination
@@ -123,6 +129,12 @@ struct SyncPlan: Equatable, Sendable {
         var manifest: Command.FileArgument?
         let remaining = reviewed?.all.filter { !excluding.contains($0) }
         switch (scope, remaining) {
+        case (.selection, let included?) where mode == .update && reviewed?.removed.isEmpty == true
+            && remote.host?.rsync != .system:
+            // A flat exact membership list avoids one wildcard match per approved
+            // path per directory entry. No recursive parent can acquire new children.
+            args += ["--no-recursive", "--dirs", "--relative", "--from0", "--files-from=-"]
+            input = included.lazy.map { "./" + $0 }.nulDelimited
         case (.selection(let names), _):
             // --files-from changes -a's recursion default. Prefix ./ to protect
             // leading # and ; from comment parsing. Don't sync the parent metadata.

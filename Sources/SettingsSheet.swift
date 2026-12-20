@@ -164,6 +164,10 @@ struct SettingsSheet: View {
                 option("Compare file contents by checksum",
                        "Read both files to detect edits even when the size and modification time match.",
                        $workspace.checksum, id: "checksum")
+                Hairline()
+                option("Verify contents after transfer",
+                       "Reread copied files on both sides to compare checksums. This can take time on large transfers.",
+                       $workspace.verifyContents, id: "verifyContents")
             }
             heading("Transfers")
             card {
@@ -181,7 +185,7 @@ struct SettingsSheet: View {
                        $workspace.sparseFiles, id: "sparseFiles")
                 Hairline()
                 option("Keep source items selected after a successful sync",
-                       "Checks normally clear after verification. Interrupted transfers always keep them.",
+                       "Checks normally clear after a successful transfer. Interrupted transfers always keep them.",
                        $workspace.keepSelection, id: "keepSelection")
             }
             Label("PairSync saves affected destination items on this Mac, including those from SSH. Dated copies stay until you remove them. Manual deletions outside a sync aren’t saved.",

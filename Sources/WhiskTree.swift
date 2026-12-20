@@ -57,8 +57,8 @@ extension ToolResult {
     // On failure the helper writes the literal relative path separately from
     // stderr, so newlines and Unicode survive until displayPath escapes them.
     func treeOutput(at endpoint: SyncEndpoint, numberedRoots: [String]? = nil) throws -> String {
-        guard status != 0, out.hasPrefix("entry\0") else { return try output() }
-        let raw = String(out.dropFirst(6))
+        guard status != 0, let marker = out.range(of: "entry\0") else { return try output() }
+        let raw = String(out[marker.upperBound...])
         let name = numberedRoots.flatMap { WhiskTree.reviewedPath(raw, roots: $0) } ?? raw
         throw UserError("\(failure): \(name.displayPath) (\(endpoint.machine.displayPath))")
     }
@@ -119,6 +119,33 @@ extension ParallelStage {
 
     // The source clone isolates a changing live tree. Check every byte of every
     // path against the preview before sending, then independently on receipt.
+    /// The first seal also counts the delivered tree. The secondary digest
+    /// excludes top-level entries because publication changes their ctime.
+    /// Recovery tracks these roots separately after their exclusive rename.
+    static let summarizeTree = #"""
+    token, parent, *names = fields
+    private_dir(root)
+    abort unless identity(File.lstat(root)) == parent
+    batch = root + "/" + token
+    abort "Unexpected top-level items" unless Dir.children(batch, encoding: Encoding::BINARY).sort == names.sort
+    $descendants = Digest::SHA256.new
+    $items = $bytes = $files = 0
+    $progress = true
+    sealed, repeated = check_tree(batch)
+    puts [sealed, repeated, $descendants.hexdigest, $items, $files, $bytes].join(":")
+    """#
+
+    static let expandTree = #"""
+    abort unless identity(File.stat(".")) == expected
+    $descendants = Digest::SHA256.new
+    $expand = true
+    STDOUT.binmode
+    digest = Digest::SHA256.new
+    links = {}
+    fields.sort.each { |name| scan(name, name, nil, digest, nil, links) }
+    print $descendants.hexdigest
+    """#
+
     static let treeChecks = #"""
     require "digest/sha2"
     def entry_error(reason, name)
@@ -158,7 +185,24 @@ extension ParallelStage {
         # clonefile can reset the modification time of populated folders.
         File.utime(live.mtime, live.mtime, path) if s.directory? && live.mtime != s.mtime
       end
-      digest << name << "\0" << kind << "\0" << stamp(s) << "\0" << s.nlink.to_s << "\0"
+      record = [name, kind, stamp(s), s.nlink].join("\0") << "\0"
+      digest << record
+      if ($descendants || $progress) && name != "."
+        $descendants << record if $descendants && name.include?("/")
+        STDOUT.write(name, "\0") if $expand
+        if $progress
+          $items += 1
+          if s.file?
+            $files += 1
+            $bytes += s.size
+          end
+          if $items % 1024 == 0 && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= ($next_sample || 0)
+            $next_sample = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 0.5
+            STDOUT.write("progress:", $items.to_s, ":", name.dump, "\n")
+            STDOUT.flush
+          end
+        end
+      end
       return unless s.directory?
       Dir.children(path, encoding: Encoding::BINARY).sort.each do |child|
         scan(path + "/" + child, name == "." ? child : name + "/" + child, approved, digest, original, links)
@@ -226,4 +270,39 @@ extension ParallelStage {
       end
     end
     """#
+}
+
+/// Keep the receipt small even for millions of descendants. Expansion is
+/// deferred until an Undo request and must reproduce the private tree seal.
+struct CopiedTrees: Codable, Equatable, Sendable {
+    let roots: [String]
+    let digest: String
+
+    func expand(at target: SyncEndpoint, expected: String) async throws -> Set<String> {
+        guard !roots.isEmpty, roots.allSatisfy(\.isItemName), digest.count == 64 else { throw RecoveryStore.invalid }
+        let program = ParallelStage.common + "\n" + ParallelStage.treeChecks + "\n" + ParallelStage.expandTree
+        let result = try await target.metadataCommand(program, fields: [expected, "unused"] + roots).run()
+        var rows = try result.treeOutput(at: target).split(separator: "\0", omittingEmptySubsequences: false)
+        guard rows.popLast() == digest[...] else {
+            throw UserError("The copied folder changed after the sync. Undo stopped to protect later edits.")
+        }
+        let allowed = Set(roots)
+        let paths = Set(rows.map(String.init))
+        guard paths.count == rows.count, allowed.isSubset(of: paths),
+              paths.allSatisfy({ $0.isRelativeItemPath && allowed.contains($0.firstComponent) }) else {
+            throw RecoveryStore.invalid
+        }
+        return paths
+    }
+}
+
+extension SyncEndpoint {
+    func metadataCommand(_ program: String, fields: [String]) throws -> Command {
+        let ruby = "exec \(RemoteHost.ruby) \(shellQuote(program))"
+        if let host {
+            let script = try host.checkedDirectory(dir) + "\n" + ruby
+            return Command("/usr/bin/ssh", host.ssh.options + [host.name, "sh -c \(shellQuote(script))"], input: fields.nulDelimited)
+        }
+        return Command("/bin/sh", ["-c", "cd -P \(shellQuote(dir)) || exit 1\n" + ruby], input: fields.nulDelimited)
+    }
 }

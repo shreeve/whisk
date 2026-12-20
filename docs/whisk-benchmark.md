@@ -85,3 +85,50 @@ Each column is an independent median. Rates use decimal GB. The reviewed methods
 [Raw trials](whisk-archive.csv) include a separate control that repeats a single random 1 MiB block. Its rsync rates differ substantially, so the table uses only the fresh random payload. In the CSV, pull means M5 → M5 Pro, push means M5 Pro → M5, and copy means the direct Copy workflow.
 
 To reproduce the random trials, run on the initiating Mac with the same peer and Whisk variables above, substituting `PAIRSYNC_ARCHIVE_BENCH=1 swift test -c release --filter WhiskPeerTests.testArchiveOverThunderbolt` for the tree benchmark.
+
+## Large-tree planning and completion
+
+December 20, 2026. Release-optimized tests on two Apple silicon Macs over a verified Thunderbolt connection. All fixtures were temporary. No migration folders were read or changed by the benchmarks. The controlling Mac sent the files. Timers exclude SSH setup, fixture creation and removal.
+
+### One million real files
+
+One 0.15.0 development run, with 1,000,000 six-byte files in 1,101 directories. This measures filesystem operations with 6 MB of logical payload. It does not measure sustained bandwidth for large files. There was no million-file baseline run.
+
+| Operation | Seconds | Result |
+| --- | ---: | --- |
+| Select missing root and stage with Whisk | 21.31 | 1,000,000 files, 6,000,000 bytes |
+| Check the staged tree, publish and record Undo | 15.35 | 36.66 seconds total including staging |
+| First full comparison | 57.56 | No differences |
+| Repeat comparison | 0.247 | No differences |
+| Repeat after changing a different file on each Mac | 1.057 | Both expected paths, no others |
+
+Peak resident memory reported by the test process during these comparisons was 94.6 MB. That excludes the separate Whisk, rsync and helper processes, the other Mac and filesystem caches. A separate synthetic test of parsing, counting and collision checking one million unchanged rows took 2.63 seconds with a 109 MB test-process peak. A million **changed** rows requiring full review or Undo expansion can use considerably more memory.
+
+### Before and after
+
+Independent medians of three trials per revision. Each trial copied one new folder containing 10,000 small files and one 1 GiB random file. The first preview follows the copy and the second repeats it. The third preview must find exactly one edited source file. The baseline uses the same test harness with production sources at `1355329`. The new default trades the independent checksum reread for metadata and receipt checks. Enable **Verify contents after transfer** to request the extra content comparison.
+
+| Operation | Baseline | 0.15.0 development |
+| --- | ---: | ---: |
+| Through Whisk staging | 659 ms | 684 ms |
+| After staging | 1,327 ms | 403 ms |
+| Total to Undo receipt | 1,986 ms | 1,086 ms |
+| First comparison | 343 ms | 338 ms |
+| Repeat comparison | 377 ms | 197 ms |
+| One edited file | 447 ms | 419 ms |
+
+The copy improvement came from less work after staging. The similar first-comparison and one-edit times illustrate the fixed cost of invoking helpers on a smaller tree. The small tree has 100 groups directly under the selected folder. The million-file tree has a second level of grouping, so the planner can exclude most siblings when two groups change.
+
+### Listing versus comparing
+
+On one Mac, 100 directories each held 1,000 empty files with identical modification times on both sides. One file changed size. Four alternating trials per method found the correct single change. Native recursive rsync (`-nrtii`) took a median 495 ms. Listing with fd 10.5.0 (`-HI0 --strip-cwd-prefix`) took 51 ms. Sorting those names, removing trailing directory slashes and giving the entire NUL-delimited list to rsync (`--no-recursive --dirs --relative --from0 --files-from=-`) brought the total to 2,712 ms including listing. Both rsync runs emitted all file rows. This tests a full list, not a sparse list of already approved changes. PairSync does not depend on fd.
+
+### Repeat these measurements
+
+Use the [physical test setup](../HANDOFF.md#two-mac-whisk-check) with `PAIRSYNC_TEST_PEER` and `PAIRSYNC_TEST_WHISK` set. Run each test separately. The large fixture needs space for a million directory entries and allocated blocks on each volume. Allow several minutes for setup and cleanup.
+
+```sh
+PAIRSYNC_PROFILE=1 swift test -c release --filter PlannerTests.testMillionRows
+PAIRSYNC_PROFILE=1 swift test -c release --filter BenchmarkTests.testMigration
+PAIRSYNC_LARGE_PROFILE=1 swift test -c release --filter BenchmarkTests.testLargePeerPlan
+```

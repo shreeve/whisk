@@ -105,8 +105,11 @@ Install = component
         details
           summary 'Can I undo a sync?'
           p
-            'Yes. Choose Sync → Undo Last Sync to review the restore. PairSync saves displaced files on this Mac and verifies changes by checksum. Only the last verified sync has automatic Undo. Later edits can block a restore. '
+            'Yes. Choose Sync → Undo Last Sync to review the restore. PairSync saves displaced files on this Mac and checks the backup by checksum. Only the last successful sync has automatic Undo. Later edits can block a restore. '
             a href: "#{REPO}#undo-a-sync", 'Find recovery files'
+        details
+          summary 'Does PairSync reread every copied file?'
+          p 'By default PairSync checks the transfer result and metadata. For an independent checksum comparison, turn on Verify contents after transfer in Settings → Sync. Recovery backups and Undo always use checksums.'
         details
           summary 'Can I sync with an external drive?'
           p 'Yes. Open the drive in either pane and choose a folder on the other side. PairSync runs when you start a transfer. It won’t watch your folders in the background.'
@@ -143,7 +146,7 @@ export Home = component
             h1
               'Sync with '
               span 'confidence.'
-            p class: 'intro mx-auto', 'Compare folders side by side, preview every change, and undo your last verified sync. On your Mac or over SSH.'
+            p class: 'intro mx-auto', 'Compare folders side by side, preview every change, and undo your last successful sync. On your Mac or over SSH.'
             div class: 'actions flex items-center justify-center'
               a class: 'cta primary', href: RELEASE
                 Icon name: 'apple', class: 'size-5'

@@ -1,16 +1,5 @@
 import SwiftUI
 
-extension Activity {
-    var step: Int? {
-        switch self {
-        case .saving: 1
-        case .transferring, .restoring: 2
-        case .finishing: 3
-        default: nil
-        }
-    }
-}
-
 /// The action row keeps its height through planning, transfer and verification.
 /// Only the copying phase has a byte count. Never invent progress for a scan.
 struct TransferBar: View {
@@ -20,21 +9,26 @@ struct TransferBar: View {
     private var target: String { (workspace.transferTarget ?? workspace.destination.displayedEndpoint).folderName }
 
     private var title: String {
-        switch activity {
+        if let scan = workspace.scanProgress { return scan.phase }
+        return switch activity {
+        case .planning, .previewing: "Comparing files"
         case .transferring:
-            if let rate = workspace.progress?.stagingRate { "Staging for \(target)  ·  \(rate)" }
-            else { "Copying to \(target)" }
+            if workspace.updatingExisting { "Updating existing files" }
+            else if let rate = workspace.progress?.stagingRate { "Copying new files  ·  \(rate)" }
+            else if workspace.progress?.total == 0 && workspace.transferEngine == .rsync { "Applying changes" }
+            else { "Copying new files" }
         case .restoring: "Restoring \(target)"
-        case .finishing: "Verifying changes"
+        case .finishing: "Finalizing changes"
         default: activity.rawValue
         }
     }
 
     private var detail: String {
-        switch activity {
+        if let scan = workspace.scanProgress { return scan.path ?? "" }
+        return switch activity {
         case .saving: "Saving affected destination items on this Mac."
         case .transferring, .restoring: workspace.progress?.item ?? ""
-        case .finishing: "Checking affected files by checksum."
+        case .finishing: "Checking the transfer and preparing Undo."
         case .planning: "Checking for deletions and type replacements."
         case .previewing: workspace.checksum ? "Comparing files by checksum." : "Checking for differences."
         case .stopping: "Waiting for the current operation to stop."
@@ -50,7 +44,10 @@ struct TransferBar: View {
                         .font(.system(size: 15, weight: .semibold))
                         .accessibilityIdentifier("activity")
                     HStack(spacing: 7) {
-                        if let progress = workspace.progress, progress.total > 0 || progress.completed != nil {
+                        if let scan = workspace.scanProgress {
+                            Text(scan.label).monospacedDigit().layoutPriority(1)
+                                .accessibilityIdentifier("scan.progress")
+                        } else if let progress = workspace.progress, progress.total > 0 || progress.completed != nil {
                             Text(progress.label)
                                 .monospacedDigit()
                                 .layoutPriority(1)
@@ -75,7 +72,7 @@ struct TransferBar: View {
                         .fixedSize()
                         .accessibilityIdentifier("transfer.engine")
                 }
-                ProgressView(value: workspace.progress?.fraction)
+                ProgressView(value: workspace.scanProgress?.fraction ?? workspace.progress?.fraction)
                     .tint(Ink.accent)
                     .progressViewStyle(.linear)
                     .accessibilityLabel(title)

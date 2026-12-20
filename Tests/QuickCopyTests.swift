@@ -91,7 +91,7 @@ final class QuickCopyTests: XCTestCase {
                 let store = RecoveryStore(root: URL(fileURLWithPath: local + "/store-\(key)-\(push)"))
                 try write(calls, "")
                 let timing = Timer()
-                let result = try await QuickCopy.run(plan, store: store, whisk: wrapper, willPublish: {},
+                let result = try await QuickCopy.run(plan, store: store, whisk: wrapper, deep: mixed, willPublish: {},
                                                       report: { await timing.update($0) })
                 let total = (ContinuousClock.now - timing.start) / .seconds(1)
                 let receipt = try XCTUnwrap(result)
@@ -107,6 +107,9 @@ final class QuickCopyTests: XCTestCase {
                 XCTAssertEqual(receipt.usedRsync, mixed)
                 XCTAssertEqual(try String(contentsOfFile: calls, encoding: .utf8), "copy\n")
                 XCTAssertTrue(store.hasLatest)
+                let point = try store.lastSync()
+                XCTAssertNotNil(point.copiedTrees)
+                XCTAssertFalse(point.paths.all.contains(tree + "/g-0/file-0"))
                 if !push && !large {
                     let original = try FileManager.default.attributesOfItem(atPath: back + "/" + tree + "/g-0/file-0")
                     let alias = try FileManager.default.attributesOfItem(atPath: back + "/" + tree + "/alias")

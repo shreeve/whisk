@@ -566,7 +566,7 @@ struct Fixture {
         try ui.measure("Sync with live log") {
             try ui.element("review.apply").press()
             _ = try ui.element("status", containing: "Sync completed", seconds: 180)
-            _ = try ui.element("result.title", containing: "Sync verified")
+            _ = try ui.element("result.title", containing: "Sync completed")
             _ = try ui.element("result.detail", containing: target.lastPathComponent)
             _ = try ui.element("toggleLog", containing: "Hide Log")
             _ = try ui.element("undo")
@@ -602,7 +602,7 @@ struct Fixture {
                 try require(ui.main?.find("left.host")?.help == from && ui.main?.find("right.host")?.help == to,
                             "Refusing to quick sync unexpected folders")
                 try ui.quickSync("Sync", title: "Sync 2 items")
-                _ = try ui.element("result.title", containing: "Sync verified", seconds: 60)
+                _ = try ui.element("result.title", containing: "Sync completed", seconds: 60)
                 _ = try ui.element("toggleLog", containing: "Show Log")
                 try check(target, files.merging(before) { new, _ in new })
                 try require(ui.main?.find("left.selected") == nil, "Quick sync left copied items checked")
@@ -625,7 +625,7 @@ struct Fixture {
                             "Refusing to copy between unexpected endpoints")
                 try ui.element("copy.dontAskAgain").press()
                 try ui.element("copy.apply").press()
-                _ = try ui.element("result.title", containing: "Sync verified", seconds: 60)
+                _ = try ui.element("result.title", containing: "Sync completed", seconds: 60)
                 try check(target, before.merging(["Add.txt": "added"]) { _, value in value })
                 try ui.element("undo").press()
                 try require(try ui.element("review.to").help == to && ui.element("review.from").help.hasPrefix(recovery),

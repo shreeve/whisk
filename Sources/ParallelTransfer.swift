@@ -47,15 +47,18 @@ extension RecoveryStore.PreparedSync {
             await notice("rsync • No new regular files. Existing files use delta comparison.")
         } else if let host = preview.plan.source.host ?? preview.plan.destination.host {
             let engine = await WhiskTransfer.available(whisk, host: host, notice: notice)
-            let trees = engine == nil ? [] : WhiskTree.candidates(preview.changes)
-            let covered = Set(trees.lazy.flatMap { $0.members.map(\.name) })
-            let candidates = preview.parallelCandidates(minimum: minimum).filter { !covered.contains($0.name) }
+            let queues = TransferQueues(preview, minimum: minimum, whisk: engine != nil)
+            let trees = queues.trees
+            let covered = queues.covered
+            let candidates = queues.individual
             let stage = ParallelStage(preview: preview, journal: stageJournal)
             let snapshot = ParallelStage(preview: preview, journal: snapshotJournal, isSnapshot: true)
             if trees.isEmpty && candidates.isEmpty {
                 await notice("rsync • New files are below the acceleration thresholds.")
             } else {
-                _ = try await verifiedCommand()
+                // Recheck approval before staging. Avoid constructing a potentially
+                // huge filter list twice. Compile the writer after staging succeeds.
+                try await validateForStaging()
                 try await stage.retireInterruptedCopy()
                 try await snapshot.retireInterruptedCopy()
             }
@@ -236,14 +239,16 @@ struct ParallelStage: Sendable {
                      sourceID: entry.sourceID, usingWhisk: entry.usingWhisk)
     }
 
-    func publish(_ entries: [Entry], directories: [String], batch: StagedBatch?, beforeLaunch: @escaping @Sendable () throws -> Void) async throws {
+    func publish(_ entries: [Entry], directories: [String], batch: StagedBatch?, meter: ScanMeter? = nil,
+                 beforeLaunch: @escaping @Sendable () throws -> Void) async throws {
         var input = [String(directories.count)] + directories + entries.flatMap(\.record)
         var program = Self.publish
         if let batch {
             input = [batch.token, batch.seal, batch.named ? "named" : "numbered", String(batch.names.count)] + batch.names + input
             program = Self.treeChecks + "\n" + Self.publishTrees + "\n" + program
         }
-        let result = try await command(target, program, input, beforeLaunch: beforeLaunch).run()
+        if meter != nil { program = "$progress = true\n$items = $bytes = $files = 0\n" + program }
+        let result = try await command(target, program, input, beforeLaunch: beforeLaunch).captured(meter: meter)
         _ = try result.treeOutput(at: target, numberedRoots: batch?.named == false ? batch?.names : nil)
     }
 
@@ -260,7 +265,7 @@ struct ParallelStage: Sendable {
         }.value
     }
 
-    private static let common = #"""
+    static let common = #"""
     STDIN.binmode
     expected, root, *fields = STDIN.read.split("\0")
     def identity(s)
@@ -425,5 +430,21 @@ struct ParallelStage: Sendable {
 extension ParallelStage {
     init(preview: SyncPreview, journal: URL, isSnapshot: Bool = false) {
         self.init(plan: preview.plan, folders: preview.folders, journal: journal, isSnapshot: isSnapshot)
+    }
+}
+
+/// Compile a disjoint partition of a single immutable review. The rsync
+/// writer gets the complement of *published* names, never speculative jobs.
+struct TransferQueues {
+    let trees: [WhiskTree]
+    let covered: Set<String>
+    let individual: [FileChange]
+
+    init(_ preview: SyncPreview, minimum: Int64, whisk: Bool) {
+        let groups = whisk && preview.accelerationBlocker == nil ? WhiskTree.candidates(preview.changes) : []
+        trees = groups
+        let owned = Set(groups.lazy.flatMap { $0.members.lazy.map(\.name) })
+        covered = owned
+        individual = preview.parallelCandidates(minimum: minimum).filter { !owned.contains($0.name) }
     }
 }

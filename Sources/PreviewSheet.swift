@@ -144,7 +144,7 @@ struct PreviewSheet: View {
             }
             return "\(effects.joined(separator: " and ")) in \(plan.destination.folderName). These changes bypass the Trash."
         }
-        if plan.isUndo { return "Restore saved items from the last verified sync." }
+        if plan.isUndo { return "Restore saved items from the last successful sync." }
         if count == 0 { return "No changes needed unless you delete extra items." }
         return "Other items stay in \(plan.destination.folderName)."
     }

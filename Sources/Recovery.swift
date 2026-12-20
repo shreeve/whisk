@@ -55,6 +55,7 @@ struct RecoveryPoint: Codable, Equatable, Sendable {
     let paths: RecoveryPaths
     let savedVersions: Data
     var syncedVersions: Data?
+    var copiedTrees: CopiedTrees?
 
     var folder: String { Self.folder(created: created, id: id) }
 
@@ -104,9 +105,18 @@ struct RecoveryStore: Sendable {
         }
     }
 
-    func preview(_ plan: SyncPlan, optionalDeletions: Bool = false) async throws -> SyncPreview {
+    func preview(_ plan: SyncPlan, optionalDeletions: Bool = false, progress: ScanProgress.Report? = nil) async throws -> SyncPreview {
         try checkPlacement(plan)
-        return try await plan.preview(optionalDeletions: optionalDeletions)
+        let index = await ComparisonIndex.prepare(plan, store: self)
+        try Task.checkCancellation()
+        let filters = index?.pruning ?? []
+        let meter = progress.map { ScanMeter(filters.isEmpty ? "Comparing files" : "Comparing changed folders", report: $0) }
+        let result = try await plan.preview(optionalDeletions: optionalDeletions, meter: meter, pruning: filters, index: index)
+        // No destructive plan is ever authorized by the cache.
+        if !filters.isEmpty && result.hasDestructiveChanges {
+            return try await plan.preview(optionalDeletions: optionalDeletions, meter: meter)
+        }
+        return result
     }
 
     /// Do not create a backup inside either tree being synchronized. An exact
@@ -151,9 +161,9 @@ struct RecoveryStore: Sendable {
         }
         let lock = try lockForTransfer(preview.plan)
         if let original {
+            let expanded = try await verifyUndo(original, at: preview.plan.destination)
             guard preview.plan.source == archive(original),
-                  preview.plan.scope == .recovery(original.paths.all) else { throw Self.invalid }
-            try await verifyUndo(original, at: preview.plan.destination)
+                  preview.plan.scope == .recovery(expanded.all) else { throw Self.invalid }
         }
         let point = try await capture(preview.plan, folders: preview.folders, paths: preview.paths, preview: preview)
         return PreparedSync(store: self, lock: lock, preview: preview, saved: point, undo: original)
@@ -277,6 +287,12 @@ struct RecoveryStore: Sendable {
             try withExtendedLifetime(lock) { try store.begin(undoing: undo) }
         }
 
+        func validateForStaging() async throws {
+            guard undo == nil else { throw RecoveryStore.invalid }
+            try await store.verifyArchive(saved)
+            try await preview.validateApprovedPaths()
+        }
+
         func verifiedCommand(excluding staged: Set<String> = []) async throws -> Command {
             if let undo { try await store.verifyUndo(undo, at: preview.plan.destination) }
             try await store.verifyArchive(saved)
@@ -288,16 +304,19 @@ struct RecoveryStore: Sendable {
 
         /// Only publish Undo when rsync succeeded and the comparison is clean.
         /// A failure here never discards the user's dated recovery files.
-        func finish() async throws {
+        func finish(deep: Bool = true, progress: ScanProgress.Report? = nil) async throws {
             defer { withExtendedLifetime(lock) {} }
             let target = preview.plan.destination
             let stamp = try await store.fingerprint(saved.paths.after, at: target)
-            // Verify the affected bytes even for a quick-comparison sync.
+            // Undo and explicit deep checks always verify content. A regular
+            // completion checks metadata and stability without a content reread.
             // Unselected siblings can legitimately differ. A selection also
             // leaves the parent metadata out of its contract.
             let check = try SyncPlan(from: preview.plan.source, to: target, mode: .mirror,
-                                     scope: .recovery(saved.paths.all), checksum: true, sparseFiles: preview.plan.sparseFiles)
-            let remaining = try await check.preview()
+                                     scope: .recovery(saved.paths.all), checksum: deep || undo != nil, sparseFiles: preview.plan.sparseFiles)
+            let remaining = try await check.preview(meter: progress.map {
+                ScanMeter(check.checksum ? "Comparing checksums" : "Checking metadata", total: saved.paths.after.count, report: $0)
+            })
             guard remaining.folders == preview.folders,
                   remaining.changes.allSatisfy({ !saved.paths.rootChanged && $0.name == "." }),
                   try await store.fingerprint(saved.paths.after, at: target) == stamp else {
@@ -347,22 +366,23 @@ struct RecoveryStore: Sendable {
     func undoPreview(using connections: [RemoteHost], sparseFiles: Bool = true) async throws -> (RecoveryPoint, SyncPreview) {
         let point = try lastSync()
         let target = try point.target(using: connections)
+        let paths = try await verifyUndo(point, at: target)
         let plan = try SyncPlan(from: archive(point), to: target, mode: .mirror,
-                                scope: .recovery(point.paths.all), checksum: true, sparseFiles: sparseFiles)
+                                scope: .recovery(paths.all), checksum: true, sparseFiles: sparseFiles)
         try checkPlacement(plan)
-        try await verifyUndo(point, at: target)
         let preview = try await plan.preview()
         // A deleted path might have reappeared, even with identical contents.
         // Never replace a new occupant, or delete anything outside this sync.
         let additions = Set(preview.changes.filter { $0.kind == .add }.map(\.name))
         let deletions = Set(preview.changes.filter { $0.kind == .delete }.map(\.name))
-        guard additions == point.paths.removed, deletions == point.paths.added,
+        guard additions == paths.removed, deletions == paths.added,
               try preview.folders.id(for: target, source: false) == point.directoryID
         else { throw Self.changed }
         return (point, preview)
     }
 
-    private func verifyUndo(_ point: RecoveryPoint, at target: SyncEndpoint) async throws {
+    @discardableResult
+    private func verifyUndo(_ point: RecoveryPoint, at target: SyncEndpoint) async throws -> RecoveryPaths {
         try requireLatest(point)
         try await verifyArchive(point)
         let names = point.paths.after
@@ -370,6 +390,10 @@ struct RecoveryStore: Sendable {
               try await target.directoryID() == point.directoryID,
               try await fingerprint(names, at: target) == point.syncedVersions
         else { throw Self.changed }
+        guard let trees = point.copiedTrees else { return point.paths }
+        guard Set(trees.roots).isSubset(of: point.paths.added) else { throw Self.invalid }
+        let descendants = try await trees.expand(at: target, expected: point.directoryID)
+        return RecoveryPaths(additions: descendants, alongside: point.paths)
     }
 
     /// Hash stat records instead of retaining a second copy of a large manifest.
