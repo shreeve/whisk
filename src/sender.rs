@@ -6,7 +6,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::thread;
@@ -348,6 +348,9 @@ fn entry(source: &Source, w: &mut Producer, p: &Path, nanos: bool) -> io::Result
             return w.send(Piece::Skipped);
         }
         header(w, p, &m, b'2', Some(&target), nanos)
+    } else if m.file_type().is_fifo() && source.filters.is_some() && p != source.member {
+        // A pipe has no stored payload. Never open it or count it in the receipt.
+        w.send(Piece::Skipped)
     } else if !m.is_file() {
         Err(error("unsupported special file (socket, FIFO or device)"))
     } else if m.nlink() > 1 {

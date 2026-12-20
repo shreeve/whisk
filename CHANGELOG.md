@@ -2,6 +2,11 @@
 
 Dates use Mountain Time.
 
+## 0.2.2 · December 19, 2026
+
+- Directory copies skip named pipes (FIFOs) without opening them or interrupting the transfer.
+- Whisk refreshes private 0.2.0 and 0.2.1 helpers on matching systems. Update Whisk on both Macs if you use Homebrew or manage the helper yourself.
+
 ## 0.2.1 · December 17, 2026
 
 - Fixed an archive header error that caused transfers of files 8 GiB or larger to fail and PairSync to fall back to rsync.

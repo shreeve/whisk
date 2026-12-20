@@ -5,9 +5,13 @@ dir="$HOME/.local/bin"
 bin="$dir/whisk"
 if [ -L "$bin" ] || [ -e "$bin" ]; then
     if [ -x "$bin" ] && [ "$("$bin" --whisk-protocol </dev/null 2>/dev/null)" = WHISK-7 ]; then
-        # The 0.2.0 sender emits unreadable headers for files >= 8 GiB.
+        # Protocol 7 includes senders that abort on named pipes.
         # Only refresh private installs on matching machines. Keep managed links.
-        if [ -L "$bin" ] || [ "$("$bin" --version </dev/null 2>/dev/null || :)" != "whisk 0.2.0" ] ||
+        case "$("$bin" --version </dev/null 2>/dev/null || :)" in
+            "whisk 0.2.0"|"whisk 0.2.1") ;;
+            *) exec "$bin" --whisk-peer ;;
+        esac
+        if [ -L "$bin" ] ||
            [ "$(uname -sm)" != "${1:-}" ] || [ -z "$(find "$bin" -type f -perm 0700 -print)" ]; then
             exec "$bin" --whisk-peer
         fi

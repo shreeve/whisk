@@ -172,6 +172,27 @@ fn unsupported_operands_never_create_local_lookalikes() {
 }
 
 #[test]
+fn directory_copy_omits_named_pipes_without_warning() {
+    let tmp = tempdir().unwrap();
+    let p = tmp.path();
+    fs::create_dir_all(p.join("src/nested")).unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(p.join("src/nested/pipe"))
+        .status()
+        .unwrap()
+        .success());
+    fs::write(p.join("src/data"), b"payload").unwrap();
+    symlink("pipe", p.join("src/nested/link")).unwrap();
+    assert!(cli(p, &["-q", "src", "out"], true).is_empty());
+    assert!(fs::symlink_metadata(p.join("out/nested/pipe")).is_err());
+    assert_eq!(
+        fs::read_link(p.join("out/nested/link")).unwrap(),
+        Path::new("pipe")
+    );
+    assert_eq!(fs::read(p.join("out/data")).unwrap(), b"payload");
+}
+
+#[test]
 fn sender_failures_leave_nothing_visible() {
     // Unix socket paths have a small platform-specific length limit.
     let tmp = tempfile::tempdir_in("/tmp").unwrap();

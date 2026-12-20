@@ -2,6 +2,7 @@
 """Test release Whisk against a temporary loopback sshd, including failure paths."""
 import filecmp
 import os
+import socket
 from pathlib import Path
 import tempfile
 import time
@@ -130,11 +131,13 @@ def check(root):
         (links / 'sub/.rip/generated').write_bytes(b'hidden')
         os.link(fixture / 'file', links / 'z')
         (base / 'pipe').mkdir()
-        os.mkfifo(base / 'pipe/fifo')
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(str(base / 'pipe/socket'))
+        os.mkfifo(links / 'fifo')
     for mode, width in [('ssh', 1), ('ssh', 4), ('direct', 'auto')]:
         for src, dst in [('pipe', '127.0.0.1:nope'), ('127.0.0.1:pipe', 'nope')]:
             log = run(root, src, dst, width, ok=False, transport=mode)
-            assert 'special file' in log and 'fifo' in log, log
+            assert 'special file' in log and 'socket' in log, log
             assert not (home / 'nope').exists() and not (root / 'nope').exists()
             clean(root)
         for keep in (False, True):
@@ -143,6 +146,7 @@ def check(root):
             for src, dst, output in [('links', '127.0.0.1:' + name, home / name),
                                      ('127.0.0.1:links', name, root / name)]:
                 log = run(root, src, dst, width, transport=mode, options=opts)
+                assert 'fifo' not in log and not (output / 'fifo').exists()
                 assert log.count('skipping unsafe symlink') == (0 if keep else 2), log
                 assert filecmp.cmp(fixture / 'file', output / 'z', shallow=False)
                 assert os.readlink(output / 'sub/safe') == '../z'
@@ -190,11 +194,12 @@ def check(root):
     run(root, 'loop:empty', 'linked')
     assert helper.is_symlink() and helper.samefile(old)
     helper.unlink()
-    helper.write_bytes(old.read_bytes())
-    helper.chmod(0o700)
-    run(root, 'loop:empty', 'refreshed')
-    assert filecmp.cmp(BIN, helper, shallow=False)
-    helper.unlink()
+    for version in ('0.2.0', '0.2.1'):
+        helper.write_text(old.read_text().replace('0.2.0', version))
+        helper.chmod(0o700)
+        run(root, 'loop:empty', 'refreshed-' + version)
+        assert filecmp.cmp(BIN, helper, shallow=False)
+        helper.unlink()
     run(root, 'loop:empty', 'fresh')
     assert filecmp.cmp(BIN, helper, shallow=False)
     (root / 'known').write_text('')

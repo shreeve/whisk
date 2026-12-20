@@ -84,7 +84,7 @@ Run `whisk --json SOURCE... DESTINATION` for one JSON object per line on stdout.
 
 Whisk includes hidden files and empty directories. It preserves regular file contents, hard links within the tree, safe relative symlinks, ordinary permission bits, and modification times to the precision of the destination filesystem. Select a regular file or a real directory as the source. The source should stay still during the copy.
 
-Whisk warns and skips absolute symlinks and relative links that could escape the tree. Use `--unsafe-links` only for a trusted source to preserve those targets verbatim. Whisk never follows them during the copy. Opening a preserved link later can take you outside the destination.
+Directory copies silently omit named pipes (FIFOs). Whisk warns and skips absolute symlinks and relative links that could escape the tree. Use `--unsafe-links` only for a trusted source to preserve those targets verbatim. Whisk never follows them during the copy. Opening a preserved link later can take you outside the destination.
 
 To copy selected siblings in a single stream, pass exact top-level names on standard input with `--files-from0`. Each name must end in a NUL byte. This option takes a single source directory. An empty list, a duplicate, a slash, or a missing name stops the copy. Only selected directories are traversed. The same syntax works for a pull.
 
