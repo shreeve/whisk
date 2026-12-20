@@ -147,6 +147,34 @@ final class TransferTests: XCTestCase {
     }
 
     @MainActor
+    func testSpecialFileReceiptAndBrokenLink() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let model = TransferModel()
+        let binary = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("target/release/whisk")
+        model.request.source.path = "/dev/null"
+        model.request.destination.path = root.appendingPathComponent("copy").path
+        XCTAssertNil(model.request.localIssue)
+        model.start(binary: binary)
+        for _ in 0..<500 where model.running { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(model.success, model.status)
+        XCTAssertEqual(model.skippedCount, 1)
+        XCTAssertTrue(model.log.contains("character device") && model.log.contains("/dev/null"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: model.request.destination.path))
+        model.request.source.path = root.appendingPathComponent("broken").path
+        try FileManager.default.createSymbolicLink(atPath: model.request.source.path, withDestinationPath: "../missing")
+        XCTAssertNil(model.request.localIssue)
+        model.start(binary: binary)
+        for _ in 0..<500 where model.running { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(model.success, model.status)
+        XCTAssertEqual(model.skippedCount, 0)
+        XCTAssertTrue(model.log.isEmpty)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: model.request.destination.path), "../missing")
+    }
+
+    @MainActor
     func testBundledCommand() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)

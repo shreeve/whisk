@@ -71,7 +71,7 @@ fn run() -> io::Result<()> {
         filters: None,
     };
     let start = Instant::now();
-    let Sent { bytes, entries } = Encoder { jobs, batch, nanos }.send(&source, out)?;
+    let Sent { bytes, entries, .. } = Encoder { jobs, batch, nanos }.send(&source, out)?;
     let elapsed = start.elapsed().as_secs_f64();
     eprintln!("ptar: {jobs} workers, {entries} entries, {} bytes, {elapsed:.3} s, {:.1} MB/s, {:.0} entries/s",
               bytes,(bytes) as f64/1e6/elapsed,entries as f64/elapsed);

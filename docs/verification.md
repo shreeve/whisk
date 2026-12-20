@@ -1,6 +1,6 @@
 # Verify a local copy
 
-Whisk checks the sender and receiver results, archive structure, entry count, and stream byte count. A successful exit means the staged copy was published. It does not include a separate content comparison or a durable media flush. Keep the source until you verify the copy.
+Whisk checks the sender and receiver results, archive structure, entry count, and stream byte count. A successful exit can include skipped entries. A standalone special file or a batch consisting entirely of special files produces no destination. Confirm the final counts and inspect any reported skips. It does not include a separate content comparison or a durable media flush. Keep the source until you verify the copy.
 
 For two directories, use checksum dry runs in both directions while the source is stable. Both commands must succeed with no itemized changes. Keep the trailing slashes and the `-n` dry-run option.
 
@@ -9,9 +9,9 @@ rsync -rlHnci photos/ backup/photos/
 rsync -rlHnci backup/photos/ photos/
 ```
 
-For a single file, use `cmp original copy`. Check metadata and hard-link groups separately. Whisk copies ordinary permission bits and modification times, including fractional seconds. It leaves ownership to the destination account and drops setuid, setgid, and sticky bits. The archive limits below also apply to local copies.
+For a single file, use `cmp original copy`. Check metadata and hard-link groups separately. Whisk copies ordinary permission bits and modification times, including fractional seconds. It leaves ownership to the destination account and drops setuid, setgid, and sticky bits. The metadata and encoding limits below apply to local and remote copies.
 
-Whisk warns and skips absolute link targets and relative symlinks that climb outside the tree. Parent components must precede ordinary path components in a link target. A link like `../photo` in a subdirectory is allowed. A link like `sub/../photo` is skipped because an intermediate link could change the meaning of `..`. For a trusted tree, `--unsafe-links` preserves such links verbatim. Check skipped links and deliberate exclusions separately when comparing the source and destination.
+Compare symbolic link text with `readlink`, including absolute links and links with missing targets. A preserved link can point outside the copy. Check the skip report for named pipes, Unix sockets, character devices, and block devices. Verify that no destination objects were created for those entries. Check deliberate exclusions separately.
 
 Ordinary errors discard staging. A crash or forced termination can leave a private `.whisk-*` directory beside the target. Check that no transfer is using it before cleanup. If the process stopped during publication, inspect the target before retrying.
 
@@ -19,7 +19,7 @@ Ordinary errors discard staging. A crash or forced termination can leave a priva
 
 Run `python3 -B scripts/check-ssh.py` after building the release binary. The [test server](../scripts/ssh_fixture.py) uses temporary host and client keys, a pinned host key, a high loopback port, and a forced command that confines helper installation and relative test paths to its temporary home. It requires no changes to the system SSH service.
 
-The [integration suite](../scripts/check-ssh.py) checks installation in both directions, helper reuse, upgrades, alias resolution, host-key rejection, file and directory contents, links, metadata, unusual names, conflict handling, invalid members and fallback under a session limit. Rust protocol tests inject short reads, truncated channels and count mismatches. The [benchmark matrix](benchmarks.md#ssh-performance) covers compression, latency, channel counts and a bandwidth limit.
+The [integration suite](../scripts/check-ssh.py) checks installation in both directions, helper reuse, isolated pinned PairSync helpers, upgrades, alias resolution, host-key rejection, file and directory contents, links, metadata, unusual names, conflict handling, invalid members and fallback under a session limit. Rust protocol tests inject short reads, truncated channels and count mismatches. The [benchmark matrix](benchmarks.md#ssh-performance) covers compression, latency, channel counts and a bandwidth limit.
 
 The same suite forces direct TLS on loopback and checks the selected transport. Rust tests reject a substituted certificate, an unexpected IP address, a mismatched session binding, and a complete archive missing TLS closure. Check `-v` for the transport and validate the network interface separately on hardware.
 
@@ -27,9 +27,9 @@ If a push loses its final acknowledgment, inspect the requested target before re
 
 ## Check progress and Thunderbolt routing
 
-After a release build, run `python3 -B scripts/check-json.py` for JSON output, pinned file identities, missing control sockets, cancellation and conflicts on disposable fixtures.
+After a release build, run `python3 -B scripts/check-json.py` for JSON output, special-file skip events, pinned file identities, missing control sockets, cancellation and conflicts on disposable fixtures.
 
-With a trusted Mac connected by Thunderbolt and configured for SSH, run `python3 -B scripts/check-bridge.py HOSTNAME`. This sends and returns a 1 GiB test file five times. It checks SHA-256 and interface counters independently, and tests the small file threshold and forced SSH. Temporary paths are removed on exit. The normal remote helper installation applies.
+With a trusted Mac connected by Thunderbolt and configured for SSH, run `python3 -B scripts/check-bridge.py HOSTNAME`. This sends and returns a 1 GiB test file five times. It checks SHA-256 and interface counters independently, and tests the small file threshold and forced SSH. Temporary paths are removed on exit. The standalone test can install or replace a private remote helper. Use a test account that permits this.
 
 On macOS run `swift test --package-path macos -c release` to test the transfer model. Set `WHISK_TEST_PEER=HOSTNAME` for its additional push and pull test over the cable.
 
@@ -76,4 +76,4 @@ Keep `-n` for both dry runs. The reverse pass detects extra entries. A successfu
 
 `ptar` handles regular files, directories, symlinks, and regular-file hard links. It records modes, numeric IDs, and whole-second modification times. Use `--nanos` for fractional times. Restoring ownership may require privileges.
 
-Extended attributes, Finder tags, resource forks, ACLs, and file flags are omitted. Sparse files expand. Special files and non-UTF-8 paths or link targets cause errors. The reader checks for common changes to open files but cannot provide a consistent filesystem snapshot.
+Extended attributes, Finder tags, resource forks, ACLs, and file flags are omitted. Sparse files expand. Non-UTF-8 archive member names or link targets cause errors. The standalone `ptar` example rejects special files. The Whisk CLI skips and reports them. The reader checks for common changes to open files but cannot provide a consistent filesystem snapshot.

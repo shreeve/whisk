@@ -10,13 +10,13 @@ Run `./scripts/release-macos.sh --preview 3` with a Developer ID Application ide
 
 Use an Apple silicon Mac with Xcode, Rust, CMake and GitHub CLI. The login keychain must contain a Developer ID Application signing identity, a notarytool profile and the Sparkle EdDSA signing key matching the public key in `macos/Info.plist`. Set `SIGN` if multiple Developer ID identities are available. The profile defaults to `notary-tool` and can be selected with `NOTARY_PROFILE`. Keep private keys and credentials in the keychain.
 
-1. Choose a higher semantic version in `Cargo.toml`, update the lockfile and add `macos/notes/<version>.md`. The packaging script derives both bundle versions from Cargo.
-2. Run `cargo test --locked`, `./scripts/check.zsh` and `python3 -B scripts/check-ssh.py`. Commit the tested release on main and confirm the target commit.
+1. Choose a higher semantic version in `Cargo.toml`, update the lockfile, and add `macos/notes/<version>.md`. Check the changelog, README, handoff, and site against the release. Coordinate any protocol change with the PairSync build and its bundled helper. The packaging script derives both bundle versions from Cargo.
+2. Run the [full verification sequence](../HANDOFF.md#run-the-checks), including Swift and JSON integration tests. Confirm the version and protocol probes. Commit the tested release on main and confirm the target commit.
 3. Run `./scripts/release-macos.sh`. It builds the CLI and updater, signs nested components, submits the bundle to Apple, staples the ticket, checks Gatekeeper and verifies the Sparkle signature on the versioned archive. Use the printed release directory for the next step.
 
 ## Publish
 
-For the following commands, set `out` to the printed release directory. Confirm the version is unused and the release commit matches the built source. Keep the versioned archive immutable.
+Publishing requires explicit release approval. A push to main alone leaves Homebrew and Sparkle unchanged. For the following commands, set `out` to the printed release directory. Confirm the version is unused and the release commit matches the built source. Keep the versioned archive immutable.
 
 ```sh
 version=$(plutil -extract CFBundleVersion raw "$out/Whisk.app/Contents/Info.plist")

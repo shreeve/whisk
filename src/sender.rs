@@ -76,6 +76,7 @@ pub struct Encoder {
 
 #[derive(Debug)]
 pub struct Sent {
+    pub skipped: Vec<crate::Skipped>,
     pub entries: u64,
     pub bytes: u64,
 }
@@ -233,7 +234,7 @@ fn identity(m: &Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
 fn regular(w: &mut impl Sink, disk: &Path, p: &Path, m: &Metadata, nanos: bool) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .read(true)
-        .custom_flags(NOFOLLOW)
+        .custom_flags(NOFOLLOW | rustix::fs::OFlags::NONBLOCK.bits() as i32)
         .open(disk)?;
     if identity(&file.metadata()?) != identity(m) {
         return Err(error("changed before read"));
@@ -260,7 +261,7 @@ struct Slot {
 enum Piece {
     Data(Slot),
     Link(PathBuf, Metadata),
-    Skipped,
+    Skipped(crate::Skipped),
     EndBatch,
     Done,
     Failed(io::Error),
@@ -341,18 +342,26 @@ fn entry(source: &Source, w: &mut Producer, p: &Path, nanos: bool) -> io::Result
         header(w, p, &m, b'5', None, nanos)
     } else if m.is_symlink() {
         let target = fs::read_link(&disk)?;
-        if source.filters.is_some_and(|f| {
-            !f.unsafe_links && crate::receiver::check_link(f.link_path(p), &target).is_err()
-        }) {
-            eprintln!("whisk: skipping unsafe symlink {disk:?} -> {target:?}");
-            return w.send(Piece::Skipped);
-        }
         header(w, p, &m, b'2', Some(&target), nanos)
-    } else if m.file_type().is_fifo() && source.filters.is_some() && p != source.member {
-        // A pipe has no stored payload. Never open it or count it in the receipt.
-        w.send(Piece::Skipped)
     } else if !m.is_file() {
-        Err(error("unsupported special file (socket, FIFO or device)"))
+        let t = m.file_type();
+        let tag = if t.is_fifo() {
+            b'6'
+        } else if t.is_socket() {
+            b'Q'
+        } else if t.is_char_device() {
+            b'3'
+        } else if t.is_block_device() {
+            b'4'
+        } else {
+            return Err(error("unknown file type"));
+        };
+        // The standalone tar generator has no peer to interpret these records.
+        if source.filters.is_none() {
+            return Err(error("unsupported special file"));
+        }
+        header(w, p, &m, tag, None, nanos)?;
+        w.send(Piece::Skipped(crate::Skipped::from_header(p, tag).unwrap()))
     } else if m.nlink() > 1 {
         w.flush()?;
         w.send(Piece::Link(p.to_owned(), m))
@@ -391,9 +400,9 @@ fn merge(
     out: &mut impl Write,
     mut lanes: Vec<Lane>,
     nanos: bool,
-) -> io::Result<(u64, u64)> {
+) -> io::Result<(u64, Vec<crate::Skipped>)> {
     let tracking = source.filters.and_then(|f| f.sending.as_ref());
-    let mut skipped = 0;
+    let mut skipped = Vec::new();
     let mut w = BufWriter::with_capacity(MIB, out);
     let mut links = HashMap::<(u64, u64), PathBuf>::new();
 
@@ -441,7 +450,7 @@ fn merge(
                 }
                 bytes += counted.1;
             }
-            Piece::Skipped => skipped += 1,
+            Piece::Skipped(item) => skipped.push(item),
             Piece::EndBatch => i += 1,
             Piece::Done => {
                 lanes.remove(i);
@@ -607,7 +616,8 @@ impl Encoder {
             out.write_all(&[0u8; 1024])?;
             out.flush()?;
             Ok(Sent {
-                entries: entries - skipped,
+                entries,
+                skipped,
                 bytes: bytes + 1024,
             })
         })

@@ -48,20 +48,21 @@ fn bootstrap(session: &mut Session) -> io::Result<()> {
         }
         hello = line(session)?;
     }
-    if hello != "WHISK-7\n" {
+    if hello != "WHISK-8\n" {
         return Err(io::Error::other(
-            "SSH setup failed: expected WHISK-7 (check SSH access and remote shell output)",
+            "SSH setup failed: expected WHISK-8 (check SSH access and remote shell output)",
         ));
     }
     Ok(())
 }
 
 fn large(source: &Path) -> io::Result<bool> {
-    let meta = fs::metadata(source)?;
+    let meta = fs::symlink_metadata(source)?;
     Ok(meta.is_dir() || meta.len() >= 8 * MIB as u64)
 }
 
 fn report(
+    skipped: Vec<Skipped>,
     target: PathBuf,
     entries: u64,
     bytes: u64,
@@ -69,6 +70,7 @@ fn report(
     transport: Transport,
 ) -> Report {
     Report {
+        skipped,
         target,
         entries,
         bytes,
@@ -165,9 +167,7 @@ fn transfer(
         u8::from(multi),
         u8::from(requested.is_some()),
         mode as u8,
-        u8::from(plan.filters.unsafe_links)
-            | (u8::from(!push && plan.filters.expected_file.is_some()) << 1)
-            | (u8::from(batch) << 2),
+        (u8::from(!push && plan.filters.expected_file.is_some()) << 1) | (u8::from(batch) << 2),
     ])?;
     if batch {
         // The receiver only needs basenames. Only a remote sender needs full paths.
@@ -277,7 +277,14 @@ fn transfer(
         } else {
             dst.clone()
         };
-        Ok(report(target, sent.entries, bytes, sent.bytes, transport))
+        Ok(report(
+            sent.skipped,
+            target,
+            sent.entries,
+            bytes,
+            sent.bytes,
+            transport,
+        ))
     } else {
         let target = Destination::new(dst, name.as_os_str(), &plan.filters)?;
         let stage = target.staging()?;
@@ -292,6 +299,7 @@ fn transfer(
         ssh.finish()?;
         target.commit(stage.path(), &received)?;
         Ok(report(
+            received.skipped,
             target.path,
             received.entries,
             received.bytes,
@@ -304,7 +312,7 @@ fn transfer(
 pub fn helper(mode: &OsStr) -> io::Result<()> {
     match mode.to_str() {
         Some("--whisk-protocol") => {
-            println!("WHISK-7");
+            println!("WHISK-8");
             Ok(())
         }
         Some("--whisk-peer") => peer(io::stdin().lock(), io::stdout().lock()),
@@ -341,16 +349,13 @@ fn ready(
 }
 
 fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
-    out.write_all(b"WHISK-7\n")?;
+    out.write_all(b"WHISK-8\n")?;
     out.flush()?;
     let [push, multi, force, transport, options] = wire::read(&mut input)?;
-    if options > 7 || (options & 2 != 0 && (push == 1 || options & 4 != 0)) {
+    if options & !6 != 0 || (options & 2 != 0 && (push == 1 || options & 4 != 0)) {
         return Err(io::Error::other("invalid copy options"));
     }
-    let mut filters = Filters {
-        unsafe_links: options & 1 != 0,
-        ..Default::default()
-    };
+    let mut filters = Filters::default();
     if options & 4 != 0 {
         let mut remaining = 16 * MIB;
         loop {

@@ -8,6 +8,8 @@ struct TransferEvent: Decodable {
     var transport: String?
     var message: String?
     var target: String?
+    var kind: String?
+    var path: String?
 }
 
 @MainActor
@@ -22,6 +24,7 @@ final class TransferModel: ObservableObject {
             }
         }
     }
+    @Published private(set) var skippedCount = 0
     private var route = ""
     @Published private(set) var running = false
     @Published private(set) var stopping = false
@@ -50,6 +53,7 @@ final class TransferModel: ObservableObject {
         child.standardOutput = out
         child.standardError = err
         log = ""
+        skippedCount = 0
         failure = nil
         route = ""
         completion = nil
@@ -69,19 +73,26 @@ final class TransferModel: ObservableObject {
                 try child.run()
                 if stopping { child.terminate() }
                 async let diagnostics = Self.drain(err.fileHandleForReading)
+                var skipped = [String]()
                 for try await line in out.fileHandleForReading.bytes.lines {
                     if let event = try? JSONDecoder().decode(TransferEvent.self, from: Data(line.utf8)) {
-                        receive(event)
+                        if event.event == "skipped", let kind = event.kind, let path = event.path {
+                            skipped.append("Skipped \(kind)  ·  \(path.debugDescription)")
+                        } else {
+                            receive(event)
+                        }
                     }
                 }
                 var code: Int32?
                 for await result in exits { code = result }
-                log = await diagnostics
+                skippedCount = skipped.count
+                log = (await diagnostics) + skipped.joined(separator: "\n")
                 if code == 0, let final = completion {
                     success = true
                     let count = final.entries ?? 0
                     let target = request.destination.remote ? request.target : (final.target ?? request.target)
                     status = "Copied \(count) \(count == 1 ? "item" : "items") to \(target)"
+                    if count == 0 && !skipped.isEmpty { status = "No items copied" }
                     progress = route + "   ·   " + Self.metrics(final)
                 } else {
                     status = failure ?? log.split(separator: "\n").last.map(String.init) ?? (stopping ? "Stopped" : "Copy failed")

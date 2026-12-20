@@ -139,7 +139,7 @@ fn reject_conflicts_including_dangling_links_and_aliases() {
     ] {
         cli(p, &["tree", dst], false);
     }
-    for src in ["alias", "alias/", "existing/", "missing"] {
+    for src in ["alias/", "existing/", "missing"] {
         cli(p, &[src, "out"], false);
     }
     assert_eq!(fs::read(p.join("existing")).unwrap(), b"keep");
@@ -172,7 +172,7 @@ fn unsupported_operands_never_create_local_lookalikes() {
 }
 
 #[test]
-fn directory_copy_omits_named_pipes_without_warning() {
+fn directory_copy_reports_named_pipes() {
     let tmp = tempdir().unwrap();
     let p = tmp.path();
     fs::create_dir_all(p.join("src/nested")).unwrap();
@@ -183,7 +183,7 @@ fn directory_copy_omits_named_pipes_without_warning() {
         .success());
     fs::write(p.join("src/data"), b"payload").unwrap();
     symlink("pipe", p.join("src/nested/link")).unwrap();
-    assert!(cli(p, &["-q", "src", "out"], true).is_empty());
+    assert!(cli(p, &["-q", "src", "out"], true).contains("skipped named pipe \"nested/pipe\""));
     assert!(fs::symlink_metadata(p.join("out/nested/pipe")).is_err());
     assert_eq!(
         fs::read_link(p.join("out/nested/link")).unwrap(),
@@ -193,20 +193,23 @@ fn directory_copy_omits_named_pipes_without_warning() {
 }
 
 #[test]
-fn sender_failures_leave_nothing_visible() {
+fn sockets_are_reported_and_never_created() {
     // Unix socket paths have a small platform-specific length limit.
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let p = tmp.path();
     let src = p.join("src");
     fs::create_dir(&src).unwrap();
     let _socket = UnixListener::bind(src.join("socket")).unwrap();
-    assert!(cli(p, &["src", "out"], false).contains("special file"));
-
-    assert!(!p.join("out").exists());
+    assert!(cli(p, &["src", "out"], true).contains("skipped Unix socket \"socket\""));
+    assert!(p.join("out").is_dir());
+    assert!(!p.join("out/socket").exists());
+    let log = cli(p, &["src/socket", "skipped"], true);
+    assert!(log.contains("skipped Unix socket") && log.contains("0 entries"));
+    assert!(!p.join("skipped").exists());
 }
 
 #[test]
-fn link_policy_skips_with_diagnostics_or_preserves_verbatim() {
+fn preserve_links_without_following_or_warning() {
     let tmp = tempdir().unwrap();
     let p = tmp.path();
     let src = p.join("src");
@@ -223,17 +226,40 @@ fn link_policy_skips_with_diagnostics_or_preserves_verbatim() {
         symlink(target, src.join(i.to_string())).unwrap();
     }
     let log = cli(p, &["src", "out"], true);
-    assert_eq!(log.matches("skipping unsafe symlink").count(), 3);
-    assert!(log.contains("3 entries"));
+    assert!(!log.contains("symlink"));
+    assert!(log.contains("6 entries"));
     assert_eq!(fs::read_link(p.join("out/safe")).unwrap(), Path::new("z"));
-    cli(p, &["--unsafe-links", "src", "all"], true);
     for i in ["0", "1", "2"] {
-        assert!(fs::symlink_metadata(p.join("out").join(i)).is_err());
         assert_eq!(
-            fs::read_link(p.join("all").join(i)).unwrap(),
+            fs::read_link(p.join("out").join(i)).unwrap(),
             fs::read_link(src.join(i)).unwrap()
         );
     }
+    cli(p, &["src/1", "single"], true);
+    assert_eq!(
+        fs::read_link(p.join("single")).unwrap(),
+        Path::new("/absolute")
+    );
+}
+
+#[test]
+fn skip_device_and_special_batch_roots() {
+    let tmp = tempdir().unwrap();
+    let p = tmp.path();
+    let log = cli(p, &["/dev/null", "skipped"], true);
+    assert!(log.contains("skipped character device") && log.contains("0 entries"));
+    assert!(!p.join("skipped").exists());
+    fs::create_dir(p.join("dest")).unwrap();
+    symlink("missing", p.join("broken")).unwrap();
+    fs::write(p.join("data"), "value").unwrap();
+    let log = cli(p, &["/dev/null", "data", "broken", "dest/"], true);
+    assert!(log.contains("skipped character device") && log.contains("2 entries"));
+    assert!(!p.join("dest/null").exists());
+    assert_eq!(
+        fs::read_link(p.join("dest/broken")).unwrap(),
+        Path::new("missing")
+    );
+    assert_eq!(fs::read(p.join("dest/data")).unwrap(), b"value");
 }
 
 #[test]
@@ -407,11 +433,14 @@ fn multiple_sources_preserve_names_links_and_directory_boundaries() {
             &["--exclude", "skip", "--", "two/-file", "one/tree/", dst],
             true,
         );
-        assert!(log.contains("skipping unsafe symlink"));
+        assert!(!log.contains("symlink"));
         let dir = p.join(dst);
         assert!(dir.join("tree/empty").is_dir());
         assert!(dir.join("tree/link").is_symlink());
-        assert!(!dir.join("tree/escape").is_symlink());
+        assert_eq!(
+            fs::read_link(dir.join("tree/escape")).unwrap(),
+            Path::new("../outside")
+        );
         assert!(!dir.join("tree/skip").exists());
         assert!(!dir.join("unselected").exists());
         assert_eq!(fs::read(dir.join("tree/link")).unwrap(), b"hello");
@@ -447,7 +476,13 @@ fn a_batch_never_merges_or_publishes_before_every_source_succeeds() {
     ] {
         cli(p, &args, false);
     }
-    let _socket = UnixListener::bind(p.join("z/socket")).unwrap();
+    use std::os::unix::ffi::OsStringExt;
+    // A non-UTF-8 target cannot be encoded by the sender.
+    symlink(
+        std::ffi::OsString::from_vec(vec![0xff]),
+        p.join("z/invalid"),
+    )
+    .unwrap();
     cli(p, &["a", "z", "new"], false);
     assert!(!p.join("new").exists());
     assert!(!p.join("out/a").exists());

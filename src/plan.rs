@@ -79,7 +79,6 @@ impl FileProgress {
 
 #[derive(Debug, Default)]
 pub struct Filters {
-    pub unsafe_links: bool,
     pub(crate) sending: Option<Mutex<FileProgress>>,
     pub(crate) receiving: Option<Mutex<FileProgress>>,
     pub expected_file: Option<[u64; 3]>,
@@ -90,15 +89,6 @@ pub struct Filters {
 }
 
 impl Filters {
-    // Each selected source is its own symlink boundary.
-    pub(crate) fn link_path<'a>(&self, member: &'a Path) -> &'a Path {
-        if self.roots.is_empty() {
-            member
-        } else {
-            member.strip_prefix(crate::ROOT).unwrap()
-        }
-    }
-
     pub(crate) fn add_root(&mut self, path: PathBuf) -> io::Result<()> {
         let name = path
             .file_name()

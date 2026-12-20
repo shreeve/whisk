@@ -119,7 +119,7 @@ export Home = component
                 a href: "#{REPO}/blob/main/docs/design.md#ssh-authentication-and-setup", 'SSH setup'
             details
               summary 'Which files and attributes come along?'
-              p 'Whisk preserves hidden files, empty folders, internal hard links, safe relative symlinks, ordinary permissions, and modification times. Unsafe links are skipped by default. Use --exclude NAME to omit matching names at any depth. Ownership, ACLs, and extended attributes are outside the copy.'
+              p 'Whisk preserves hidden files, empty folders, internal hard links, ordinary permissions, and modification times. The 0.2.2 release skips unsafe symlinks by default. The 0.3.0 development build preserves link text and reports skipped pipes, sockets, and devices. Use --exclude NAME to omit matching names at any depth. Ownership, ACLs, and extended attributes are outside the copy.'
             details
               summary 'How do I verify a copy?'
               p

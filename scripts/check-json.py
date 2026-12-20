@@ -6,6 +6,7 @@ import subprocess as sp
 import tempfile
 from ssh_fixture import BIN, server
 import os
+import socket
 
 with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
     root = Path(tmp)
@@ -29,6 +30,30 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
             for key in ('bytes', 'elapsed_ms'):
                 values = [e[key] for e in samples]
                 assert values == sorted(values)
+        # Verify machine-readable skip receipts from both endpoints, including
+        # paths that cannot be safely displayed as a raw line of output.
+        for base in (root, root / "remote"):
+            tree = base / "special"
+            tree.mkdir()
+            os.mkfifo(tree / "pipe\nname")
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.bind(str(tree / "socket"))
+            (tree / "broken").symlink_to("../missing")
+            (tree / "data").write_text("ok")
+        for source, dest, output in [
+            ("special", "local", root / "local"),
+            ("special", "127.0.0.1:push", root / "remote/push"),
+            ("127.0.0.1:special", "pull", root / "pull")
+        ]:
+            result = sp.run([BIN, "--json", source, dest], env=env, cwd=root,
+                            capture_output=True, timeout=30, check=True)
+            events = [json.loads(line) for line in result.stdout.splitlines()]
+            assert [(e["kind"], e["path"]) for e in events if e["event"] == "skipped"] == [
+                ("named pipe", "pipe\nname"), ("Unix socket", "socket")], events
+            assert events[-1]["event"] == "complete" and events[-1]["entries"] == 3
+            assert sorted(os.listdir(output)) == ["broken", "data"]
+            assert os.readlink(output / "broken") == "../missing"
+            assert (output / "data").read_text() == "ok"
         run(src, 'a')
         run(src, 'a', ok=False)
         for mode in ['ssh', 'direct']:

@@ -3,6 +3,7 @@
 import filecmp
 import os
 import socket
+import subprocess as sp
 from pathlib import Path
 import tempfile
 import time
@@ -135,27 +136,28 @@ def check(root):
             sock.bind(str(base / 'pipe/socket'))
         os.mkfifo(links / 'fifo')
     for mode, width in [('ssh', 1), ('ssh', 4), ('direct', 'auto')]:
-        for src, dst in [('pipe', '127.0.0.1:nope'), ('127.0.0.1:pipe', 'nope')]:
-            log = run(root, src, dst, width, ok=False, transport=mode)
-            assert 'special file' in log and 'socket' in log, log
-            assert not (home / 'nope').exists() and not (root / 'nope').exists()
+        name = f'sockets-{mode}-{width}'
+        for src, dst, output in [('pipe', '127.0.0.1:' + name, home / name),
+                                 ('127.0.0.1:pipe', name, root / name)]:
+            log = run(root, src, dst, width, transport=mode)
+            assert 'skipped Unix socket "socket"' in log, log
+            assert output.is_dir() and not (output / 'socket').exists()
             clean(root)
         for keep in (False, True):
             name = f'links-{mode}-{width}-{keep}'
-            opts = ('--unsafe-links', '--exclude', '.rip') if keep else ()
+            opts = ('--exclude', '.rip') if keep else ()
             for src, dst, output in [('links', '127.0.0.1:' + name, home / name),
                                      ('127.0.0.1:links', name, root / name)]:
                 log = run(root, src, dst, width, transport=mode, options=opts)
-                assert 'fifo' not in log and not (output / 'fifo').exists()
-                assert log.count('skipping unsafe symlink') == (0 if keep else 2), log
+                assert 'skipped named pipe "fifo"' in log and not (output / 'fifo').exists()
+                assert 'symlink' not in log, log
                 assert filecmp.cmp(fixture / 'file', output / 'z', shallow=False)
                 assert os.readlink(output / 'sub/safe') == '../z'
+                assert os.readlink(output / 'a') == '/outside/whisk-test'
+                assert os.readlink(output / 'b') == '../escape'
                 if keep:
-                    assert os.readlink(output / 'a') == '/outside/whisk-test'
-                    assert os.readlink(output / 'b') == '../escape'
                     assert not (output / 'sub/.rip').exists()
                 else:
-                    assert not (output / 'a').is_symlink() and not (output / 'b').is_symlink()
                     assert (output / 'sub/.rip/generated').read_bytes() == b'hidden'
     print('PASS  diagnostics, cleanup, link policy and exclusions on SSH and TLS push and pull', flush=True)
 
@@ -182,8 +184,28 @@ def check(root):
     executable(helper, 'echo "whisk 0.0.1"\n')
     run(root, 'loop:empty', 'upgrade')
     assert filecmp.cmp(BIN, helper, shallow=False)
+    # A pinned PairSync copy must leave an unrelated standalone command intact.
     helper.unlink()
-    # Protocol 7 also covers the sender with the invalid large-file header.
+    helper.write_text('standalone')
+    version = sp.check_output([BIN, '--version'], text=True).split()[1]
+    peer = home / '.local/lib/pairsync' / version / 'whisk'
+    control = root / 'master'
+    cmd = [root / 'ssh', '-S', control]
+    sp.run([*cmd, '-M', '-Nf', '127.0.0.1'], check=True, timeout=10)
+    try:
+        options = ['--ssh-control', control]
+        run(root, 'local/file', '127.0.0.1:pinned', transport='direct', options=options)
+        assert filecmp.cmp(BIN, peer, shallow=False)
+        stamp = peer.stat().st_ino
+        run(root, '127.0.0.1:pinned', 'returned', transport='direct', options=options)
+        assert filecmp.cmp(fixture / 'file', root / 'returned', shallow=False)
+        assert peer.stat().st_ino == stamp and helper.read_text() == 'standalone'
+    finally:
+        sp.run([*cmd, '-O', 'exit', '127.0.0.1'], check=True, timeout=10)
+    print('PASS  pinned push and pull reuse an isolated PairSync helper', flush=True)
+
+    helper.unlink()
+    # Preserve a managed link. Refresh a private protocol 7 sender.
     old = root / 'managed'
     executable(old, f'''case "$1" in
         --version) echo "whisk 0.2.0";;
@@ -194,8 +216,9 @@ def check(root):
     run(root, 'loop:empty', 'linked')
     assert helper.is_symlink() and helper.samefile(old)
     helper.unlink()
-    for version in ('0.2.0', '0.2.1'):
-        helper.write_text(old.read_text().replace('0.2.0', version))
+    for version in ('0.2.0', '0.2.1', '0.2.2'):
+        helper.write_text(old.read_text().replace('0.2.0', version).replace(
+            'case "$1" in', 'case "$1" in --whisk-protocol) echo WHISK-7;;'))
         helper.chmod(0o700)
         run(root, 'loop:empty', 'refreshed-' + version)
         assert filecmp.cmp(BIN, helper, shallow=False)

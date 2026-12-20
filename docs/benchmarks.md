@@ -136,7 +136,7 @@ The [raw trials](receiver-trials.csv) include the serial baseline, the initial p
 
 ## Local integration check
 
-On Apple silicon running macOS, compare the original binaries from commit `6c0b7e9` with the shared Rust implementation. Both builds used `cargo build --release --locked --bins`. Warm up each command once, then run ten trials per binary, alternating the order of each pair. These are wall-clock medians including process startup, with output sent to the null device. Lower times are better.
+On Apple silicon running macOS, compare the original binaries from commit `6c0b7e9` with the shared Rust implementation. Both historical builds used `cargo build --release --locked --bins`. To build the current examples, use `cargo build --release --locked --examples` and look in `target/release/examples/`. Warm up each command once, then run ten trials per binary, alternating the order of each pair. These are wall-clock medians including process startup, with output sent to the null device. Lower times are better.
 
 | Workload | Original | Shared implementation | Change |
 | --- | ---: | ---: | ---: |
@@ -340,3 +340,24 @@ On December 17, 2026, two Apple silicon Macs tested the PAX size override with a
 | PairSync Copy | 8,589,934,595 | 2.114 s | 4.06 |
 
 The selection test called the transport directly with a sparse, mostly zero-filled fixture containing markers at the start, the 8 GiB boundary, and the end. SHA-256 matched on both Macs outside the timer. The Copy test used a dense file of repeated bytes plus a three-byte tail. Its timer ran through staging acknowledgment. Verification, publication, and Undo preparation brought the total to 4.125 s. Whisk carried the payload without fallback.
+
+## Experimental compression and sparse writes
+
+On December 17, 2026, two Apple silicon Macs connected by a 40 Gb/s Thunderbolt Bridge ran a disposable prototype based on `940547e`. The [140 trials](compression-trials.csv) passed independent SHA-256 comparisons over 463.75 GiB of logical data. The prototype used a private helper protocol. Production Whisk sends the uncompressed archive over TLS. OpenSSH compression only affects traffic carried by SSH.
+
+The fastest single push reached **6.885 GB/s** with Zstd fast 5 on four files totaling 4 GiB. Each repeated a 1 MiB sample containing 128 KiB of random bytes and 896 KiB of zeros. The framed stream was 539,359,827 bytes. The fastest pull reached **5.496 GB/s** on a separate long-zero-run trial. These are effective file rates. Neither direction demonstrated a sustained 6 GB/s median. The local disk was about 98% full and other builds were running.
+
+For confirmation, each data region contained fresh random bytes. Four files totaled 4 GiB per invocation. The table gives medians of three trials per direction, reversing the order of methods for the middle trial. SSH was already connected. Timing ran from CLI startup through publication, acknowledgment, and exit. Hashing and setup of the SSH master were outside the timer. There was no forced disk flush.
+
+| Data then zeros | Method | Push GB/s | Pull GB/s |
+| --- | --- | ---: | ---: |
+| 1 MiB then 7 MiB | Uncompressed TLS with hole punching | 2.485 | 2.386 |
+| 1 MiB then 7 MiB | LZ4 with hole punching | 4.802 | 4.630 |
+| 1 MiB then 7 MiB | Zstd fast 5 with hole punching | 4.907 | 2.212 |
+| 1 MiB then 7 MiB | Apple LZ4 with hole punching | 3.880 | 2.465 |
+| 128 KiB then 896 KiB | Zstd fast 5 with ordinary writes | 4.457 | 0.716 |
+| 128 KiB then 896 KiB | Zstd fast 5 with hole punching | 4.531 | 5.278 |
+
+The APFS receiver tested trailing 64 KiB regions for zeros before deallocating those ranges in newly staged files. All [36 explicit hole-punching trials](compression-allocation.csv) used 512 MiB of allocated space per 4 GiB copy. Seeking over zeros alone did not reliably preserve holes after close. No tested codec saved meaningful space on incompressible blocks.
+
+In the CSV, `extent` and `fresh` are the long and short runs above. The `vm`, `logs`, and `random` fixtures repeat a distinct 1 MiB sample per file. The 128 MiB trials are startup checks. Codec suffixes give encoder and decoder worker counts for ordered 1 MiB blocks. `holes` means seek only and `punch` means explicit hole punching. `lz4` and `fast` use LZ4 accelerations 1 and 8, `z1` and `z5` are Zstd levels -1 and -5, `apple` and `lzfse` use Apple Compression, and `pages` omits all-zero 16 KiB pages using a bit mask. `raw` is uncompressed TLS. `ssh` and `sshz` use one SSH channel without and with zlib. Framed bytes exclude TLS overhead. Outgoing bridge counters can double-count bytes.

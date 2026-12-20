@@ -62,14 +62,13 @@ struct CopyRequest {
     var source = Location()
     var destination = Location()
     var exclusions: [String] = []
-    var unsafeLinks = false
     var arguments: [String]? {
         guard source.pathIssue(isSource: true) == nil, !(source.remote && destination.remote),
               let from = source.operand,
               let to = destination.operand, from != to,
               exclusions.allSatisfy(Self.validName) else { return nil }
         return exclusions.flatMap { ["--exclude", $0] }
-            + (unsafeLinks ? ["--unsafe-links"] : []) + ["--", from, to]
+            + ["--", from, to]
     }
     static func validName(_ value: String) -> Bool {
         !value.isEmpty && value != "." && value != ".." && !value.contains("/")
@@ -97,7 +96,7 @@ struct CopyRequest {
             while path.last == "/" { path.removeLast() }
             let attributes = try? files.attributesOfItem(atPath: path)
             let type = attributes?[.type] as? FileAttributeType
-            if type != .typeDirectory && (type != .typeRegular || source.path.hasSuffix("/")) {
+            if type == nil || (source.path.hasSuffix("/") && type != .typeDirectory) {
                 return "Choose an existing file or folder on this Mac."
             }
         }

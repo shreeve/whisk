@@ -20,21 +20,6 @@ fn member(path: &Path) -> io::Result<&Path> {
     Ok(path)
 }
 
-// Allow leading ../ within the tree. A later .. could backtrack through a link.
-pub(crate) fn check_link(name: &Path, target: &Path) -> io::Result<()> {
-    let mut depth = name.components().count().saturating_sub(2);
-    let mut normal = false;
-    for c in target.components() {
-        match c {
-            Component::Normal(_) => normal = true,
-            Component::CurDir => {}
-            Component::ParentDir if depth > 0 && !normal => depth -= 1,
-            _ => return Err(invalid("unsafe symlink target")),
-        }
-    }
-    Ok(())
-}
-
 fn pax_time(raw: &str) -> io::Result<FileTime> {
     let bad = || invalid("invalid PAX modification time");
     let unsigned = raw.strip_prefix('-').unwrap_or(raw);
@@ -89,6 +74,7 @@ impl Attributes {
 
 #[derive(Default)]
 pub(crate) struct Prepared {
+    pub skipped: Vec<crate::Skipped>,
     pub entries: u64,
     pub bytes: u64,
     directories: Vec<(PathBuf, Attributes)>,
@@ -262,8 +248,12 @@ fn decode(
         let name = entry.path()?.into_owned();
         let path = stage.join(member(&name)?);
         let kind = entry.header().entry_type();
-        if result.entries == 0 && (name != Path::new(ROOT) || !(kind.is_dir() || kind.is_file())) {
-            return Err(invalid("expected one file or directory root"));
+        let skipped = crate::Skipped::from_header(&name, kind.as_byte());
+        if result.entries == 0
+            && (name != Path::new(ROOT)
+                || !(kind.is_dir() || kind.is_file() || kind.is_symlink() || skipped.is_some()))
+        {
+            return Err(invalid("invalid archive root"));
         }
         if !filters.roots.is_empty() {
             if name == Path::new(ROOT) {
@@ -277,12 +267,24 @@ fn decode(
             }
             if name.parent() == Some(Path::new(ROOT)) {
                 if !filters.roots.contains_key(name.file_name().unwrap())
-                    || !(kind.is_dir() || kind.is_file() || kind.is_hard_link())
+                    || !(kind.is_dir()
+                        || kind.is_file()
+                        || kind.is_hard_link()
+                        || kind.is_symlink()
+                        || skipped.is_some())
                 {
                     return Err(invalid("unexpected batch member"));
                 }
                 roots += 1;
             }
+        }
+        if let Some(item) = skipped {
+            if entry.size() != 0 {
+                return Err(invalid("unexpected special file payload"));
+            }
+            result.skipped.push(item);
+            result.entries += 1;
+            continue;
         }
         if kind.is_file() || kind.is_hard_link() {
             if let Some(tracker) = &filters.receiving {
@@ -325,11 +327,6 @@ fn decode(
                 let first = stage.join(member(&target)?);
                 result.hard_links.push((path, first));
             } else {
-                if !filters.unsafe_links {
-                    check_link(filters.link_path(&name), &target).map_err(|e| {
-                        io::Error::new(e.kind(), format!("{e}: {name:?} -> {target:?}"))
-                    })?;
-                }
                 // No symlinks exist while writing files or resolving hard links.
                 if !path.parent().is_some_and(Path::is_dir) {
                     return Err(invalid("missing symlink parent"));
@@ -460,6 +457,38 @@ mod tests {
     }
 
     #[test]
+    fn special_records_never_create_files() {
+        for (tag, kind) in [
+            (b'6', "named pipe"),
+            (b'Q', "Unix socket"),
+            (b'3', "character device"),
+            (b'4', "block device"),
+        ] {
+            let stage = tempfile::tempdir().unwrap();
+            let mut archive = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_ustar();
+            header.set_entry_type(tar::EntryType::new(tag));
+            header.set_size(0);
+            archive
+                .append_data(&mut header, "root", io::empty())
+                .unwrap();
+            let bytes = archive.into_inner().unwrap();
+            let result = receive(
+                bytes.as_slice(),
+                stage.path(),
+                1,
+                &Filters::default(),
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(result.skipped.len(), 1);
+            assert_eq!(result.skipped[0].kind, kind);
+            assert_eq!(result.bytes, 0);
+            assert_eq!(fs::read_dir(stage.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
     fn requires_complete_payload_and_both_end_blocks() {
         let src = tempfile::NamedTempFile::new().unwrap();
         fs::write(src.path(), b"payload").unwrap();
@@ -501,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn restrict_members_and_links_to_the_staged_root() {
+    fn restrict_members_to_the_staged_root() {
         for path in [
             "/root/file",
             "root/../other",
@@ -509,11 +538,6 @@ mod tests {
             "root/sub/../../escape",
         ] {
             assert!(member(Path::new(path)).is_err());
-        }
-        let link = Path::new("root/sub/link");
-        assert!(check_link(link, Path::new("../file")).is_ok());
-        for target in ["../../outside", "/etc", "another-link/../file"] {
-            assert!(check_link(link, Path::new(target)).is_err());
         }
     }
 

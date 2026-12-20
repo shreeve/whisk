@@ -62,9 +62,6 @@ struct TransferWindow: View {
                             }
                         }
                     }
-                    Toggle("Preserve unsafe symlinks", isOn: $model.request.unsafeLinks)
-                    Text("Use only with trusted sources. These links may point outside the copy.")
-                        .foregroundStyle(.secondary).font(.callout)
                 }.padding(20)
                 Divider()
             }
@@ -84,9 +81,8 @@ struct TransferWindow: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(model.request.arguments == nil ? "Choose a source and destination" : "Creates " + model.request.target)
                             .lineLimit(1).truncationMode(.middle).help(model.request.target)
-                        if !model.request.exclusions.isEmpty || model.request.unsafeLinks {
-                            Text([model.request.exclusions.isEmpty ? "" : "Excluding " + model.request.exclusions.joined(separator: ", "),
-                                  model.request.unsafeLinks ? "Unsafe links enabled" : ""].filter { !$0.isEmpty }.joined(separator: " · "))
+                        if !model.request.exclusions.isEmpty {
+                            Text("Excluding " + model.request.exclusions.joined(separator: ", "))
                                 .font(.caption).lineLimit(1)
                         }
                     }.foregroundStyle(.secondary)
@@ -111,7 +107,7 @@ struct TransferWindow: View {
                     }
                     Spacer()
                     if !model.log.isEmpty {
-                        Button(model.success ? "Warnings" : "Details") { details.toggle() }
+                        Button(model.success && model.skippedCount > 0 ? "\(model.skippedCount) skipped" : "Details") { details.toggle() }
                             .popover(isPresented: $details) {
                                 ScrollView { Text(model.log).textSelection(.enabled).frame(maxWidth:.infinity, alignment:.leading) }
                                     .padding().frame(width: 520, height: 240)
@@ -186,10 +182,6 @@ private struct ReviewSheet: View {
             }
             if !request.exclusions.isEmpty {
                 Text("Exclude " + request.exclusions.joined(separator: ", "))
-            }
-            if request.unsafeLinks {
-                Label("Preserved symlinks may point outside the copy.", systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.orange)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

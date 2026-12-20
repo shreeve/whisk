@@ -13,10 +13,10 @@ new target ← no-replace rename ← staged copy ← Rust receiver
 ```
 
 1. [Parse the operands](../src/plan.rs). Keep the raw destination slash. Check the source type, resolve the destination parent, reject conflicts, and compare filesystem identities along the parent chain to prevent copying a tree into itself.
-2. [Prepare a private staging directory](../src/lib.rs) beside the final target. The walker aborts if it encounters this staging name inside the source. The source name determines the external layout. The stream uses a fixed `root` member for both files and directories, including all hard-link references.
+2. [Prepare a private staging directory](../src/lib.rs) beside the final target. The walker aborts if it encounters this staging name inside the source. The source name determines the external layout. The stream uses a fixed `root` member for a single source and a synthetic `root` directory for a batch. All hard-link references stay within this tree.
 3. [Read in parallel](../src/sender.rs) in batches of 32. Encode fractional modification times with PAX. Eight workers each have eight 1 MiB payload blocks. A single coordinator emits the ordered stream into a [recycling pipe](../src/ring.rs) with sixteen 1 MiB blocks. The sender flushes the last partial block explicitly. Payload capacity is bounded. Directory lists, metadata, and link maps use additional memory.
 4. [Decode in order](../src/receiver.rs) with the Rust `tar` crate. Dispatch independent small files to at most three background writers. The decoder is the fourth writer. It streams large files and handles overflow. Close the input on failure to unblock the sender.
-5. Validate the archive terminator, join the writers, and compare completed file bytes with declared sizes. Resolve hard links after their files exist. Create symlinks last. By default the sender warns and skips absolute or potentially escaping links. The receiver independently rejects unsafe targets unless the caller chose `--unsafe-links`. This option preserves the link text and never relaxes validation of member paths or hard links.
+5. Validate the archive terminator, join the writers, and compare completed file bytes with declared sizes. Resolve hard links after their files exist. Create symlinks last, preserving their target text. Member paths and hard-link sources must stay inside staging. Protocol 8 sends zero-payload records for pipes, sockets, and character and block devices. The receiver records each skip without creating the object. Both endpoints count these records during stream verification and omit them from the copied entry count.
 6. Join the sender, require success at both ends, and compare entry and stream byte counts. Apply directory metadata from children to parents. Publish each target with an atomic no-replace rename. Any target created during the copy wins the race. Record elapsed time through publication and measure independent verification separately.
 
 The `ptar` and `ring` Cargo examples exercise the same code. `ptar` accepts a user-selected archive root and `ring` relays raw bytes. The integrated copy never starts either program or writes an intermediate archive.
@@ -41,7 +41,7 @@ Each transfer has three roles. They can share a machine or run on three differen
 | Source | Resolves the source path, walks the tree, reads files, and sends the stream. |
 | Destination | Resolves the target, checks for conflicts, receives the stream, and publishes the completed copy. |
 
-The planned remote-to-remote command runs on **B** and copies a directory from **A** to **C**.
+The CLI rejects a remote-to-remote request before connecting to either host. The planned remote-to-remote command runs on **B** and copies a directory from **A** to **C**.
 
 ```sh
 whisk A:photos C:incoming/
@@ -61,7 +61,7 @@ B uses its own SSH access to A and C to start both ends and coordinate the trans
 
 Parse the operands independently. Each names a path and an optional SSH host, including an optional user. Preserve the destination's trailing slash before normalizing paths. For a single source, a trailing slash appends the source basename. Without it, the destination names the target itself.
 
-For multiple sources, the final operand names a directory. A trailing slash requires it to exist. Without the slash, a missing directory becomes the new target. The controller validates distinct basenames and a common source host. The sender walks only the named roots in byte order under a synthetic archive directory. Each root retains its own symlink boundary. One encoder, hard-link map, transport, and receiver serve the batch.
+For multiple sources, the final operand names a directory. A trailing slash requires it to exist. Without the slash, a missing directory becomes the new target. The controller validates distinct basenames and a common source host. The sender walks only the named roots in byte order under a synthetic archive directory. One encoder, hard-link map, transport, and receiver serve the batch.
 
 On push the controller sends the basenames for conflict checks. On pull it sends the source paths so the remote sender can open them. The receiver checks the top-level archive members against the request and excludes the synthetic directory from the reported entry count. In an existing directory, Whisk checks all names before receiving data and again before publication. It publishes one item at a time without replacement. An interruption or a late race during those renames can leave a subset published. A new directory is published as a unit.
 
@@ -85,7 +85,7 @@ Each endpoint resolves its own paths. Local relative paths start in the invoking
 The [SSH controller](../src/ssh/mod.rs) invokes the system OpenSSH client. Use `~/.ssh/config` for usernames, ports, identity and certificate files, jump hosts, ciphers and compression. OpenSSH checks host keys and handles keys, the agent, passwords, passphrases and interactive challenges. Whisk has no password, key or certificate options and never reads or stores credentials. Interactive prompts stay on the terminal. When standard input is not a terminal, Whisk asks OpenSSH for `BatchMode=yes` so unattended copies fail if interaction is required.
 
 1. Start one authenticated connection. Reserve stdin and stdout for the protocol. Disable PTY allocation, forwarding of the agent, X11 and configured ports, and unrelated login commands. Keep diagnostics on stderr.
-2. Run a [fixed shell command](../src/ssh/bootstrap.sh) in the account's home directory. Reuse a compatible `~/.local/bin/whisk` by protocol version. On matching systems, refresh private mode-0700 Whisk 0.2.0 helpers because their sender cannot encode large files. Symlinks stay under their package manager’s control. A missing or incompatible Whisk triggers a platform query. Use the controller executable for matching macOS or Linux systems and CPUs. For another supported target, look beside it for `whisk-<os>-<arch>` with OS `linux` or `macos` and architecture `aarch64` or `x86_64`. The build must run with the remote system libraries. If unavailable, explain which build is needed. Whisk never downloads an executable from the network.
+2. Run a [fixed shell command](../src/ssh/bootstrap.sh) in the account's home directory. Reuse a compatible `~/.local/bin/whisk` by protocol version. PairSync uses a private, versioned peer in `~/.local/lib/pairsync/<version>/whisk` over its pinned SSH connection. Symlinks stay under their package manager’s control. A missing or incompatible Whisk triggers a platform query. Use the controller executable for matching macOS or Linux systems and CPUs. For another supported target, look beside it for `whisk-<os>-<arch>` with OS `linux` or `macos` and architecture `aarch64` or `x86_64`. The build must run with the remote system libraries. If unavailable, explain which build is needed. Whisk never downloads an executable from the network.
 3. Send exactly the binary length over SSH into a private temporary file in the install directory. Check its length and run its protocol probe before renaming it into place. Keep an existing helper on installation failure and refuse to replace symlinks or unrelated commands. Leave a successful installation available for future transfers.
 4. Start that same executable by absolute path. Use length-prefixed path bytes on the control stream. Shell expansions, including a literal tilde in a remote path, are never performed. The source sends its basename and the receiver shares the staging name so traversal can stop if it encounters its own output.
 
@@ -101,7 +101,7 @@ Whisk borrows Transfer's OpenSSH connection sharing and large-file striping. Tra
 
 ### Direct TLS data path
 
-The [direct transport](../src/ssh/direct.rs) uses SSH for startup, authentication, source and destination instructions, count verification, commit and acknowledgment. Only the ordered archive crosses a separate TCP connection. Protocol version 7 supports multiple sources, pinned file identities, Thunderbolt negotiation, link policy, and pull exclusions. The bootstrap reuses compatible helpers. To use the larger receive queue on a push, the remote helper must include that change. A failed receiver sends its diagnostic on the SSH control stream before staging cleanup. If the data socket closes first, the sender waits up to two seconds for this explanation.
+The [direct transport](../src/ssh/direct.rs) uses SSH for startup, authentication, source and destination instructions, count verification, commit and acknowledgment. Only the ordered archive crosses a separate TCP connection. The SSH bootstrap requires `WHISK-8` for both data paths. This protocol supports multiple sources, pinned file identities, bridge negotiation, pull exclusions, and special-file skip records. To use the larger receive queue on a push, the remote helper must include that change. A failed receiver sends its diagnostic on the SSH control stream before staging cleanup. If the data socket closes first, the sender waits up to two seconds for this explanation.
 
 1. In `auto` mode, directories and regular files of at least 8 MiB qualify on verified Thunderbolt routes or IPv4 link-local SSH connections. An explicit SSH channel count selects the SSH data path in auto mode. Set `WHISK_TRANSPORT=ssh` to keep all data on SSH. Set `WHISK_TRANSPORT=direct` to require TLS and allow private or loopback IPv4 addresses as well.
 2. On macOS an eligible named host triggers [bridge discovery](../src/ssh/bridge.rs). Respect SSH proxy, binding, address family and nonstandard port configuration. Each Mac looks up the active Thunderbolt hardware port and checks the subnet and the route to the other bridge address scoped to that interface. This avoids selecting Wi-Fi when both interfaces have a link-local route. The client and listener bind to the checked interface index and address. The server checks the incoming peer IP. The authenticated SSH helper itself owns the ephemeral TLS key and validates the binding, so no second SSH login or host-key alias is needed. Without a bridge offer, the remote helper may bind one temporary listener on the server IP from `SSH_CONNECTION`. It sends the chosen port, address and a fresh self-signed certificate over SSH. For that ordinary offer the client checks the target address against the supplied hostname or literal IP. SSH-only aliases that cannot be independently resolved can still use the SSH data path.
@@ -121,14 +121,17 @@ With `--json`, stdout carries newline-delimited JSON. A failure can occur before
 | --- | --- |
 | `route` | `transport` is `local`, `ssh` with `channels`, `direct`, or `thunderbolt` with `local` and `peer` IPv4 addresses. |
 | `progress` | Cumulative `bytes` and `elapsed_ms` from the start of the copy. The `kind` is `archive` on push and `file` on pull and local copies. After the first regular file, `files` counts file paths reached, including hard links, and `path` gives the most recent name relative to the copy root. Samples are spaced about 100 ms apart, plus a final sample. The sender reports in archive order. No preliminary scan is required. |
-| `complete` | After publication and acknowledgment, report `entries`, regular file `bytes`, `archive_bytes`, `target` and `elapsed_ms`. |
+| `skipped` | Each skipped special file has a `kind` and `path`. These events appear immediately before completion. |
+| `complete` | After successful completion, report `entries`, regular file `bytes`, `archive_bytes`, `target` and `elapsed_ms`. |
 | `error` | A diagnostic in `message`, followed by a failing exit status. |
+
+A skipped root uses the source path. Nested skipped names are relative to the copy root. The reported kinds are `named pipe`, `Unix socket`, `character device`, and `block device`. If every source operand is a special file, Whisk can succeed with zero entries and create no target. A real directory containing only skipped children still produces a directory.
 
 Require both a complete event and exit status zero. A progress count is never proof of publication. In JSON mode SIGTERM requests cancellation. The engine checks for cancellation while copying and before committing. If a connection is lost after commit authorization, inspect the destination before retrying.
 
 ### PairSync integration
 
-PairSync owns the preview, destination policy, checksums and Undo. For an eligible new large file it can invoke Whisk for a single private staging path on the destination volume. The integration supplies the verified SSH control socket and bridge address, requires direct TLS and pins the source device, inode and length. It fails if the authenticated master is gone. PairSync checks the staged file, revalidates the preview and publishes exclusively. Only the staging step is eligible for fallback.
+The protocol 8 PairSync build launches its bundled Whisk executable. PairSync owns the preview, destination policy, checksums, and Undo. It can stage a selection with `--files-from0` in one invocation. For an eligible new large file it can invoke Whisk for a single private staging path on the destination volume. The integration supplies the verified SSH control socket and bridge address, requires direct TLS and pins the source device, inode and length. It fails if the authenticated master is gone. PairSync checks the staged file, revalidates the preview and publishes exclusively. Only the staging step is eligible for fallback.
 
 ## Choose the data path separately
 
@@ -136,7 +139,7 @@ The **control plane** carries setup, route negotiation, progress, errors, cancel
 
 - **Local copy.** Connect the sender and receiver with a bounded in-process stream.
 - **Push or pull.** Keep SSH for control. Use either the direct TLS stream or one or more channels on the authenticated SSH connection.
-- **Remote to remote.** B exchanges reachable addresses and short-lived session credentials with A and C over their respective SSH sessions. Either endpoint may initiate the connection. Authenticate both peers and encrypt the stream before sending file contents. File data always flows from A to C.
+- **Remote to remote (planned).** B exchanges reachable addresses and short-lived session credentials with A and C over their respective SSH sessions. Either endpoint may initiate the connection. Authenticate both peers and encrypt the stream before sending file contents. File data always flows from A to C.
 
 SSH access from B to both hosts does not guarantee a network route between them. If neither endpoint can reach the other, report the failed route and stop. Never silently relay a remote-to-remote copy through B. Show the selected route to the user.
 
@@ -151,9 +154,9 @@ SSH access from B to both hosts does not guarantee a network route between them.
 
 Test with SSH over Wi-Fi and a faster Thunderbolt link between the endpoints. Confirm that payload bytes use the cable. Repeat with the cable unplugged, a connected but unreachable bridge, and a reachable bridge slower than another path. For the three-machine case, give only A and C a shared cable. B must still choose that link. Exercise these decisions with simulated routes first and validate real interface counters and time through receiver acknowledgment on hardware.
 
-## Interfaces for network support
+## Planned interfaces for remote-to-remote support
 
-Keep these boundaries as direct networking and three-machine support are added.
+Preserve these boundaries when adding three-machine support.
 
 - **Plan.** Represent the source and destination independently in one transfer plan. Keep the controller's location separate. The planner must handle two remote operands without trying to open either path on the controller.
 - **Endpoint sessions.** Give local and SSH endpoints the same operations for preparation, startup, progress, cancellation, and completion. The controller coordinates sessions through these operations.

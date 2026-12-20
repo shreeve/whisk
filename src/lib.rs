@@ -56,7 +56,31 @@ pub enum Transport {
 }
 
 #[derive(Debug)]
+pub struct Skipped {
+    pub path: PathBuf,
+    pub kind: &'static str,
+}
+
+impl Skipped {
+    // Metadata only. Whisk never opens or creates any of these objects.
+    fn from_header(path: &Path, tag: u8) -> Option<Self> {
+        let kind = match tag {
+            b'6' => "named pipe",
+            b'Q' => "Unix socket",
+            b'3' => "character device",
+            b'4' => "block device",
+            _ => return None,
+        };
+        Some(Self {
+            path: path.to_owned(),
+            kind,
+        })
+    }
+}
+
+#[derive(Debug)]
 pub struct Report {
+    pub skipped: Vec<Skipped>,
     pub target: PathBuf,
     pub entries: u64,
     pub bytes: u64,
@@ -73,11 +97,6 @@ fn validate_source(src: &Path) -> io::Result<&Path> {
     let stripped = src.components().as_path();
     let metadata = fs::symlink_metadata(stripped)
         .map_err(|e| io::Error::new(e.kind(), format!("source {src:?}: {e}")))?;
-    if !(metadata.is_dir() || metadata.is_file()) {
-        return Err(io::Error::other(format!(
-            "source {src:?} must be a regular file or directory"
-        )));
-    }
     if (src.as_os_str().as_bytes().ends_with(b"/") || src.as_os_str().as_bytes().ends_with(b"/."))
         && !metadata.is_dir()
     {
@@ -133,7 +152,12 @@ fn require_absent(target: &Path) -> io::Result<()> {
 
 fn resolve_source(path: &Path, filters: &Filters) -> io::Result<PathBuf> {
     if filters.roots.is_empty() {
-        return validate_source(path)?.canonicalize();
+        let path = validate_source(path)?;
+        // Canonicalizing the leaf would follow a root symlink, even a broken one.
+        if fs::symlink_metadata(path)?.is_symlink() {
+            return Ok(path.to_owned());
+        }
+        return path.canonicalize();
     }
     for path in filters.roots.values() {
         validate_source(path)?;
@@ -204,6 +228,16 @@ impl<'a> Destination<'a> {
     fn commit(&self, stage: &Path, received: &receiver::Prepared) -> io::Result<()> {
         check_cancelled()?;
         let root = stage.join(ROOT);
+        let batch = !self.filters.roots.is_empty();
+        if received.entries == received.skipped.len() as u64 + u64::from(batch) {
+            return Ok(());
+        }
+        let skipped: std::collections::HashSet<_> = received
+            .skipped
+            .iter()
+            .filter(|item| item.path.parent() == Some(Path::new(ROOT)))
+            .filter_map(|item| item.path.file_name())
+            .collect();
         if self.into_existing {
             // Catch conflicts that appeared during transfer before publishing any item.
             for name in self.filters.roots.keys() {
@@ -213,6 +247,9 @@ impl<'a> Destination<'a> {
         let result = received.finish_directories().and_then(|_| {
             if self.into_existing {
                 for name in self.filters.roots.keys() {
+                    if skipped.contains(name.as_os_str()) {
+                        continue;
+                    }
                     publish(&root.join(name), &self.path.join(name))?;
                 }
                 Ok(())
@@ -236,7 +273,7 @@ fn local_paths(plan: &Plan) -> io::Result<(PathBuf, Destination<'_>)> {
     )?;
     let mut directories = std::collections::HashSet::new();
     for path in plan.sources() {
-        let metadata = fs::metadata(path)?;
+        let metadata = fs::symlink_metadata(path.components().as_path())?;
         if metadata.is_dir() {
             directories.insert((metadata.dev(), metadata.ino()));
         }
@@ -286,6 +323,15 @@ pub fn copy_with_route(
     if !plan.filters.roots.is_empty() {
         report.entries -= 1; // The enclosing archive directory is synthetic.
     }
+    report.entries -= report.skipped.len() as u64;
+    for item in &mut report.skipped {
+        let relative = item.path.strip_prefix(ROOT).unwrap();
+        item.path = if relative.as_os_str().is_empty() {
+            plan.source.path.clone()
+        } else {
+            relative.to_owned()
+        };
+    }
     Ok(report)
 }
 
@@ -333,6 +379,7 @@ fn copy_local(
     }
     target.commit(stage.path(), &received)?;
     Ok(Report {
+        skipped: received.skipped,
         target: target.path,
         entries: sent.entries,
         bytes: received.bytes,

@@ -18,11 +18,12 @@ One source: append / to copy into an existing directory, or give a new target.
 Multiple sources: keep each name in a destination directory. A final / requires
 an existing directory. Without /, a missing directory is created.
 The enclosing directory must exist. Existing targets are never replaced.
+Whisk copies symlinks as written, even if they point outside the copy.
+It skips and reports named pipes, sockets, and devices.
 
   -q, --quiet     Report warnings and errors only
   -v, --verbose   Show paths, buffer waits, and transfer totals
   --json          Emit newline-delimited transfer events on stdout
-  --unsafe-links  Preserve absolute or escaping symlinks (default skips and warns)
   --files-from0   Copy only the top-level names listed on stdin, terminated by NUL
   --exclude NAME  Skip this exact name at any depth, repeatable
   -h, --help      Print help
@@ -92,10 +93,6 @@ fn run(structured: &mut bool) -> io::Result<()> {
                         .take(16 * 1024 * 1024 + 1)
                         .read_to_end(&mut names)?;
                     filters.select(&names)?;
-                    continue;
-                }
-                Some("--unsafe-links") => {
-                    filters.unsafe_links = true;
                     continue;
                 }
                 Some("--exclude") => {
@@ -202,12 +199,18 @@ fn run(structured: &mut bool) -> io::Result<()> {
         } else {
             report.bytes
         });
+        for item in &report.skipped {
+            emit(json!({"event":"skipped","path":item.path.to_string_lossy(),"kind":item.kind}));
+        }
         emit(
             json!({"event":"complete","entries":report.entries,"bytes":report.bytes,
             "archive_bytes":report.stream_bytes,"target":report.target.to_string_lossy(),
             "elapsed_ms":start.elapsed().as_millis()}),
         );
         return Ok(());
+    }
+    for item in &report.skipped {
+        eprintln!("whisk: skipped {} {:?}", item.kind, item.path);
     }
     if verbose {
         let bytes = report.stream_bytes;
