@@ -226,7 +226,7 @@ pub fn server(
     }
     let client_ip = Ipv4Addr::from(wire::read::<4>(input)?);
     if !client_ip.is_unspecified() && (mode == Mode::Direct || large) {
-        if let Some(offer) = Bridge::discover(None)
+        if let Some(offer) = Bridge::discover()
             .filter(|b| b.reaches(client_ip))
             .and_then(|b| Offer::from_listener(b.listen().ok()?, Some(client_ip)).ok())
         {
@@ -279,6 +279,15 @@ fn negotiate(
     Ok(pipe)
 }
 
+fn bridge_offer_matches(target: &str, ip: Ipv4Addr) -> bool {
+    // A named host can use a different address on its authenticated bridge.
+    // A literal identifies the only address the controller may dial.
+    match target.parse::<std::net::IpAddr>() {
+        Ok(requested) => requested == ip,
+        Err(_) => true,
+    }
+}
+
 pub fn client(
     ssh: &mut (impl Read + Write),
     mode: Mode,
@@ -306,7 +315,7 @@ pub fn client(
                     .to_socket_addrs()
                     .is_ok_and(|mut ips| ips.any(|a| a == addr))
         }
-        1 => bridge.is_some_and(|b| b.reaches(ip)),
+        1 => bridge_offer_matches(target, ip) && bridge.is_some_and(|b| b.reaches(ip)),
         _ => false,
     };
     if port < 1024 || !allowed {
@@ -359,11 +368,8 @@ impl Pipe {
         let cancel = self.socket.try_clone()?;
         // At 4 GB/s a 2 MiB queue covers half a millisecond of disk stalls.
         // Give a verified Thunderbolt receiver about 16 ms of headroom.
-        let (tx, mut rx) = if self.bridge {
-            ring::pipe(64, MIB)
-        } else {
-            ring::pipe(8, 256 * 1024)
-        };
+        let (blocks, size) = self.transport()?.receive_queue().unwrap();
+        let (tx, mut rx) = ring::pipe(blocks, size);
         let (received, bytes) = thread::scope(|scope| -> io::Result<_> {
             let reader = scope.spawn(move || tx.pump(self));
             let prepared = receiver::receive(&mut rx, stage, WRITERS, filters, progress);
@@ -403,6 +409,15 @@ mod tests {
     use std::os::unix::net::UnixStream;
 
     #[test]
+    fn bridge_offer_must_match_a_literal_even_on_the_same_subnet() {
+        let ip = Ipv4Addr::new(169, 254, 3, 4);
+        assert!(bridge_offer_matches("169.254.3.4", ip));
+        assert!(!bridge_offer_matches("169.254.3.5", ip));
+        assert!(!bridge_offer_matches("fe80::1", ip));
+        assert!(bridge_offer_matches("studio", ip));
+    }
+
+    #[test]
     fn automatic_selection_is_limited_to_link_local() {
         assert!(Mode::Auto.eligible(Ipv4Addr::new(169, 254, 1, 1)));
         for ip in [Ipv4Addr::LOCALHOST, Ipv4Addr::new(192, 168, 0, 1)] {
@@ -424,6 +439,24 @@ mod tests {
             controller(a);
             remote.join().unwrap()
         })
+    }
+
+    #[test]
+    fn without_an_advertised_bridge_only_ordinary_direct_is_accepted() {
+        let offer = Offer::new(Ipv4Addr::LOCALHOST).unwrap();
+        assert!(exchange(offer, |mut ssh| {
+            let pipe = client(&mut ssh, Mode::Direct, "user@127.0.0.1", None)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(pipe.transport().unwrap(), Transport::Direct));
+        }));
+        let mut offer = Offer::new(Ipv4Addr::LOCALHOST).unwrap();
+        offer.expected = Some(Ipv4Addr::LOCALHOST);
+        assert!(!exchange(offer, |mut ssh| {
+            assert!(client(&mut ssh, Mode::Direct, "user@127.0.0.1", None)
+                .unwrap()
+                .is_none());
+        }));
     }
 
     #[test]

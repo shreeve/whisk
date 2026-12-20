@@ -24,6 +24,9 @@ with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
                 assert events[-1]['event'] == 'error' and events[-1]['message']
                 return events[-1]['message']
             assert events[0]['event'] == 'route' and events[0]['transport'] == mode
+            if mode == 'direct' and str(a).startswith('127.0.0.1:'):
+                assert events[0]['receive_block_bytes'] == 256 * 1024
+                assert events[0]['receive_queue_bytes'] == 2 * 1024 * 1024
             assert events[-1]['event'] == 'complete' and events[-1]['bytes'] == src.stat().st_size
             samples = events[1:-1]
             assert samples and all(e['event'] == 'progress' for e in samples)

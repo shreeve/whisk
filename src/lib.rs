@@ -58,6 +58,18 @@ pub enum Transport {
     Thunderbolt(std::net::IpAddr, std::net::IpAddr),
 }
 
+impl Transport {
+    /// Local TLS receiver settings: number of reusable blocks and bytes per block.
+    /// A sender cannot observe the remote helper's buffer allocation.
+    pub fn receive_queue(self) -> Option<(usize, usize)> {
+        match self {
+            Self::Thunderbolt(..) => Some((64, MIB)),
+            Self::Direct => Some((8, 256 * 1024)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Skipped {
     pub path: PathBuf,

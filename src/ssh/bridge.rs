@@ -45,13 +45,47 @@ fn query(tool: &str, args: &[&str]) -> Option<String> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn permits(config: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Target {
+    Named,
+    Numeric(Ipv4Addr),
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn target(host: &str, pinned: bool) -> Option<Target> {
+    use std::net::IpAddr;
+    let name = host.rsplit('@').next()?;
+    match name.parse::<IpAddr>() {
+        // PairSync supplies a numeric peer and requires ordinary direct TLS.
+        Ok(IpAddr::V4(ip)) if !pinned && (ip.is_link_local() || ip.is_private()) => {
+            Some(Target::Numeric(ip))
+        }
+        Ok(_) => None,
+        // Scoped IPv6 and abbreviated or zero-padded IPv4 are not host aliases.
+        Err(_) if name.contains(':') || name.bytes().all(|b| b.is_ascii_digit() || b == b'.') => {
+            None
+        }
+        Err(_) => Some(Target::Named),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn permits(config: &str, target: Target) -> bool {
     let mut port = false;
+    let mut hostname = target == Target::Named;
     for line in config.lines() {
         let Some((key, value)) = line.split_once(' ') else {
             continue;
         };
         match key {
+            "hostname" => {
+                if let Target::Numeric(ip) = target {
+                    if value.parse() != Ok(ip) {
+                        return false;
+                    }
+                    hostname = true;
+                }
+            }
             "port" => port = value == "22",
             "addressfamily" if !matches!(value, "any" | "inet") => return false,
             "canonicalizehostname" if value != "false" => return false,
@@ -61,7 +95,7 @@ fn permits(config: &str) -> bool {
             _ => {}
         }
     }
-    port
+    port && hostname
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -75,15 +109,26 @@ fn device(ports: &str) -> Option<&str> {
 
 impl Bridge {
     #[cfg(target_os = "macos")]
-    pub fn discover(host: Option<&str>) -> Option<Self> {
-        if let Some(host) = host {
-            let target = host.rsplit('@').next()?;
-            if target.parse::<std::net::IpAddr>().is_ok()
-                || !permits(&query("ssh", &["-G", "--", host])?)
-            {
-                return None;
-            }
+    pub fn for_host(host: &str, pinned: bool) -> Option<Self> {
+        let target = target(host, pinned)?;
+        if !permits(&query("ssh", &["-G", "--", host])?, target) {
+            return None;
         }
+        let bridge = Self::discover()?;
+        // WHISK-8 has one offer. Check a known peer before advertising a bridge.
+        match target {
+            Target::Numeric(ip) if !bridge.reaches(ip) => None,
+            _ => Some(bridge),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn for_host(_: &str, _: bool) -> Option<Self> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn discover() -> Option<Self> {
         let ports = query("/usr/sbin/networksetup", &["-listallhardwareports"])?;
         let dev = device(&ports)?;
         let info = query("/sbin/ifconfig", &["-v", dev])?;
@@ -117,7 +162,7 @@ impl Bridge {
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub fn discover(_: Option<&str>) -> Option<Self> {
+    pub fn discover() -> Option<Self> {
         None
     }
 
@@ -204,10 +249,38 @@ mod tests {
         }
     }
     #[test]
+    fn only_standalone_bridge_addresses_qualify_for_numeric_discovery() {
+        for addr in ["169.254.3.4", "192.168.1.7"] {
+            let host = format!("user@{addr}");
+            let peer = Target::Numeric(addr.parse().unwrap());
+            assert_eq!(target(&host, false), Some(peer));
+            assert_eq!(target(&host, true), None);
+            assert!(permits(&format!("hostname {addr}\nport 22"), peer));
+            assert!(!permits("port 22", peer));
+            assert!(!permits("hostname 169.254.3.5\nport 22", peer));
+            assert!(!permits("hostname studio\nport 22", peer));
+        }
+        for host in [
+            "127.0.0.1",
+            "203.0.113.2",
+            "user@::1",
+            "fe80::1",
+            "fe80::1%en0",
+            "169.254.3",
+            "169.254.003.004",
+        ] {
+            assert_eq!(target(host, false), None);
+        }
+        assert_eq!(target("user@studio", false), Some(Target::Named));
+        assert_eq!(target("user@studio", true), Some(Target::Named));
+    }
+    #[test]
     fn respect_explicit_ssh_routing() {
         assert!(permits(
-            "port 22\naddressfamily any\ncanonicalizehostname false"
+            "port 22\naddressfamily any\ncanonicalizehostname false",
+            Target::Named
         ));
+        let peer = Target::Numeric("169.254.3.4".parse().unwrap());
         for key in [
             "proxyjump gateway",
             "bindinterface en0",
@@ -215,8 +288,12 @@ mod tests {
             "port 222",
             "addressfamily inet6",
             "proxycommand custom",
+            "remotecommand custom",
+            "canonicalizehostname true",
         ] {
-            assert!(!permits(&format!("port 22\n{key}")));
+            let config = format!("hostname 169.254.3.4\nport 22\n{key}");
+            assert!(!permits(&config, Target::Named));
+            assert!(!permits(&config, peer));
         }
     }
 }

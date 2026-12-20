@@ -193,7 +193,7 @@ fn run(structured: &mut bool) -> io::Result<()> {
         if !json {
             return;
         }
-        let event = match transport {
+        let mut event = match transport {
             Transport::Local => json!({"event":"route","transport":"local"}),
             Transport::Ssh(n) => json!({"event":"route","transport":"ssh","channels":n}),
             Transport::Direct => json!({"event":"route","transport":"direct"}),
@@ -201,6 +201,13 @@ fn run(structured: &mut bool) -> io::Result<()> {
                 json!({"event":"route","transport":"thunderbolt","local":local,"peer":peer})
             }
         };
+        if let Some((blocks, size)) = transport
+            .receive_queue()
+            .filter(|_| plan.source.host.is_some())
+        {
+            event["receive_block_bytes"] = json!(size);
+            event["receive_queue_bytes"] = json!(blocks * size);
+        }
         emit(event);
     };
     let sample = |bytes: u64| {

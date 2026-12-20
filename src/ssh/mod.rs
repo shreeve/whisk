@@ -164,7 +164,8 @@ fn transfer(
     )?;
     let bridge = (mode != Mode::Ssh).then(|| {
         let host = host.to_owned();
-        thread::spawn(move || bridge::Bridge::discover(Some(&host)))
+        let pinned = plan.ssh_control.is_some();
+        thread::spawn(move || bridge::Bridge::for_host(&host, pinned))
     });
     bootstrap(&mut ssh)?;
     let start = Instant::now();
