@@ -74,10 +74,16 @@ struct WhiskTransfer: Sendable {
         var routed = false
         var receipt: Receipt?
         var problem: String?
+        var senderError: String?
         func consume(_ lines: [String], error: Bool) -> Sample? {
             var sample: Sample?
             for line in lines {
-                if error { problem = line; continue }
+                if error {
+                    // The sender reports the failing path before the receiver reports EOF.
+                    if line.hasPrefix("whisk: \""), senderError == nil { senderError = line }
+                    problem = line
+                    continue
+                }
                 guard let event = try? JSONDecoder().decode(Event.self, from: Data(line.utf8)), receipt == nil else {
                     problem = "Unexpected Whisk output."
                     continue
@@ -100,7 +106,7 @@ struct WhiskTransfer: Sendable {
         }
         func validate(_ status: Int32) throws -> Receipt {
             guard status == 0, let receipt, problem == nil else {
-                throw UserError(problem ?? "Whisk did not confirm a complete transfer.")
+                throw UserError(senderError ?? problem ?? "Whisk did not confirm a complete transfer.")
             }
             return receipt
         }
@@ -111,7 +117,9 @@ struct WhiskTransfer: Sendable {
         let remote = peer + ":" + file.remote
         // Directories come from a private clone checked against the approved paths.
         let pin = sourceID.map { ["--expect-file", $0 + ":\(file.size)"] } ?? []
-        let args = ["--json", "--ssh-control", control] + pin + ["--"]
+        // Preserve link text just as rsync -a does. Whisk installs symlinks
+        // after finishing the regular files and never follows their targets.
+        let args = ["--json", "--ssh-control", control] + (sourceID == nil ? ["--unsafe-links"] : pin) + ["--"]
             + (file.upload ? [file.local, remote] : [remote, file.local])
         let receipt = try await run(args) { sample in
             await progress(Sample(bytes: min(file.size, sample.bytes), files: sample.files, path: sample.path))
@@ -126,7 +134,7 @@ struct WhiskTransfer: Sendable {
                        progress: @escaping @Sendable (Sample) async -> Void) async throws -> Receipt {
         let from = source.host == nil ? source.dir : peer + ":" + source.dir
         let to = target.host == nil ? target.dir : peer + ":" + target.dir
-        let args = ["--json", "--ssh-control", control, "--files-from0", "--", from, to]
+        let args = ["--json", "--ssh-control", control, "--unsafe-links", "--files-from0", "--", from, to]
         return try await run(args, input: names.nulDelimited, progress: progress)
     }
 

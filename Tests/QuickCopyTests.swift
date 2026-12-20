@@ -45,6 +45,10 @@ final class QuickCopyTests: XCTestCase {
         var old = [timespec(tv_sec: 1_700_000_000, tv_nsec: 100), timespec(tv_sec: 1_700_000_000, tv_nsec: 100)]
         XCTAssertEqual(utimensat(AT_FDCWD, source + "/" + tree + "/link", &old, AT_SYMLINK_NOFOLLOW), 0)
         try write(source + "/private", "never copy")
+        let links = ["absolute": source + "/private", "broken": "../../missing", "dangling": local + "/absent"]
+        for (name, value) in links {
+            try FileManager.default.createSymbolicLink(atPath: source + "/" + tree + "/" + name, withDestinationPath: value)
+        }
         let large = env["PAIRSYNC_QUICK_BENCH"] == "1"
         let count = large ? 21083 : 384
         let size = large ? 329316 : 4096
@@ -100,12 +104,17 @@ final class QuickCopyTests: XCTestCase {
                 XCTAssertEqual(try String(contentsOfFile: calls, encoding: .utf8), "copy\n")
                 XCTAssertTrue(store.hasLatest)
                 if !push && !large {
+                    for (name, value) in links {
+                        let path = back + "/" + tree + "/" + name
+                        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: path), value)
+                    }
                     let (point, undo) = try await store.undoPreview(using: [peer])
                     _ = try await transfer(undo, store: store, undoing: point)
                     XCTAssertFalse(FileManager.default.fileExists(atPath: back + "/" + tree))
                     if mixed { XCTAssertEqual(try String(contentsOfFile: back + "/second/.dot", encoding: .utf8), "previous") }
                 }
             }
+            XCTAssertEqual(try String(contentsOfFile: source + "/private", encoding: .utf8), "never copy")
             XCTAssertEqual(try String(contentsOfFile: back + "/keep", encoding: .utf8), "unrelated")
             let keep = try await peer.shell("test ! -e " + folder + "/private && cat " + folder + "/keep")
             XCTAssertEqual(keep, "unrelated\n")
@@ -199,6 +208,8 @@ final class QuickCopyTests: XCTestCase {
         try createFolder(back)
         try createFolder(local + "/Code")
         try write(local + "/Code/README", "text")
+        XCTAssertEqual(mkfifo(local + "/Code/pipe", 0o600), 0)
+        try FileManager.default.createSymbolicLink(atPath: local + "/Code/link", withDestinationPath: "pipe")
         try write(local + "/file", "hello")
         let key = "PairSyncTests." + UUID().uuidString
         defer { UserDefaults.standard.removePersistentDomain(forName: key) }
@@ -226,6 +237,8 @@ final class QuickCopyTests: XCTestCase {
         try await waitFor { !workspace.isWorking && workspace.right.isReady }
         XCTAssertNil(workspace.error)
         XCTAssertTrue(try XCTUnwrap(workspace.transferResult).detail.hasPrefix("Whisk  ·"))
+        XCTAssertEqual(workspace.transferResult?.skippedPipes, ["Code/pipe"])
+        XCTAssertTrue(workspace.log.entries.last?.message.contains("Code/pipe") == true)
         XCTAssertTrue(workspace.left.selection.isEmpty)
         XCTAssertEqual(workspace.right.items.count, 2)
         workspace.dismissTransferResult()
@@ -245,6 +258,8 @@ final class QuickCopyTests: XCTestCase {
         try await waitFor { !workspace.isWorking && workspace.left.isReady }
         XCTAssertNil(workspace.error)
         XCTAssertTrue(try XCTUnwrap(workspace.transferResult).detail.hasPrefix("Whisk  ·"))
+        XCTAssertEqual(workspace.transferResult?.skippedPipes, [])
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: back + "/Code/link"), "pipe")
         XCTAssertTrue(workspace.hasUndo)
         XCTAssertEqual(try String(contentsOfFile: back + "/Code/README", encoding: .utf8), "text")
     }

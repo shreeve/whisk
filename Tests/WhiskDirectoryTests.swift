@@ -48,6 +48,8 @@ final class WhiskDirectoryTests: XCTestCase {
             try createFolder(source + "/sibling")
             try createFolder(source + "/sibling/empty")
             try FileManager.default.createSymbolicLink(atPath: source + "/sibling/link", withDestinationPath: "empty")
+            try FileManager.default.createSymbolicLink(atPath: source + "/sibling/absolute", withDestinationPath: local + "/missing")
+            try FileManager.default.createSymbolicLink(atPath: source + "/sibling/relative", withDestinationPath: "../missing")
         }
         for run in 0..<(large ? 3 : 1) {
             for whisk in (run == 1 ? [false,true] : [true,false]) {
@@ -84,6 +86,9 @@ final class WhiskDirectoryTests: XCTestCase {
                 }
                 XCTAssertFalse(FileManager.default.fileExists(atPath: back + "/not selected"))
                 if !large {
+                    let links = back + "/sibling/"
+                    XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: links + "absolute"), local + "/missing")
+                    XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: links + "relative"), "../missing")
                     if whisk { try await checkPublication(endpoint, tree: tree, binary: binary) }
                     let store = RecoveryStore(root: URL(fileURLWithPath: local + "/history-\(key)-false"))
                     let (point, undo) = try await store.undoPreview(using: [peer])
@@ -94,6 +99,25 @@ final class WhiskDirectoryTests: XCTestCase {
                 try FileManager.default.removeItem(atPath: back)
             }
         }
+    }
+
+    func testLargeManifestChecksMissingEntriesWithoutOverflowingRubyStack() async throws {
+        // An empty folder with a large expected manifest exercises the real check
+        // without having to create a hundred thousand files.
+        let base = try temporaryDirectory()
+        let source = base + "/src"
+        let target = base + "/dst"
+        try createFolder(source)
+        try createFolder(target)
+        let plan = try SyncPlan(from: .init(dir: source), to: .init(dir: target), mode: .update, scope: .folder)
+        let stage = ParallelStage(plan: plan, folders: try await plan.validateFolders(),
+                                  journal: URL(fileURLWithPath: base + "/journal"))
+        let script = ParallelStage.treeChecks + "\ncheck_tree('.', fields)"
+        var fields = [".", "d"]
+        for i in 0..<120_000 { fields.append(contentsOf: [String(i), "1"]) }
+        let result = try await stage.command(stage.source, script, fields).run()
+        XCTAssertNotEqual(result.status, 0)
+        XCTAssertEqual(result.failure, "Incomplete folder")
     }
 
     func testBatchGrouping() throws {

@@ -169,6 +169,22 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertNil(progress.fraction)
     }
 
+    func testCompletionListsSkippedPipesWithoutOpeningLog() async throws {
+        let ws = try await workspace()
+        try createFolder(ws.left.path + "/project")
+        XCTAssertEqual(mkfifo(ws.left.path + "/project/pipe", 0o600), 0)
+        try write(ws.left.path + "/project/readme", "ok")
+        ws.left.refresh()
+        try await waitFor { ws.canPreview && ws.left.items.contains { $0.name == "project" } }
+        ws.left.selectAll()
+        ws.copySelection(skippingConfirmation: true)
+        try await waitFor { !ws.isWorking && ws.right.isReady }
+        XCTAssertEqual(ws.transferResult?.skippedPipes, ["project/pipe"])
+        XCTAssertTrue(ws.log.entries.last?.message.contains("project/pipe") == true)
+        XCTAssertFalse(ws.log.isVisible)
+        XCTAssertNil(try FileID.read(ws.right.path + "/project/pipe"))
+    }
+
     func testLogVisibilityRemembersBothChoices() async throws {
         let domain = "PairSyncLog.\(UUID())"
         let preferences = try XCTUnwrap(UserDefaults(suiteName: domain))

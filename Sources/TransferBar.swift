@@ -97,6 +97,34 @@ struct TransferBar: View {
     }
 }
 
+struct SkippedPipesButton: View {
+    let paths: [String]
+    @State private var showing = false
+
+    var body: some View {
+        if !paths.isEmpty {
+            Button(paths.count == 1 ? "1 pipe skipped" : "\(paths.count.formatted()) pipes skipped") {
+                showing = true
+            }
+            .buttonStyle(.link)
+            .accessibilityIdentifier("result.skippedPipes")
+            .popover(isPresented: $showing) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Skipped named pipes").font(.headline)
+                    ScrollView {
+                        Text(verbatim: paths.map(\.displayPath).joined(separator: "\n"))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 260)
+                }
+                .frame(width: 380, alignment: .leading)
+                .padding()
+            }
+        }
+    }
+}
+
 struct TransferResultBar: View {
     @Environment(Workspace.self) private var workspace
     let result: TransferResult
@@ -107,9 +135,12 @@ struct TransferResultBar: View {
             SheetIcon(symbol: result.verified ? "checkmark.circle" : "exclamationmark.triangle",
                       tone: result.verified ? .success : .warning, size: 42)
             VStack(alignment: .leading, spacing: 5) {
-                Text(result.title)
-                    .font(.system(size: 15, weight: .semibold))
-                    .accessibilityIdentifier("result.title")
+                HStack {
+                    Text(result.title)
+                        .font(.system(size: 15, weight: .semibold))
+                        .accessibilityIdentifier("result.title")
+                    SkippedPipesButton(paths: result.skippedPipes)
+                }
                 Text(result.detail)
                     .font(.system(size: 13))
                     .foregroundStyle(Ink.secondary)

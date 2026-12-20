@@ -17,6 +17,7 @@ struct FileChange: Equatable, Sendable {
     let modified: String
 
     var isDirectory: Bool { path.hasSuffix("/") }
+    var isSpecial: Bool { flags.dropFirst().first == "S" } // sockets and FIFOs
     var isLink: Bool { flags.dropFirst().first == "L" }
     var unchanged: Bool { flags.hasSuffix("         ") }
     var transfersFile: Bool { flags.dropFirst().first == "f" && kind != .metadata }
@@ -70,6 +71,7 @@ struct SyncPreview: Equatable, Sendable {
     /// or delta matching. Filters never change this approved total.
     let transferBytes: Int64
     let transferFiles: Int
+    let skippedPipes: [String]
     let paths: RecoveryPaths
     let sourceVersions: FileVersions
     let destinationVersions: FileVersions
@@ -107,6 +109,20 @@ struct SyncPreview: Equatable, Sendable {
 }
 
 extension SyncEndpoint {
+    // Probe only rsync's special entries. A symlink to a pipe is still a link.
+    func namedPipes(_ paths: [String]) async throws -> Set<String> {
+        guard !paths.isEmpty else { return [] }
+        if let host { return try await host.paths(paths, in: dir, matching: .namedPipe) }
+        return try Set(paths.filter { path in
+            try Task.checkCancellation()
+            var info = stat()
+            guard lstat(dir.withSlash + path, &info) == 0 else {
+                throw UserError("Can’t verify “\(path.displayPath)”. Refresh the folder.")
+            }
+            return info.st_mode & S_IFMT == S_IFIFO
+        })
+    }
+
     func existingPaths(_ names: [String]) async throws -> Set<String> {
         if let host { return try await host.paths(names, in: dir, matching: .existing) }
         return try Set(names.filter { name in
@@ -132,6 +148,7 @@ extension SyncPlan {
         let result = try await command(dryRun: true, folders: folders).run()
         let output = try (source.host ?? destination.host).map { try result.sshOutput(for: $0.name) } ?? result.output()
         var changes: [FileChange] = []
+        var specials = [String]()
         var deleted = Set<String>()
         var newDirectories = Set<String>()
         var names = DestinationNames(directory: destination)
@@ -149,9 +166,31 @@ extension SyncPlan {
             // openrsync can report the same deletion twice for a type replacement.
             if change.kind == .delete, !deleted.insert(change.path).inserted { continue }
             try names.insert(change.name)
+            if change.isSpecial { specials.append(change.name) }
             if change.unchanged { continue }
             if change.kind == .add, change.isDirectory { newDirectories.insert(change.name) }
             changes.append(change)
+        }
+
+        // A pipe replacing a folder also produces proposed deletions for its
+        // children. Keep the entire destination subtree out of the reviewed set.
+        let pipes: Set<String>
+        if case .recovery = scope {
+            pipes = [] // Restore exactly what was archived.
+        } else {
+            pipes = try await source.namedPipes(specials)
+        }
+        if !pipes.isEmpty {
+            changes.removeAll { change in
+                if pipes.contains(change.name) { return true }
+                guard change.kind == .delete else { return false }
+                var parent = change.name.utf8[...]
+                while let slash = parent.lastIndex(of: 47) {
+                    parent = parent[..<slash]
+                    if pipes.contains(String(decoding: parent, as: UTF8.self)) { return true }
+                }
+                return false
+            }
         }
 
         // rsync's +++++++++ means a new object of this type. A different type may
@@ -189,7 +228,7 @@ extension SyncPlan {
         let paths = RecoveryPaths(ordered)
         let stamps = try await versions(of: paths)
         return SyncPreview(plan: self, folders: folders, changes: ordered, counts: counts,
-                           transferBytes: bytes, transferFiles: files, paths: paths,
+                           transferBytes: bytes, transferFiles: files, skippedPipes: pipes.sorted(), paths: paths,
                            sourceVersions: stamps.source, destinationVersions: stamps.destination,
                            checkBeforeDeleting: deferCheck)
     }
@@ -238,7 +277,7 @@ extension SyncPreview {
             }
         }
         return SyncPreview(plan: adjusted, folders: folders, changes: kept, counts: totals,
-                           transferBytes: transferBytes, transferFiles: transferFiles, paths: subset,
+                           transferBytes: transferBytes, transferFiles: transferFiles, skippedPipes: skippedPipes, paths: subset,
                            sourceVersions: stamps(sourceVersions, paths.incoming, subset.incoming),
                            destinationVersions: stamps(destinationVersions, paths.before, subset.before))
     }

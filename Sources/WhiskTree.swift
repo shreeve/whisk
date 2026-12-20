@@ -96,6 +96,8 @@ extension ParallelStage {
     require "digest/sha2"
     def scan(path, name, approved, digest, original)
       s = File.lstat(path)
+      # The private source clone may contain pipes omitted from the review.
+      return if original && s.pipe? && !approved.key?(name)
       kind = if s.directory?
         "d"
       elsif s.symlink?
@@ -110,15 +112,7 @@ extension ParallelStage {
         source = original.fetch(Integer(index))
         source += "/" + tail if tail
         if s.symlink?
-          # Whisk sees numbered roots. Never reinterpret a link across roots.
-          target = File.readlink(path)
-          depth = tail.count("/")
-          abort "Absolute link" if target.start_with?("/")
-          target.split("/").each do |part|
-            next if part.empty? || part == "."
-            depth += part == ".." ? -1 : 1
-            abort "Link leaves new folder" if depth < 0
-          end
+          abort "Link differs from source" unless File.readlink(path) == File.readlink(source)
         end
         live = File.lstat(source)
         abort "Unsupported source metadata" unless live.gid == Process.gid && live.mode == s.mode
@@ -132,7 +126,8 @@ extension ParallelStage {
       end
     end
     def check_tree(path, manifest = nil, original = nil)
-      approved = Hash[*manifest] if manifest
+      # Expanding every path and type as an argument overflows the Ruby stack on large trees.
+      approved = manifest.each_slice(2).to_h if manifest
       digest = Digest::SHA256.new
       scan(path, ".", approved, digest, original)
       abort "Incomplete folder" if approved && !approved.empty?

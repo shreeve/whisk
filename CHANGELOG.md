@@ -2,6 +2,13 @@
 
 Dates use Mountain Time. Development builds use the date the version first appeared in Git.
 
+## 0.13.1 · December 19, 2026
+
+- Directory transfers skip named pipes (FIFOs). Click the skipped count after a transfer to see the paths, or open **Show Log**.
+- PairSync preserves symbolic links as written, including absolute links and links to missing targets.
+- Fixed a stack overflow when checking large lists of files and kept the sender’s error details when a Whisk stream stops early.
+- Install [Whisk 0.2.2](https://github.com/shreeve/whisk/releases/tag/v0.2.2) on both Macs for accelerated transfers of folders containing named pipes.
+
 ## 0.13.0 · December 17, 2026
 
 - Moved **Copy** and **Sync** to the top of the window between the direction arrows. **To** marks the receiving Mac.

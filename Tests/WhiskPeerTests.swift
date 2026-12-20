@@ -3,6 +3,28 @@ import XCTest
 
 @MainActor
 final class WhiskPeerTests: XCTestCase {
+    func testSenderErrorSurvivesTruncatedPull() async throws {
+        let dir = try temporaryDirectory()
+        let tool = dir + "/sender"
+        try write(tool, """
+        #!/bin/sh
+        echo 'whisk: skipping unsafe symlink' >&2
+        echo 'whisk: "root/project/fifo": unsupported special file (socket, FIFO or device)' >&2
+        echo 'whisk: peer: failed to fill whole buffer' >&2
+        echo '{"event":"error","message":"peer: failed to fill whole buffer"}'
+        exit 1
+        """)
+        XCTAssertEqual(chmod(tool, 0o700), 0)
+        let engine = WhiskTransfer(executable: tool, control: "", peer: "peer")
+        do {
+            _ = try await engine.copySelection(["project"], source: .init(dir: dir), target: .init(dir: dir)) { _ in }
+            XCTFail("Incomplete stream was accepted")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("project/fifo"), error.localizedDescription)
+            XCTAssertTrue(error.localizedDescription.contains("unsupported special file"), error.localizedDescription)
+        }
+    }
+
     func testWhiskRequiresVerifiedBridge() async throws {
         let host = try XCTUnwrap(RemoteHost("studio"))
         let reason = expectation(description: "Missing Thunderbolt route explained")

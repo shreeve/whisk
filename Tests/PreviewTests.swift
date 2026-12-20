@@ -11,6 +11,33 @@ final class PreviewTests: XCTestCase {
         return (.init(dir: root + "/src"), .init(dir: root + "/dst"))
     }
 
+    func testSkipPipesWithoutReplacingDestinationOrFollowingLinks() async throws {
+        let (src, dst) = try pair()
+        try createFolder(src.dir + "/project")
+        try createFolder(dst.dir + "/project/occupied")
+        try write(dst.dir + "/project/occupied/keep", "untouched")
+        for name in ["pipe", "occupied"] {
+            XCTAssertEqual(mkfifo(src.dir + "/project/" + name, 0o600), 0)
+        }
+        try write(src.dir + "/project/data", "payload")
+        try FileManager.default.createSymbolicLink(atPath: src.dir + "/project/link", withDestinationPath: "pipe")
+        let plan = try SyncPlan(from: src, to: dst, mode: .mirror, scope: .selection(["project"]))
+        let preview = try await plan.preview()
+        XCTAssertFalse(preview.hasDestructiveChanges)
+        XCTAssertEqual(preview.skippedPipes, ["project/occupied", "project/pipe"])
+        let keeping = try await preview.keepingExtras()
+        XCTAssertEqual(keeping.skippedPipes, preview.skippedPipes)
+        XCTAssertFalse(preview.changes.contains { $0.name == "project/pipe" })
+        guard !preview.hasDestructiveChanges else { return }
+        let store = RecoveryStore(root: URL(fileURLWithPath: try temporaryDirectory() + "/history"))
+        _ = try await transfer(preview, store: store)
+        XCTAssertNil(try FileID.read(dst.dir + "/project/pipe"))
+        XCTAssertEqual(try String(contentsOfFile: dst.dir + "/project/occupied/keep", encoding: .utf8), "untouched")
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: dst.dir + "/project/link"), "pipe")
+        let remaining = try await plan.preview()
+        XCTAssertTrue(remaining.changes.isEmpty)
+    }
+
     func testPreviewClassifiesChangesAndLeavesBothTreesUntouched() async throws {
         let (src, dst) = try pair()
         try write(src.dir + "/update", "updated")

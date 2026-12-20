@@ -38,6 +38,11 @@ final class TransferLog {
         }
     }
 
+    func reportSkippedPipes(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        append(paths.map { "Skipped named pipe  ·  " + $0.displayPath }, isError: false)
+    }
+
     func clear() {
         entries.removeAll()
         omitted = 0
@@ -168,6 +173,7 @@ struct TransferResult {
     let detail: String
     let bytes: Int64?
     let elapsed: TimeInterval
+    let skippedPipes: [String]
     let leftRevision: UUID
     let rightRevision: UUID
 
@@ -410,6 +416,7 @@ final class Workspace {
                 guard !preview.changes.isEmpty else {
                     self.status = "No changes needed"
                     self.log.append(self.status)
+                    self.log.reportSkippedPipes(preview.skippedPipes)
                     return
                 }
                 self.activity = .saving
@@ -477,12 +484,13 @@ final class Workspace {
         log.append("✓ " + status)
         let files = receipt.files == 1 ? "1 file" : "\(receipt.files.formatted()) files"
         let detail = "\(receipt.engines)  ·  \(plan.destination.folderName)  ·  \(receipt.bytes.formattedFileSize) in \(files)"
+        log.reportSkippedPipes(receipt.skippedPipes)
         // Refresh before capturing the revisions displayed by the receipt.
         destination.refresh()
         refreshed = true
         result = TransferResult(verified: true, undo: false, destination: plan.destination,
                                 detail: detail, bytes: receipt.bytes, elapsed: Date().timeIntervalSince(started),
-                                leftRevision: left.revision, rightRevision: right.revision)
+                                skippedPipes: receipt.skippedPipes, leftRevision: left.revision, rightRevision: right.revision)
         return true
     }
 
@@ -547,9 +555,11 @@ final class Workspace {
                 let detail = verified ? "\(engineNames)  ·  \(target.folderName)  ·  \(preview.transferSummary)\(removed)"
                     : "Some changes may remain. Check the log and recovery files before trying again."
                 statusNeedsAttention = !verified
+                self.log.reportSkippedPipes(preview.skippedPipes)
                 self.result = TransferResult(verified: verified, undo: undo != nil, destination: target,
                                              detail: detail, bytes: verified ? preview.transferBytes : nil,
                                              elapsed: Date().timeIntervalSince(started),
+                                             skippedPipes: preview.skippedPipes,
                                              leftRevision: left.revision, rightRevision: right.revision)
             }
         }

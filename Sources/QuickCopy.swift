@@ -13,6 +13,7 @@ struct QuickCopy: Sendable {
     let files: Int
     let bytes: Int64
     let usedRsync: Bool
+    let skippedPipes: [String]
 
     var engines: String { usedRsync ? "Whisk + rsync" : "Whisk" }
 
@@ -125,7 +126,8 @@ struct QuickCopy: Sendable {
             }
             try await store.complete(saved, stamp: stamp)
             return QuickCopy(files: verified.files + (rest?.transferFiles ?? 0),
-                             bytes: receipt.bytes + (rest?.transferBytes ?? 0), usedRsync: command != nil)
+                             bytes: receipt.bytes + (rest?.transferBytes ?? 0), usedRsync: command != nil,
+                             skippedPipes: (verified.pipes + (rest?.skippedPipes ?? [])).sorted())
         } catch {
             if stage.recorded { try await stage.discard() }
             try Task.checkCancellation()
@@ -138,18 +140,23 @@ struct QuickCopy: Sendable {
     // One unfiltered checksum pass over just the copied roots also gives us
     // the exact Undo manifest. No preflight walk or per-file include rules.
     private static func verify(_ plan: SyncPlan, roots: [String], staged: SyncEndpoint,
-                               receipt: WhiskTransfer.Receipt) async throws -> (paths: Set<String>, files: Int) {
+                               receipt: WhiskTransfer.Receipt) async throws -> (paths: Set<String>, files: Int, pipes: [String]) {
         let check = try SyncPlan(from: plan.source, to: staged, mode: .mirror, scope: .selection(roots),
                                  checksum: true, sparseFiles: plan.sparseFiles)
         let folders = try await check.validateFolders()
         let output = try await check.command(dryRun: true, folders: folders).run().output()
         let allowed = Set(roots)
         var paths = Set<String>()
+        var missingSpecials = [String]()
         var names = DestinationNames(directory: plan.destination)
         var files = 0, bytes: Int64 = 0
         for line in output.split(separator: "\n") {
             try Task.checkCancellation()
             let entry = try FileChange(line)
+            if entry.isSpecial, entry.kind == .add, allowed.contains(entry.name.firstComponent) {
+                missingSpecials.append(entry.name)
+                continue
+            }
             guard entry.unchanged, allowed.contains(entry.name.firstComponent), paths.insert(entry.name).inserted else {
                 throw UserError("Staged copy differs at \(entry.displayPath) (\(entry.flags)).")
             }
@@ -159,9 +166,12 @@ struct QuickCopy: Sendable {
                 bytes += entry.size
             }
         }
-        guard allowed.isSubset(of: paths), paths.count + 1 == receipt.entries, bytes == receipt.bytes else {
+        // Only a confirmed source FIFO may be missing from the private copy.
+        let pipes = try await plan.source.namedPipes(missingSpecials)
+        guard pipes.count == missingSpecials.count, allowed.isSubset(of: paths),
+              paths.count + 1 == receipt.entries, bytes == receipt.bytes else {
             throw UserError("Whisk and rsync reported different contents.")
         }
-        return (paths, files)
+        return (paths, files, missingSpecials)
     }
 }
