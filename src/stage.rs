@@ -1,13 +1,14 @@
 //! PairSync's private, addition-only staging receipt. Each slot holds the
 //! SHA-256 of one metadata record in archive order, independent of writer
-//! completion order. No file contents, path lists or sidecar files.
+//! completion order. Only directories enter the private scheduling index.
 use aws_lc_rs::digest::{Context, SHA256};
+use rustix::fs::{openat, statat, AtFlags, Mode, OFlags};
 use std::collections::{HashMap, VecDeque};
-use std::ffi::OsString;
-use std::fs::{self, Metadata};
-use std::io::{self, Write};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,8 +16,9 @@ use std::time::{Duration, Instant};
 #[cfg(target_os = "macos")]
 mod bulk;
 
-pub(crate) const PEER: &str = concat!("pairsync/", env!("CARGO_PKG_VERSION"), "/stage-v3");
+pub(crate) const PEER: &str = concat!("pairsync/", env!("CARGO_PKG_VERSION"), "/stage-v4");
 type Hash = [u8; 32];
+const MAX_INDEX: usize = 512 * 1024 * 1024;
 
 fn hex(digest: Context) -> String {
     digest
@@ -153,6 +155,18 @@ impl Ledger {
         }
     }
 
+    pub fn open_root(&self) -> io::Result<File> {
+        open_root(&self.root)
+    }
+
+    pub fn open_folder(&self, root: &File, path: &Path) -> io::Result<File> {
+        let rel = path.strip_prefix(&self.root).map_err(io::Error::other)?;
+        if rel.as_os_str().is_empty() {
+            return root.try_clone();
+        }
+        folder(root, rel)
+    }
+
     fn hash(&self, path: &Path, s: &Metadata) -> io::Result<Hash> {
         let relative = path.strip_prefix(&self.root).map_err(io::Error::other)?;
         record(relative, &s.into(), None)
@@ -212,7 +226,36 @@ impl Ledger {
         Ok(())
     }
 
-    pub fn finish(&self, batch: &Path, count: u64) -> io::Result<String> {
+    pub fn finish<'a>(
+        &self,
+        batch: &Path,
+        count: u64,
+        dirs: impl Iterator<Item = &'a Path>,
+    ) -> io::Result<String> {
+        let tree = self.tree_seal(batch, count)?;
+        // Use the decoder's existing archive order. This file is a sibling
+        // in PairSync's private stage, never part of the published selection.
+        let mut index = Vec::from(tree.as_bytes());
+        for dir in dirs {
+            let name = dir.strip_prefix(&self.root).map_err(io::Error::other)?;
+            if !name.as_os_str().is_empty() {
+                index.extend_from_slice(name.as_os_str().as_bytes());
+                index.push(0);
+                if index.len() > MAX_INDEX {
+                    return Err(io::Error::other("staged folder index too large"));
+                }
+            }
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(index_path(batch)?)?;
+        file.write_all(&index)?;
+        Ok(index_seal(&index))
+    }
+
+    fn tree_seal(&self, batch: &Path, count: u64) -> io::Result<String> {
         let mut slots = self.slots.lock().unwrap();
         if slots.len() as u64 != count || slots.is_empty() {
             return Err(io::Error::other("incomplete staged selection"));
@@ -234,6 +277,54 @@ impl Ledger {
     }
 }
 
+fn index_path(batch: &Path) -> io::Result<PathBuf> {
+    let mut name = batch
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing batch"))?
+        .to_owned();
+    name.push(".folders");
+    Ok(batch.with_file_name(name))
+}
+
+fn index_seal(index: &[u8]) -> String {
+    let mut hash = Context::new(&SHA256);
+    hash.update(index);
+    hex(hash)
+}
+
+fn changed() -> io::Error {
+    io::Error::other("The staged folder changed")
+}
+
+// The expected seal comes from the authenticated receiver, never the disk.
+// Check it before using a single folder name for speculative I/O.
+pub(crate) fn check_folders(root: &Path, expected: &str) -> io::Result<String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(index_path(root)?)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+        return Err(changed());
+    }
+    if meta.len() > MAX_INDEX as u64 {
+        return Err(changed());
+    }
+    let mut index = Vec::with_capacity(meta.len() as usize);
+    file.take(meta.len() + 1).read_to_end(&mut index)?;
+    if index.len() < 64 || index.len() as u64 != meta.len() || index_seal(&index) != expected {
+        return Err(changed());
+    }
+    let (tree, names) = index.split_at(64);
+    let tree = std::str::from_utf8(tree).map_err(|_| changed())?;
+    let result = check_with(root, threads(), names)?;
+    let (actual, tail) = result.split_once(':').ok_or_else(changed)?;
+    if actual != tree {
+        return Err(changed());
+    }
+    Ok(format!("{expected}:{tail}"))
+}
+
 struct Check {
     seal: Context,
     undo: Context,
@@ -244,10 +335,10 @@ struct Check {
     next: Instant,
 }
 
-// Prefetch only a sliding window of sibling directories. Workers never
-// wait on their children. The consumer alone advances both ordered hashes.
+// Bound the metadata in each prefetched result. Only the ordered consumer
+// opens exceptionally wide fallback listings, retaining names without stamps.
 #[cfg(target_os = "macos")]
-const MAX_CHILDREN: usize = 4096;
+const MAX_CHILDREN: usize = 16384;
 struct Child {
     name: OsString,
     directory: bool,
@@ -259,21 +350,67 @@ struct Directory {
     children: Option<Vec<Child>>,
 }
 
+#[cfg(test)]
 fn stat(path: &Path) -> io::Result<Stamp> {
     fs::symlink_metadata(path)
         .map(|s| Stamp::from(&s))
         .map_err(|e| io::Error::new(e.kind(), format!("{path:?}: {e}")))
 }
 
-fn directory(path: &Path, _buf: &mut [u8]) -> io::Result<Directory> {
-    let stamp = stat(path)?;
-    if !stamp.is_dir() {
-        return Err(io::Error::other(format!(
-            "staged folder replaced: {path:?}"
-        )));
-    }
+fn open_root(root: &Path) -> io::Result<File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root)
+}
+
+// Resolve each indexed folder below the pinned batch, even if a parent
+// was replaced with a link after the writer finished.
+fn folder(root: &File, path: &Path) -> io::Result<File> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
     #[cfg(target_os = "macos")]
-    if let Some(mut children) = bulk::read(path, _buf)? {
+    {
+        let no_links = OFlags::from_bits_retain(libc::O_NOFOLLOW_ANY as _);
+        Ok(openat(root, path, flags | no_links, Mode::empty())?.into())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut fd = root.try_clone()?;
+        for name in path {
+            fd = openat(&fd, name, flags | OFlags::NOFOLLOW, Mode::empty())?.into();
+        }
+        Ok(fd)
+    }
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn child_stamp(dir: &File, name: &OsStr) -> io::Result<Stamp> {
+    let s = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    Ok(Stamp {
+        dev: s.st_dev as u64,
+        ino: s.st_ino as u64,
+        mode: s.st_mode as u32,
+        uid: s.st_uid,
+        gid: s.st_gid,
+        len: s.st_size as u64,
+        blocks: s.st_blocks as u64,
+        nlink: s.st_nlink as u64,
+        mtime: s.st_mtime as i64,
+        mtime_nsec: s.st_mtime_nsec as i64,
+        ctime: s.st_ctime as i64,
+        ctime_nsec: s.st_ctime_nsec as i64,
+    })
+}
+
+fn directory(dir: &File, _buf: &mut [u8]) -> io::Result<Directory> {
+    let stamp = Stamp::from(&dir.metadata()?);
+    #[cfg(target_os = "macos")]
+    if let Some(mut children) = bulk::read(dir, _buf)? {
+        for child in &mut children {
+            if !child.directory && child.stamp.is_none() {
+                child.stamp = Some(child_stamp(dir, &child.name)?);
+            }
+        }
         children.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         return Ok(Directory {
             stamp,
@@ -284,6 +421,54 @@ fn directory(path: &Path, _buf: &mut [u8]) -> io::Result<Directory> {
         stamp,
         children: None,
     })
+}
+
+enum Listing {
+    Batch(std::vec::IntoIter<Child>),
+    Names(File, std::vec::IntoIter<OsString>),
+}
+
+impl Listing {
+    fn new(root: &File, path: &Path, dir: Directory) -> io::Result<Self> {
+        if let Some(children) = dir.children {
+            return Ok(Self::Batch(children.into_iter()));
+        }
+        let fd = if path.as_os_str().is_empty() {
+            root.try_clone()?
+        } else {
+            folder(root, path)?
+        };
+        if Stamp::from(&fd.metadata()?) != dir.stamp {
+            return Err(changed());
+        }
+        let mut names = Vec::new();
+        for entry in rustix::fs::Dir::read_from(&fd)? {
+            let item = entry?;
+            let bytes = item.file_name().to_bytes();
+            if !matches!(bytes, b"." | b"..") {
+                names.push(OsStr::from_bytes(bytes).to_owned());
+            }
+        }
+        names.sort_unstable();
+        Ok(Self::Names(fd, names.into_iter()))
+    }
+
+    fn next(&mut self) -> io::Result<Option<Child>> {
+        match self {
+            Self::Batch(items) => Ok(items.next()),
+            Self::Names(fd, items) => {
+                let Some(name) = items.next() else {
+                    return Ok(None);
+                };
+                let s = child_stamp(fd, &name)?;
+                Ok(Some(Child {
+                    name,
+                    directory: s.is_dir(),
+                    stamp: Some(s),
+                }))
+            }
+        }
+    }
 }
 
 type Reply = mpsc::Sender<io::Result<Directory>>;
@@ -301,7 +486,11 @@ impl Pool {
         Ok(rx)
     }
 
-    fn start<'a, 'env>(scope: &'a std::thread::Scope<'a, 'env>, count: usize) -> io::Result<Self> {
+    fn start<'a, 'env>(
+        scope: &'a std::thread::Scope<'a, 'env>,
+        count: usize,
+        root: &'env File,
+    ) -> io::Result<Self> {
         let (send, rx) = mpsc::sync_channel::<(PathBuf, Reply)>(count * 2);
         let jobs = Arc::new(Mutex::new(rx));
         for _ in 0..count {
@@ -311,7 +500,8 @@ impl Pool {
                 loop {
                     let job = jobs.lock().unwrap().recv();
                     let Ok((path, reply)) = job else { break };
-                    let _ = reply.send(directory(&path, &mut buf));
+                    let _ =
+                        reply.send(folder(root, &path).and_then(|dir| directory(&dir, &mut buf)));
                 }
             })?;
         }
@@ -354,105 +544,18 @@ impl Check {
         }
         Ok(())
     }
-    fn visit(
-        &mut self,
-        pool: &Pool,
-        root: &Path,
-        path: &mut PathBuf,
-        dir: Directory,
-    ) -> io::Result<()> {
-        let name = if path == root {
-            Path::new(".")
-        } else {
-            path.strip_prefix(root).map_err(io::Error::other)?
-        };
-        self.add(name, &dir.stamp)?;
-        let Some(children) = dir.children else {
-            // Portable and wide-directory fallback: retain names only.
-            let mut names = fs::read_dir(&*path)?
-                .map(|e| e.map(|item| item.file_name()))
-                .collect::<io::Result<Vec<_>>>()?;
-            names.sort_unstable();
-            for child in names {
-                path.push(child);
-                let s = stat(path)?;
-                if s.is_dir() {
-                    let dir = pool
-                        .load(path.to_owned())?
-                        .recv()
-                        .map_err(io::Error::other)??;
-                    self.visit(pool, root, path, dir)?;
-                } else {
-                    self.add(path.strip_prefix(root).map_err(io::Error::other)?, &s)?;
-                }
-                path.pop();
-            }
-            return Ok(());
-        };
-        // Start one directory at a time. Widen only for siblings of a
-        // leaf. Never retain speculative metadata across a deeper subtree.
-        let mut ahead = 0;
-        let mut width = 1;
-        let mut pending = VecDeque::new();
-        let mut descended = false;
-        for (index, child) in children.iter().enumerate() {
-            if child.directory {
-                while pending.len() < width && ahead < children.len() {
-                    let next = &children[ahead];
-                    if next.directory {
-                        pending.push_back(pool.load(path.join(&next.name))?);
-                    }
-                    ahead += 1;
-                }
-                let sub = pending
-                    .pop_front()
-                    .unwrap()
-                    .recv()
-                    .map_err(io::Error::other)??;
-                if sub
-                    .children
-                    .as_ref()
-                    .is_some_and(|items| items.iter().all(|c| !c.directory))
-                {
-                    width = pool.window;
-                } else {
-                    pending.clear();
-                    ahead = index + 1;
-                    width = 1;
-                    descended = true;
-                }
-                path.push(&child.name);
-                self.visit(pool, root, path, sub)?;
-            } else {
-                path.push(&child.name);
-                let fresh;
-                let s = match &child.stamp {
-                    Some(s) if !descended => s,
-                    _ => {
-                        fresh = stat(path)?;
-                        &fresh
-                    }
-                };
-                if s.is_dir() {
-                    return Err(io::Error::other(format!("staged entry replaced: {path:?}")));
-                }
-                self.add(path.strip_prefix(root).map_err(io::Error::other)?, s)?;
-            }
-            path.pop();
-        }
-        Ok(())
-    }
 }
 
-// Read-only and independent of the writer. PairSync alone authorizes renames.
-pub(crate) fn check(root: &Path) -> io::Result<String> {
-    let threads = std::thread::available_parallelism()
+// The writer knows the complete folder schedule, including non-leaf
+// siblings. Schedule each folder once. Do not discard results when depth
+// changes or submit individual jobs for regular files.
+pub(crate) fn threads() -> usize {
+    std::thread::available_parallelism()
         .map_or(2, usize::from)
-        .min(8);
-    check_with(root, threads)
+        .min(8)
 }
 
-fn check_with(root: &Path, threads: usize) -> io::Result<String> {
+fn check_with(root: &Path, threads: usize, names: &[u8]) -> io::Result<String> {
     let mut check = Check {
         seal: Context::new(&SHA256),
         undo: Context::new(&SHA256),
@@ -462,10 +565,64 @@ fn check_with(root: &Path, threads: usize) -> io::Result<String> {
         bytes: 0,
         next: Instant::now(),
     };
-    let dir = directory(root, &mut vec![0; 64 * 1024])?;
-    std::thread::scope(|scope| {
-        let pool = Pool::start(scope, threads)?;
-        check.visit(&pool, root, &mut root.to_owned(), dir)
+    let mut dirs = names.split(|&b| b == 0);
+    if dirs.next_back() != Some(&[][..]) {
+        return Err(changed());
+    }
+    let fd = open_root(root)?;
+    std::thread::scope(|scope| -> io::Result<()> {
+        let pool = Pool::start(scope, threads, &fd)?;
+        let mut pending = VecDeque::new();
+        let mut path = PathBuf::new();
+        let mut stack = Vec::new();
+        let mut dir = directory(&fd, &mut vec![0; 64 * 1024])?;
+        check.add(Path::new("."), &dir.stamp)?;
+        loop {
+            while pending.len() < pool.window {
+                let Some(bytes) = dirs.next() else { break };
+                let rel = Path::new(OsStr::from_bytes(bytes));
+                if bytes.is_empty()
+                    || !rel
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+                {
+                    return Err(changed());
+                }
+                pending.push_back((bytes, pool.load(rel.to_owned())?));
+            }
+            stack.push(Listing::new(&fd, &path, dir)?);
+            loop {
+                let Some(children) = stack.last_mut() else {
+                    return if pending.is_empty() && dirs.next().is_none() {
+                        Ok(())
+                    } else {
+                        Err(changed())
+                    };
+                };
+                let Some(child) = children.next()? else {
+                    stack.pop();
+                    path.pop();
+                    continue;
+                };
+                path.push(&child.name);
+                let rel = path.as_path();
+                if child.directory {
+                    let (expected, rx) = pending.pop_front().ok_or_else(changed)?;
+                    if rel.as_os_str().as_bytes() != expected {
+                        return Err(changed());
+                    }
+                    dir = rx.recv().map_err(io::Error::other)??;
+                    check.add(rel, &dir.stamp)?;
+                    break;
+                }
+                let stamp = child.stamp.as_ref().ok_or_else(changed)?;
+                if stamp.is_dir() {
+                    return Err(changed());
+                }
+                check.add(rel, stamp)?;
+                path.pop();
+            }
+        }
     })?;
     let logical = check.bytes;
     for (expected, seen, size, first) in check.links.into_values() {
@@ -490,6 +647,85 @@ fn check_with(root: &Path, threads: usize) -> io::Result<String> {
 mod tests {
     use super::*;
     use crate::{plan::Filters, receiver::receive, sender::Source, ENCODER, ROOT};
+
+    fn schedule(root: &Path) -> io::Result<Vec<u8>> {
+        fn collect(root: &Path, path: &Path, buf: &mut Vec<u8>) -> io::Result<()> {
+            let mut children = fs::read_dir(path)?.collect::<io::Result<Vec<_>>>()?;
+            children.sort_unstable_by_key(|d| d.file_name());
+            for child in children {
+                if child.file_type()?.is_dir() {
+                    let p = child.path();
+                    buf.extend_from_slice(p.strip_prefix(root).unwrap().as_os_str().as_bytes());
+                    buf.push(0);
+                    collect(root, &p, buf)?;
+                }
+            }
+            Ok(())
+        }
+        let mut buf = Vec::new();
+        collect(root, root, &mut buf)?;
+        Ok(buf)
+    }
+    fn check(root: &Path) -> io::Result<String> {
+        check_with(root, threads(), &schedule(root)?)
+    }
+
+    #[test]
+    fn never_open_a_swapped_ancestor() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        fs::create_dir(other.path().join("inner"))?;
+        std::os::unix::fs::symlink(other.path(), temp.path().join("redirect"))?;
+        let root = open_root(temp.path())?;
+        assert!(folder(&root, Path::new("redirect/inner")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_folders_detect_deep_edits_and_preserve_order() -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let src = tempfile::tempdir()?;
+        let folder = src.path().join("nested");
+        fs::create_dir(&folder)?;
+        for i in 0..300 {
+            let path = folder.join(format!("dir-{i}")).join("empty");
+            fs::create_dir_all(&path)?;
+            fs::write(path.with_file_name("leaf"), b"data")?;
+        }
+        let mut archive = Vec::new();
+        let source = Source {
+            disk: src.path(),
+            member: Path::new(ROOT),
+            staging_name: None,
+            filters: None,
+        };
+        ENCODER.send(&source, &mut archive)?;
+        let filters = Filters {
+            stage_receipt: true,
+            ..Default::default()
+        };
+        let stage = tempfile::tempdir()?;
+        let received = receive(archive.as_slice(), stage.path(), 4, &filters, |_| {})?;
+        received.finish_directories()?;
+        let batch = stage.path().join("batch");
+        fs::rename(stage.path().join(ROOT), &batch)?;
+        let seal = received.stage_seal(&batch)?.unwrap();
+        let file = index_path(&batch)?;
+        let index = fs::read(&file)?;
+        assert_eq!(&index[64..], schedule(&batch)?);
+        assert_eq!(
+            check_folders(&batch, &seal)?.split_once(':').unwrap().1,
+            check(&batch)?.split_once(':').unwrap().1
+        );
+        let leaf = batch.join("nested/dir-12/leaf");
+        fs::write(&file, &index[..index.len() - 1])?;
+        assert!(check_folders(&batch, &seal).is_err());
+        fs::write(&file, &index)?;
+        assert!(check_folders(&batch, &seal).is_ok());
+        fs::set_permissions(&leaf, fs::Permissions::from_mode(0o400))?;
+        assert!(check_folders(&batch, &seal).is_err());
+        Ok(())
+    }
 
     #[test]
     fn receipt_matches_real_tree_and_rejects_edits() -> io::Result<()> {
@@ -524,7 +760,11 @@ mod tests {
             let batch = stage.path().join("batch");
             fs::rename(stage.path().join(ROOT), &batch)?;
             let seal = received.stage_seal(&batch)?.unwrap();
-            let checked = check(&batch)?;
+            let checked = check_folders(&batch, &seal)?;
+            assert_eq!(
+                checked.split_once(':').unwrap().1,
+                check(&batch)?.split_once(':').unwrap().1
+            );
             let parts: Vec<_> = checked.split(':').collect();
             assert_eq!(parts[0], seal);
             assert_eq!(parts[1], received.entries.to_string());
@@ -532,7 +772,7 @@ mod tests {
             assert_eq!(parts[3], received.bytes.to_string());
             assert_eq!(parts[4], (received.bytes + 10).to_string());
             fs::write(batch.join("tree/f0"), b"xyz")?;
-            assert_ne!(check(&batch)?.split(':').next(), Some(seal.as_str()));
+            assert!(check_folders(&batch, &seal).is_err());
             fs::hard_link(batch.join("tree/alpha"), stage.path().join("outside"))?;
             assert!(check(&batch).is_err());
         }
@@ -586,7 +826,7 @@ mod tests {
         visit(root, root, &mut seal, &mut undo)?;
         let expected = format!("{}:113:54:195:199:{}", hex(seal), hex(undo));
         for n in [1, 2, 8] {
-            assert_eq!(check_with(root, n)?, expected);
+            assert_eq!(check_with(root, n, &schedule(root)?)?, expected);
         }
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(tree.join("d02/data"), fs::Permissions::from_mode(0o600))?;
@@ -607,7 +847,7 @@ mod tests {
         for i in 0..=MAX_CHILDREN {
             fs::File::create(root.path().join(format!("f{i}")))?;
         }
-        assert!(bulk::read(root.path(), &mut vec![0; 64 * 1024])?.is_none());
+        assert!(bulk::read(&File::open(root.path())?, &mut vec![0; 64 * 1024])?.is_none());
         let result = check(root.path())?;
         assert_eq!(
             result.split(':').nth(2).unwrap().parse::<usize>().unwrap(),

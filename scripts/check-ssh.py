@@ -209,7 +209,7 @@ def check(root):
             args = [BIN, '--json', *options, '--stage-receipt', '--files-from0', '--', source, dest]
             events = sp.check_output(args, input=b'sub\0file\0', cwd=root, env=env, timeout=30)
             receipt = json.loads(events.splitlines()[-1])
-            result = sp.check_output([BIN, '--whisk-check-stage'], input=os.fsencode(batch))
+            result = sp.check_output([BIN, '--whisk-check-folders'], input=receipt['stage_seal'].encode()+b'\0'+os.fsencode(batch))
             seal, entries, files, size, logical, undo = result.decode().splitlines()[-1].split(':')
             assert seal == receipt['stage_seal'] and len(seal) == len(undo) == 64
             extras = list((fixture / 'sub').glob('f*'))

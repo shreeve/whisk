@@ -1,14 +1,12 @@
 //! Darwin's packed getattrlistbulk records, without following symlinks.
 //! Use only complete regular-file results. Directories need st_size and
-//! symlink, special, or incomplete records go through symlink_metadata.
+//! symlink, special, or incomplete records go through non-following statat calls.
 use super::{Child, Stamp};
 use std::ffi::OsString;
-use std::fs::OpenOptions;
+use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
 
 const COMMON: u32 = libc::ATTR_CMN_RETURNED_ATTRS
     | libc::ATTR_CMN_NAME
@@ -74,11 +72,7 @@ fn parse(row: &[u8]) -> Option<Child> {
     })
 }
 
-pub(super) fn read(path: &Path, buf: &mut [u8]) -> io::Result<Option<Vec<Child>>> {
-    let dir = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(path)?;
+pub(super) fn read(dir: &File, buf: &mut [u8]) -> io::Result<Option<Vec<Child>>> {
     let mut attrs = libc::attrlist {
         bitmapcount: 5,
         reserved: 0,
@@ -142,7 +136,8 @@ mod tests {
             std::fs::write(path.join(format!("payload {n}")), vec![3; n * 257])?;
         }
         std::fs::hard_link(path.join("payload 1"), path.join("alias"))?;
-        let rows = read(path, &mut [0; 2048])?.expect("expected complete Darwin metadata");
+        let rows =
+            read(&File::open(path)?, &mut [0; 2048])?.expect("expected complete Darwin metadata");
         assert_eq!(rows.len(), 73);
         for child in rows {
             let original = super::super::stat(&path.join(&child.name))?;

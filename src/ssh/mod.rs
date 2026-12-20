@@ -339,10 +339,13 @@ pub fn helper(mode: &OsStr) -> io::Result<()> {
             println!("{}", stage::PEER);
             Ok(())
         }
-        Some("--whisk-check-stage") => {
+        Some("--whisk-check-folders") => {
             let mut path = String::new();
             io::stdin().read_to_string(&mut path)?;
-            println!("{}", stage::check(Path::new(&path))?);
+            let (seal, root) = path
+                .split_once('\0')
+                .ok_or_else(|| io::Error::other("missing index seal"))?;
+            println!("{}", stage::check_folders(Path::new(root), seal)?);
             Ok(())
         }
         Some("--whisk-peer") => peer(io::stdin().lock(), io::stdout().lock()),

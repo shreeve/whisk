@@ -124,11 +124,60 @@ impl Prepared {
 
     // Children and links change their parent timestamps. Finalize deepest first.
     pub fn finish_directories(&self) -> io::Result<()> {
-        for (path, attrs, index) in self.directories.iter().rev() {
-            attrs.apply(path)?;
-            if let Some(ledger) = &self.ledger {
-                ledger.put(*index, path, &fs::symlink_metadata(path)?)?;
+        let Some(ledger) = &self.ledger else {
+            for (path, attrs, _) in self.directories.iter().rev() {
+                attrs.apply(path)?;
             }
+            return Ok(());
+        };
+        let root = ledger.open_root()?;
+        let apply = |i: usize| -> io::Result<()> {
+            let (path, attrs, index) = &self.directories[i];
+            let dir = ledger.open_folder(&root, path).map_err(|e| at(path, e))?;
+            filetime::set_file_handle_times(&dir, None, Some(attrs.modified))
+                .map_err(|e| at(path, e))?;
+            dir.set_permissions(Permissions::from_mode(attrs.mode))
+                .map_err(|e| at(path, e))?;
+            ledger.put(*index, path, &dir.metadata()?)
+        };
+        // A restrictive chmod must wait for every child. Files at the same
+        // depth have no ordering dependency. Keep receipt slots in wire order.
+        let mut levels = Vec::<Vec<usize>>::new();
+        for (i, (path, _, _)) in self.directories.iter().enumerate() {
+            let depth = path.components().count();
+            if depth >= levels.len() {
+                levels.resize_with(depth + 1, Vec::new);
+            }
+            levels[depth].push(i);
+        }
+        let workers = crate::stage::threads();
+        for level in levels.iter().rev() {
+            crate::check_cancelled()?;
+            if level.len() < 256 || workers == 1 {
+                for &i in level {
+                    apply(i)?;
+                }
+                continue;
+            }
+            thread::scope(|scope| -> io::Result<()> {
+                let mut jobs = Vec::new();
+                for chunk in level.chunks(level.len().div_ceil(workers)) {
+                    jobs.push(thread::Builder::new().spawn_scoped(
+                        scope,
+                        move || -> io::Result<()> {
+                            for &i in chunk {
+                                apply(i)?;
+                            }
+                            Ok(())
+                        },
+                    )?);
+                }
+                for job in jobs {
+                    job.join()
+                        .map_err(|_| io::Error::other("folder writer panicked"))??;
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -136,7 +185,13 @@ impl Prepared {
     pub fn stage_seal(&self, batch: &Path) -> io::Result<Option<String>> {
         self.ledger
             .as_ref()
-            .map(|ledger| ledger.finish(batch, self.entries - self.skipped.len() as u64))
+            .map(|ledger| {
+                ledger.finish(
+                    batch,
+                    self.entries - self.skipped.len() as u64,
+                    self.directories.iter().map(|d| d.0.as_path()),
+                )
+            })
             .transpose()
     }
 
