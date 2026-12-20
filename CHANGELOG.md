@@ -4,6 +4,8 @@ Dates use Mountain Time.
 
 ## Unreleased
 
+- Check staged PairSync folders with bounded parallel readers and batched metadata on macOS. The private helper uses `stage-v3` and produces the same ordered staging and Undo fingerprints.
+
 - Provide an optional metadata receipt and native staging check for PairSync. Its private peer handles live directory changes. Ordinary Whisk copies retain their existing behavior.
 
 ## 0.3.0 · December 19, 2026

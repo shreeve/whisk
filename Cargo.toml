@@ -8,6 +8,7 @@ repository = "https://github.com/shreeve/whisk"
 publish = false
 
 [dependencies]
+libc = "0.2"
 aws-lc-rs = { version = "1", default-features = false }
 tar = { version = "0.4.46", default-features = false }
 filetime = "=0.2.26"
