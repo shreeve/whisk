@@ -2,6 +2,12 @@
 
 Dates use Mountain Time. Development builds use the date the version first appeared in Git.
 
+## 0.15.1 · December 20, 2026
+
+- Whisk collects metadata while copying new items. One native check prepares Undo and validates the staged files before they appear in the destination.
+- Direct copies tolerate additions and removals inside a live source folder. Run Sync again to reconcile later changes.
+- PairSync rechecks existing files before rsync writes and protects edits made while a mixed transfer finishes.
+
 ## 0.15.0 · December 20, 2026
 
 - PairSync skips the extra content reread after ordinary transfers by default. Turn on **Verify contents after transfer** for a separate checksum comparison. Recovery backups and Undo still use checksums.

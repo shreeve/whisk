@@ -104,6 +104,18 @@ One 0.15.0 development run, with 1,000,000 six-byte files in 1,101 directories. 
 
 Peak resident memory reported by the test process during these comparisons was 94.6 MB. That excludes the separate Whisk, rsync and helper processes, the other Mac and filesystem caches. A separate synthetic test of parsing, counting and collision checking one million unchanged rows took 2.63 seconds with a 109 MB test-process peak. A million **changed** rows requiring full review or Undo expansion can use considerably more memory.
 
+### Receiver metadata on the same million-file workload
+
+December 20, 2026. One push per build over the same verified Thunderbolt link. The times below include collecting metadata on the receiver. A separate full comparison returned no changes on each run. A subsequent edit on each Mac produced the two expected paths. No optional full content comparison was requested.
+
+| Build | Through Whisk acknowledgment | Finish and record Undo | End to end |
+| --- | ---: | ---: | ---: |
+| 0.15.0 development baseline | 21.313 s | 15.345 s | 36.658 s |
+| Initial native receipt prototype | 23.207 s | 6.924 s | 30.131 s |
+| 0.15.1 development | 23.080 s | 6.473 s | 29.553 s |
+
+The last run spent 58% less time finishing and 19% less time overall. The receiver allocates 32 bytes per entry for the receipt plus vector capacity, directories, links and transfer buffers. The final metadata walk streams the check and Undo digests. The 10,000-file plus 1 GiB benchmark took a median 1.088 s over three runs versus 1.086 s on the baseline. This workload showed no material end-to-end difference. These are separate runs under ordinary machine load. File count, path lengths, caches and disk activity affect timing.
+
 ### Before and after
 
 Independent medians of three trials per revision. Each trial copied one new folder containing 10,000 small files and one 1 GiB random file. The first preview follows the copy and the second repeats it. The third preview must find exactly one edited source file. The baseline uses the same test harness with production sources at `1355329`. The new default trades the independent checksum reread for metadata and receipt checks. Enable **Verify contents after transfer** to request the extra content comparison.

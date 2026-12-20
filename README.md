@@ -24,7 +24,7 @@
 
 **Apple silicon · macOS 27 or later · rsync 3**
 
-[PairSync 0.15.0](https://github.com/shreeve/pairsync/releases/tag/v0.15.0) includes Whisk 0.3.0 for optional [Thunderbolt acceleration](#how-pairsync-chooses-a-transfer). The app and disk image are signed with Developer ID and notarized by Apple. PairSync updates its built-in helper. If you also use the standalone Whisk app, update it separately through **Whisk → Check for Updates…**.
+[PairSync 0.15.1](https://github.com/shreeve/pairsync/releases/tag/v0.15.1) includes Whisk 0.3.0 for optional [Thunderbolt acceleration](#how-pairsync-chooses-a-transfer). The app and disk image are signed with Developer ID and notarized by Apple. PairSync updates its built-in helper. If you also use the standalone Whisk app, update it separately through **Whisk → Check for Updates…**.
 
 ### Homebrew
 
@@ -117,9 +117,11 @@ On supported Macs a repeat preview can skip unchanged subfolders after a clean c
 
 ## How PairSync chooses a transfer
 
-PairSync checks the selected names first. With Whisk enabled on a verified cable, Copy and Quick Sync stream eligible missing items together without a recursive dry run. For a mixed Quick Sync, rsync compares the other selected names in parallel. PairSync checks the private copy before publishing the new items and records what it needs for Undo. The byte counter starts without a total because the stream discovers the files as it goes. The **Thunderbolt** label shows which connection is active. During a copy, the badge beside the progress bar identifies the engine moving data. The completed transfer and **Show Log** record which engines contributed.
+PairSync checks the selected names first. With Whisk enabled on a verified cable, Copy and Quick Sync stream eligible missing items together without a recursive dry run. For a mixed Quick Sync, rsync compares the other selected names in parallel. PairSync checks the private copy before publishing the new items and records what it needs for Undo. Whisk records metadata while writing. One independent metadata check on the receiving Mac also prepares Undo. The byte counter starts without a total because the stream discovers the files as it goes. The **Thunderbolt** label shows which connection is active. During a copy, the badge beside the progress bar identifies the engine moving data. The completed transfer and **Show Log** record which engines contributed.
 
-- **Whisk** can send thousands of new files and folders in one encrypted stream. Enable both **Settings → Sync → Accelerate additions over SSH** and **Use Whisk on Thunderbolt**. The second option is off by default. Every packaged 0.15.0 build includes the [Whisk](https://github.com/shreeve/whisk) command-line helper. On compatible Macs, PairSync uses the verified SSH login to install a matching private copy at `~/.local/lib/pairsync/0.3.0/whisk` on the peer. Updating PairSync updates its bundled helper. The standalone Whisk app and CLI remain independent.
+A direct copy reads a live folder. A file added after Whisk lists its directory can wait until the next sync. A nested item that disappears before Whisk starts sending it can be omitted. Already copied items can remain even if the source later removes them. Run Sync again to compare. Destination extras stay in place unless you review and select **Delete extras**. A selected folder replacement or a change during a file read can still stop the copy.
+
+- **Whisk** can send thousands of new files and folders in one encrypted stream. Enable both **Settings → Sync → Accelerate additions over SSH** and **Use Whisk on Thunderbolt**. The second option is off by default. Every packaged 0.15.1 build includes the [Whisk](https://github.com/shreeve/whisk) command-line helper. On compatible Macs, PairSync uses the verified SSH login to install a matching private copy under `~/.local/lib/pairsync/0.3.0/` on the peer. Direct selections use the separate `stage-v2/whisk` helper. Updating PairSync updates its bundled helper. The standalone Whisk app and CLI remain independent.
 - **SFTP** can use up to four channels for eligible new files of at least 256 MiB when Whisk is unavailable or disabled.
 - **rsync** handles changes to existing files, so it can reuse matching blocks. It also handles local copies, reviewed deletions, Undo, and replacements. Turn off **Accelerate additions over SSH** to use rsync alone.
 
@@ -200,14 +202,16 @@ Use **⇧⌘.** to toggle hidden files, **⌘,** for Settings, **⌘F** to focus
 
 ## Build from source
 
-Use an Apple silicon Mac with Swift 6, the macOS 27 SDK, current stable Rust with Cargo, and CMake. SwiftPM downloads the pinned Sparkle framework. Packaging builds the CLI from [Whisk 0.3.0 source](https://github.com/shreeve/whisk/tree/2fe4d76a539cc8310a75b34ea98539a43ce75ff1) with its locked dependencies. The script checks version 0.3.0 and protocol `WHISK-8`.
+Use an Apple silicon Mac with Swift 6, the macOS 27 SDK, current stable Rust with Cargo, and CMake. SwiftPM downloads the pinned Sparkle framework. Packaging compiles the matching [Whisk source](https://github.com/shreeve/whisk) with locked dependencies. PairSync 0.15.1 uses [Whisk a24543c](https://github.com/shreeve/whisk/tree/a24543ce4593729925650d7eaaf823bfd77c0471) for the staging receipt extension. The tagged 0.3.0 source alone lacks that extension. The script checks version 0.3.0, protocol `WHISK-8`, and the private staging protocol.
 
-From the PairSync root, use an existing matching checkout at `../whisk` or set `WHISK_SOURCE` to its absolute path. To get the tested revision in a separate directory on a fresh machine, run this once.
+Use the matching checkout at `../whisk` or set `WHISK_SOURCE` to its absolute path. For a separate checkout of the pinned source, run the following from the PairSync repository.
 
 ```sh
-export WHISK_SOURCE="$PWD/../whisk-pairsync-0.3.0"
+export WHISK_SOURCE="$PWD/../whisk-pairsync-0.15.1"
 git clone https://github.com/shreeve/whisk.git "$WHISK_SOURCE"
-git -C "$WHISK_SOURCE" switch --detach 2fe4d76a539cc8310a75b34ea98539a43ce75ff1
+git -C "$WHISK_SOURCE" switch --detach a24543ce4593729925650d7eaaf823bfd77c0471
+cargo build --release --locked --bin whisk --manifest-path "$WHISK_SOURCE/Cargo.toml" --target-dir "$WHISK_SOURCE/target"
+"$WHISK_SOURCE/target/release/whisk" --whisk-stage-protocol  # pairsync/0.3.0/stage-v2
 ```
 
 Build and open the development app in the same shell.
@@ -227,6 +231,6 @@ swift test                     # Local tests without SSH or a hardware peer
 ./Scripts/test-remote.sh -c release -Xswiftc -warnings-as-errors
 ```
 
-The Swift suite runs without a Whisk checkout. Six physical Thunderbolt checks require a separate [two-Mac run](HANDOFF.md#two-mac-whisk-check). The loopback script uses private temporary keys and a random port on 127.0.0.1. It needs no changes to Remote Login or your SSH configuration. See [HANDOFF.md](HANDOFF.md) for the architecture, the packaged-window test, and checks on a second Mac.
+The Swift suite runs without a Whisk checkout. Seven physical Thunderbolt checks require a separate [two-Mac run](HANDOFF.md#two-mac-whisk-check). The loopback script uses private temporary keys and a random port on 127.0.0.1. It needs no changes to Remote Login or your SSH configuration. See [HANDOFF.md](HANDOFF.md) for the architecture, the packaged-window test, and checks on a second Mac.
 
 [Changelog](CHANGELOG.md) · MIT license

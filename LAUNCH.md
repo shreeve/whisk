@@ -10,7 +10,7 @@ env -u CODESIGN_IDENTITY ./Scripts/build-app.sh --dmg
 ./Scripts/test-window.swift
 ```
 
-The optional [window test](HANDOFF.md#test-the-packaged-window) requires a logged-in desktop and Accessibility access for your terminal. Run `open dist/PairSync.app` to try the app manually. Verify the packaged helper with `dist/PairSync.app/Contents/MacOS/whisk --version` and `dist/PairSync.app/Contents/MacOS/whisk --whisk-protocol`. Expect `whisk 0.3.0` and `WHISK-8`.
+The optional [window test](HANDOFF.md#test-the-packaged-window) requires a logged-in desktop and Accessibility access for your terminal. Run `open dist/PairSync.app` to try the app manually. Verify the packaged helper with `dist/PairSync.app/Contents/MacOS/whisk --version` and `dist/PairSync.app/Contents/MacOS/whisk --whisk-protocol`. Expect `whisk 0.3.0` and `WHISK-8`. Also check that `dist/PairSync.app/Contents/MacOS/whisk --whisk-stage-protocol` returns `pairsync/0.3.0/stage-v2`.
 
 Omit `--dmg` for an app-only build. With no identity set, the script signs the complete app ad hoc for local use. It checks the arm64 executable, validates the property list and signature, and verifies the image checksum. It also mounts the DMG read-only, checks the enclosed app's signature, compares its executable with the built copy, and verifies the Applications link. It ejects the image before placing the outputs under `dist/` and writing the SHA-256 checksum to a companion `.dmg.sha256` file.
 

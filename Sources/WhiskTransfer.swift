@@ -51,6 +51,7 @@ struct WhiskTransfer: Sendable {
         var transport: String?
         var message: String?
         var kind: String?
+        var stage_seal: String?
     }
 
     struct Sample: Sendable {
@@ -69,6 +70,7 @@ struct WhiskTransfer: Sendable {
         let skipped: [SkippedItem]
         let entries: Int
         let bytes: Int64
+        let seal: String?
     }
 
     private actor Events {
@@ -103,7 +105,7 @@ struct WhiskTransfer: Sendable {
                     } else { problem = "Invalid Whisk skip report." }
                 case "complete":
                     if routed, let count = event.entries, count > 0, let n = event.bytes, n >= 0 {
-                        receipt = Receipt(skipped: skipped.sorted { $0.path < $1.path }, entries: count, bytes: n)
+                        receipt = Receipt(skipped: skipped.sorted { $0.path < $1.path }, entries: count, bytes: n, seal: event.stage_seal)
                     } else { problem = "Whisk did not confirm a direct transfer." }
                 case "error": problem = event.message ?? "Whisk stopped before completion."
                 default: problem = "Unexpected Whisk output."
@@ -141,7 +143,7 @@ struct WhiskTransfer: Sendable {
                        progress: @escaping @Sendable (Sample) async -> Void) async throws -> Receipt {
         let from = source.host == nil ? source.dir : peer + ":" + source.dir
         let to = target.host == nil ? target.dir : peer + ":" + target.dir
-        let args = ["--json", "--ssh-control", control, "--files-from0", "--", from, to]
+        let args = ["--json", "--ssh-control", control, "--stage-receipt", "--files-from0", "--", from, to]
         return try await run(args, input: names.nulDelimited, progress: progress)
     }
 

@@ -239,17 +239,21 @@ struct ParallelStage: Sendable {
                      sourceID: entry.sourceID, usingWhisk: entry.usingWhisk)
     }
 
+    @discardableResult
     func publish(_ entries: [Entry], directories: [String], batch: StagedBatch?, meter: ScanMeter? = nil,
-                 beforeLaunch: @escaping @Sendable () throws -> Void) async throws {
+                 beforeLaunch: @escaping @Sendable () throws -> Void) async throws -> String {
         var input = [String(directories.count)] + directories + entries.flatMap(\.record)
         var program = Self.publish
         if let batch {
-            input = [batch.token, batch.seal, batch.named ? "named" : "numbered", String(batch.names.count)] + batch.names + input
+            if let check = batch.receiver {
+                input = [check.parent, check.helper, String(check.entries), String(check.bytes),
+                         check.logicalBytes.map(String.init) ?? "-"] + input
+            }
+            input = [batch.token, batch.seal, batch.receiver != nil ? "receipt" : batch.named ? "named" : "numbered", String(batch.names.count)] + batch.names + input
             program = Self.treeChecks + "\n" + Self.publishTrees + "\n" + program
         }
-        if meter != nil { program = "$progress = true\n$items = $bytes = $files = 0\n" + program }
         let result = try await command(target, program, input, beforeLaunch: beforeLaunch).captured(meter: meter)
-        _ = try result.treeOutput(at: target, numberedRoots: batch?.named == false ? batch?.names : nil)
+        return try result.treeOutput(at: target, numberedRoots: batch?.named == false ? batch?.names : nil)
     }
 
     func discard() async throws {

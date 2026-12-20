@@ -58,7 +58,8 @@ helper="$whisk_target/release/whisk"
 verify_helper() {
     [[ "$(lipo -archs "$1")" == arm64 &&
        "$("$1" --version)" == "whisk $whisk_version" &&
-       "$("$1" --whisk-protocol)" == WHISK-8 ]] || {
+       "$("$1" --whisk-protocol)" == WHISK-8 &&
+       "$("$1" --whisk-stage-protocol)" == "pairsync/$whisk_version/stage-v2" ]] || {
         echo "Expected the arm64 Whisk $whisk_version helper, protocol 8." >&2
         exit 1
     }

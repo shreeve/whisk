@@ -78,11 +78,20 @@ extension ParallelStage {
         }
     }
 
+    struct ReceiverCheck {
+        let parent: String
+        let helper: String
+        let entries: Int
+        let bytes: Int64
+        let logicalBytes: Int64?
+    }
+
     struct StagedBatch {
         let names: [String]
         let token: String
         let seal: String
         var named = false
+        var receiver: ReceiverCheck?
     }
 
     func stageTrees(_ trees: [WhiskTree], size: Int64, snapshot: ParallelStage, engine: WhiskTransfer,
@@ -116,24 +125,6 @@ extension ParallelStage {
         guard seal.repeatedBytes == repeated else { throw UserError("Hard links differ from the source clone.") }
         return StagedBatch(names: names, token: token, seal: seal.digest)
     }
-
-    // The source clone isolates a changing live tree. Check every byte of every
-    // path against the preview before sending, then independently on receipt.
-    /// The first seal also counts the delivered tree. The secondary digest
-    /// excludes top-level entries because publication changes their ctime.
-    /// Recovery tracks these roots separately after their exclusive rename.
-    static let summarizeTree = #"""
-    token, parent, *names = fields
-    private_dir(root)
-    abort unless identity(File.lstat(root)) == parent
-    batch = root + "/" + token
-    abort "Unexpected top-level items" unless Dir.children(batch, encoding: Encoding::BINARY).sort == names.sort
-    $descendants = Digest::SHA256.new
-    $items = $bytes = $files = 0
-    $progress = true
-    sealed, repeated = check_tree(batch)
-    puts [sealed, repeated, $descendants.hexdigest, $items, $files, $bytes].join(":")
-    """#
 
     static let expandTree = #"""
     abort unless identity(File.stat(".")) == expected
@@ -187,21 +178,9 @@ extension ParallelStage {
       end
       record = [name, kind, stamp(s), s.nlink].join("\0") << "\0"
       digest << record
-      if ($descendants || $progress) && name != "."
-        $descendants << record if $descendants && name.include?("/")
-        STDOUT.write(name, "\0") if $expand
-        if $progress
-          $items += 1
-          if s.file?
-            $files += 1
-            $bytes += s.size
-          end
-          if $items % 1024 == 0 && Process.clock_gettime(Process::CLOCK_MONOTONIC) >= ($next_sample || 0)
-            $next_sample = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 0.5
-            STDOUT.write("progress:", $items.to_s, ":", name.dump, "\n")
-            STDOUT.flush
-          end
-        end
+      if $expand
+        $descendants << record if name.include?("/")
+        STDOUT.write(name, "\0")
       end
       return unless s.directory?
       Dir.children(path, encoding: Encoding::BINARY).sort.each do |child|
@@ -251,6 +230,14 @@ extension ParallelStage {
     print check_tree(root + "/" + token, manifest.empty? ? nil : manifest).join(":")
     """#
 
+    static let checkPublishedRoots = #"""
+    require "digest/sha2"
+    recorded = fields.shift
+    roots = Digest::SHA256.new
+    fields.each { |name| roots << stamp(File.lstat(name)) << "\0" }
+    abort "A copied item changed after publication. Undo was not enabled." unless recorded == roots.hexdigest
+    """#
+
     static let publishTrees = #"""
     require "fiddle"
     ptr = Fiddle::TYPE_VOIDP
@@ -258,8 +245,42 @@ extension ParallelStage {
     private_dir(root)
     token, sealed, layout = fields.shift(3)
     batch = root + "/" + token
-    abort "The staged folder changed" unless check_tree(batch).first == sealed
     names = fields.shift(Integer(fields.shift))
+    if layout == "receipt"
+      parent, helper, entries, bytes, logical = fields.shift(5)
+      helper = File.join(Dir.home, ".local/lib/pairsync/0.3.0/stage-v2/whisk") if helper.empty?
+      abort unless identity(File.lstat(root)) == parent
+      initial = File.lstat(batch)
+      abort unless initial.directory?
+      abort "Unexpected top-level items" unless Dir.children(batch, encoding: Encoding::BINARY).sort == names.sort
+      # The receiver sealed each write. Independently recheck the private tree
+      # once, after recovery and source checks, before the first exclusive move.
+      result = nil
+      IO.popen([helper, "--whisk-check-stage"], "r+") do |pipe|
+        pipe.binmode.write(batch)
+        pipe.close_write
+        pipe.each_line do |line|
+          abort if result
+          if line.start_with?("progress:")
+            STDOUT.write(line)
+            STDOUT.flush
+          else
+            result = line.chomp.split(":")
+          end
+        end
+      end
+      abort "Cannot check the staged folder" unless $?.success? && result && result.length == 6
+      actual, count, files, unique, total, undo = result
+      abort "The staged folder changed" unless actual == sealed && count == entries && unique == bytes
+      abort "Whisk and rsync reported different contents" unless logical == "-" || total == logical
+      abort unless undo.match?(/\A[0-9a-f]{64}\z/) && files.match?(/\A[0-9]+\z/) && Integer(files) < Integer(entries)
+      private_dir(root)
+      abort unless identity(File.lstat(root)) == parent && stamp(File.lstat(batch)) == stamp(initial)
+      published = Digest::SHA256.new
+      layout = "named"
+    else
+      abort "The staged folder changed" unless check_tree(batch).first == sealed
+    end
     names.each_with_index do |name, index|
       item = layout == "named" ? name : index.to_s
       path = batch + "/" + item
@@ -267,8 +288,10 @@ extension ParallelStage {
         leaf = parents(name) {}
         # RENAME_EXCL fails even if a late arrival is an empty folder.
         entry_error("Can't publish new folder", item) unless move.call(path, leaf, 4) == 0
+        published << stamp(File.lstat(leaf)) << "\0" if published
       end
     end
+    puts [files, undo, published.hexdigest].join(":") if undo
     """#
 }
 
