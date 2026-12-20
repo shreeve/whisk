@@ -8,6 +8,7 @@ final class WhiskPeerTests: XCTestCase {
         let tool = dir + "/sender"
         try write(tool, """
         #!/bin/sh
+        if [ "$1" = --whisk-stage-protocol ]; then echo pairsync/0.3.0/stage-v4; exit 0; fi
         echo 'whisk: skipping unsafe symlink' >&2
         echo 'whisk: "root/project/fifo": unsupported special file (socket, FIFO or device)' >&2
         echo 'whisk: peer: failed to fill whole buffer' >&2

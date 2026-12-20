@@ -141,6 +141,10 @@ struct WhiskTransfer: Sendable {
 
     func copySelection(_ names: [String], source: SyncEndpoint, target: SyncEndpoint,
                        progress: @escaping @Sendable (Sample) async -> Void) async throws -> Receipt {
+        let version = try await Command(executable, ["--whisk-stage-protocol"]).run().output()
+        guard version == "pairsync/0.3.0/stage-v4\n" else {
+            throw UserError("This copy requires the matching Whisk staging helper.")
+        }
         let from = source.host == nil ? source.dir : peer + ":" + source.dir
         let to = target.host == nil ? target.dir : peer + ":" + target.dir
         let args = ["--json", "--ssh-control", control, "--stage-receipt", "--files-from0", "--", from, to]

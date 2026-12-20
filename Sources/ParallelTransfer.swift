@@ -422,7 +422,8 @@ struct ParallelStage: Sendable {
         end
         remove_tree(path)
       else
-        abort unless token.match?(/\A[A-F0-9-]{36}\z/)
+        # Whisk's private directory schedule is a sibling of its batch.
+        abort unless token.match?(/\A(?:[A-F0-9-]{36}|tree-[A-F0-9-]{36}\.folders)\z/)
         File.unlink(path)
       end
     end

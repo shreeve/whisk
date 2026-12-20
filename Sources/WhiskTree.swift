@@ -248,16 +248,16 @@ extension ParallelStage {
     names = fields.shift(Integer(fields.shift))
     if layout == "receipt"
       parent, helper, entries, bytes, logical = fields.shift(5)
-      helper = File.join(Dir.home, ".local/lib/pairsync/0.3.0/stage-v3/whisk") if helper.empty?
+      helper = File.join(Dir.home, ".local/lib/pairsync/0.3.0/stage-v4/whisk") if helper.empty?
       abort unless identity(File.lstat(root)) == parent
       initial = File.lstat(batch)
       abort unless initial.directory?
       abort "Unexpected top-level items" unless Dir.children(batch, encoding: Encoding::BINARY).sort == names.sort
-      # The receiver sealed each write. Independently recheck the private tree
-      # once, after recovery and source checks, before the first exclusive move.
+      # The authenticated receiver seal binds both the directory schedule and
+      # the writer's metadata. Require fresh folder results before any move.
       result = nil
-      IO.popen([helper, "--whisk-check-stage"], "r+") do |pipe|
-        pipe.binmode.write(batch)
+      IO.popen([helper, "--whisk-check-folders"], "r+") do |pipe|
+        pipe.binmode.write(sealed, "\0", batch)
         pipe.close_write
         pipe.each_line do |line|
           abort if result
@@ -269,7 +269,7 @@ extension ParallelStage {
           end
         end
       end
-      abort "Cannot check the staged folder" unless $?.success? && result && result.length == 6
+      abort "The staged folder changed or could not be checked." unless $?.success? && result && result.length == 6
       actual, count, files, unique, total, undo = result
       abort "The staged folder changed" unless actual == sealed && count == entries && unique == bytes
       abort "Whisk and rsync reported different contents" unless logical == "-" || total == logical

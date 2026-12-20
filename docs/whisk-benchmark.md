@@ -159,3 +159,20 @@ One run per build. Finalization took 78% less time. The second copy phase took 1
 To reproduce the workload, use 381 APFS clones of a 1,000,000,000-byte random file, followed by 300 directories with 1,000 subdirectories each. In each subdirectory, create one 12-byte file and ten empty files. Add one empty file when the zero-based subdirectory index is divisible by three. The result has 3,400,581 regular files, 300,301 directories including the selected root, and 381,003,600,000 logical bytes. Short names, cached source blocks, and empty files make this workload different from a live project tree.
 
 On the second destination, the 0.15.1 checker took 23.98 s and the development checker took 5.79 s in separate read-only runs. Their complete receipts matched byte for byte, including the staging fingerprint, Undo fingerprint, entry and file counts, and unique and logical sizes. The same comparison on the first destination with an earlier parallel prototype also matched (5.81 s parallel, 24.37 s serial, parallel first). Those isolated runs exclude publication and the recovery record. A sample large file matched the source by SHA-256 on each run. The hardware regression suite exercises actual Undo and refuses edits after copying.
+
+### Indexed checks on nested folders
+
+December 20, 2026. Two Apple silicon Macs connected over Thunderbolt. Each run pulled a new synthetic selection with its own recovery store. Trials alternated between 0.15.2 and a 0.15.3 prototype from the same foreground SSH session type. The timer covers QuickCopy through publication and the Undo receipt. It excludes fixture creation and teardown. Optional content verification was off.
+
+| Run | Through Whisk acknowledgment | Check, publish and record Undo | Total |
+| --- | ---: | ---: | ---: |
+| 0.15.2 A | 10.512 s | 2.529 s | 13.041 s |
+| Indexed A | 9.724 s | 0.688 s | 10.412 s |
+| 0.15.2 B | 10.179 s | 2.469 s | 12.649 s |
+| Indexed B | 9.561 s | 0.696 s | 10.257 s |
+
+For each of 1,000 projects, create ten subdirectories. In each subdirectory make a three-level chain with 12 files at each level. One file per level holds 12 bytes and the others are empty. Place a dangling symbolic link at the second level of every fifth chain. Include the selected folder and its private wrapper when counting all 403,002 entries. This workload stresses metadata with just 360,000 bytes of regular file contents. The prototype preceded the final memory bound on fallback listings.
+
+An independent checker comparison on the receiving Mac scaled that pattern to 9,200 projects. The same 3,707,602 entries included 3,312,000 tiny regular files, 377,202 directories and 18,400 dangling links. The old checker ran first and last (50.88 s and 50.28 s). The final indexed checker ran twice between them (10.85 s and 10.73 s). Peak resident memory rose from about 4.5 MiB to 29 MiB. Both versions agreed on the original tree digest, the Undo fingerprint, the counts and both byte totals. The new outer seal also covers the directory schedule.
+
+These four timings cover fresh metadata checks only. For this isolated test the harness built the schedule separately from the same directory names in byte-sorted depth-first order, prefixed by the old checker’s tree digest. Normal copies use Whisk’s own receive order and write-time digest. The test excludes building the schedule, copying, publication and recovery. It does not estimate the transfer time of a live 381 GB project tree.

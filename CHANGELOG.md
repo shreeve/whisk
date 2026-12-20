@@ -2,6 +2,10 @@
 
 Dates use Mountain Time. Development builds use the date the version first appeared in Git.
 
+## 0.15.3 · December 20, 2026
+
+- Large Whisk copies finish faster on deeply nested folders. PairSync checks for late changes in parallel before publishing the files and keeps the same Undo protections.
+
 ## 0.15.2 · December 20, 2026
 
 - PairSync checks large Whisk copies faster by reading folder metadata in parallel on the receiving Mac. It checks the staged files against the transfer record before making them visible and keeps the same Undo protections.

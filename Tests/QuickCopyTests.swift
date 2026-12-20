@@ -142,7 +142,7 @@ final class QuickCopyTests: XCTestCase {
         let remote = "/private/tmp/pairsync-guard-" + UUID().uuidString
         _ = try await peer.shell("mkdir -m 700 \(remote) && cd \(remote) && mkdir dir empty && echo value > dir/data && echo file > item")
         addTeardownBlock { _ = try await peer.shell("find " + remote + " -depth -delete") }
-        for scenario in ["cancel", "late", "replace", "stale", "existing", "empty", "file", "edited", "tamper", "extra"] {
+        for scenario in ["cancel", "late", "replace", "stale", "existing", "empty", "file", "edited", "tamper", "extra", "index"] {
             let local = try temporaryDirectory()
             let output = local + "/target"
             try createFolder(output)
@@ -164,14 +164,18 @@ final class QuickCopyTests: XCTestCase {
                 try await QuickCopy.run(plan, store: store, whisk: binary, copyOnly: scenario == "stale", willPublish: {
                     if scenario == "late" {
                         try Data("late".utf8).write(to: URL(fileURLWithPath: output + "/dir"))
-                    } else if scenario == "tamper" || scenario == "extra" {
+                    } else if ["tamper", "extra", "index"].contains(scenario) {
                         // Change a nested entry after the writer has exited. No
                         // change to the enclosing batch's timestamp is needed.
                         let journal = store.journal(for: plan.destination)
                         let id = try String(contentsOf: journal, encoding: .utf8)
                         let directory = "/private/tmp/pairsync-stage-" + id
                         let children = try FileManager.default.contentsOfDirectory(atPath: directory)
-                        let token = try XCTUnwrap(children.first { $0.hasPrefix("tree-") })
+                        let token = try XCTUnwrap(children.first { $0.hasPrefix("tree-") && !$0.hasSuffix(".folders") })
+                        if scenario == "index" {
+                            try Data("bad schedule".utf8).write(to: URL(fileURLWithPath: directory + "/" + token + ".folders"))
+                            return
+                        }
                         let file = directory + "/" + token + "/dir/" + (scenario == "tamper" ? "data" : "extra")
                         try Data("other\n".utf8).write(to: URL(fileURLWithPath: file))
                     } else if !["empty", "file", "edited"].contains(scenario) {
@@ -184,7 +188,7 @@ final class QuickCopyTests: XCTestCase {
             do {
                 let receipt = try await job.value
                 switch scenario {
-                case "cancel", "late", "tamper", "extra": XCTFail("Should have stopped")
+                case "cancel", "late", "tamper", "extra", "index": XCTFail("Should have stopped")
                 case "file":
                     XCTAssertEqual(receipt?.files, 1)
                     XCTAssertEqual(try String(contentsOfFile: output + "/item", encoding: .utf8), "file\n")
@@ -207,7 +211,7 @@ final class QuickCopyTests: XCTestCase {
                 if scenario == "cancel" {
                     XCTAssertTrue(error is CancellationError)
                     XCTAssertFalse(FileManager.default.fileExists(atPath: output + "/dir"))
-                } else if scenario == "tamper" || scenario == "extra" {
+                } else if ["tamper", "extra", "index"].contains(scenario) {
                     XCTAssertTrue(error.localizedDescription.contains("staged folder changed"), error.localizedDescription)
                     XCTAssertFalse(FileManager.default.fileExists(atPath: output + "/dir"))
                 } else if scenario == "late" {

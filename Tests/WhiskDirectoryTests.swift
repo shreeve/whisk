@@ -218,6 +218,7 @@ final class WhiskDirectoryTests: XCTestCase {
         try createFolder(clone)
         try FileManager.default.createSymbolicLink(atPath: clone + "/link", withDestinationPath: source)
         try write(clone + "/item", "data")
+        try write(clone + ".folders", "interrupted schedule")
         XCTAssertEqual(chmod(clone, 0o555), 0)
         try await stage.discard()
         XCTAssertFalse(FileManager.default.fileExists(atPath: stage.root))
