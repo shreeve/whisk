@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Test release Whisk against a temporary loopback sshd, including failure paths."""
 import filecmp
+import json
 import os
 import socket
 import subprocess as sp
@@ -199,6 +200,26 @@ def check(root):
         stamp = peer.stat().st_ino
         run(root, '127.0.0.1:pinned', 'returned', transport='direct', options=options)
         assert filecmp.cmp(fixture / 'file', root / 'returned', shallow=False)
+        assert peer.stat().st_ino == stamp and helper.read_text() == 'standalone'
+        # Selection receipts must work in both directions without modifying
+        # the standalone tool or the pinned helper used for ordinary files.
+        env = dict(os.environ, PATH=f'{root}:' + os.environ['PATH'], WHISK_TRANSPORT='direct')
+        for source, dest, batch in [('local', '127.0.0.1:staged', home / 'staged'),
+                                    ('127.0.0.1:staged', 'pulled', root / 'pulled')]:
+            args = [BIN, '--json', *options, '--stage-receipt', '--files-from0', '--', source, dest]
+            events = sp.check_output(args, input=b'sub\0file\0', cwd=root, env=env, timeout=30)
+            receipt = json.loads(events.splitlines()[-1])
+            result = sp.check_output([BIN, '--whisk-check-stage'], input=os.fsencode(batch))
+            seal, entries, files, size, logical, undo = result.decode().splitlines()[-1].split(':')
+            assert seal == receipt['stage_seal'] and len(seal) == len(undo) == 64
+            extras = list((fixture / 'sub').glob('f*'))
+            extra_bytes = sum(p.stat().st_size for p in extras)
+            assert int(entries) == receipt['entries'] == 6 + len(extras)
+            assert int(files) == 2 + len(extras)
+            assert int(size) == receipt['bytes'] == (fixture / 'file').stat().st_size + extra_bytes
+            assert int(logical) == int(size) + (fixture / 'file').stat().st_size
+            assert (batch / 'file').samefile(batch / 'sub/hard')
+            assert filecmp.cmp(fixture / 'file', batch / 'file', shallow=False)
         assert peer.stat().st_ino == stamp and helper.read_text() == 'standalone'
     finally:
         sp.run([*cmd, '-O', 'exit', '127.0.0.1'], check=True, timeout=10)

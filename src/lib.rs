@@ -4,6 +4,7 @@ mod receiver;
 pub mod ring;
 pub mod sender;
 mod ssh;
+mod stage;
 #[doc(hidden)]
 pub use ssh::helper;
 
@@ -80,6 +81,7 @@ impl Skipped {
 
 #[derive(Debug)]
 pub struct Report {
+    pub stage_seal: Option<String>,
     pub skipped: Vec<Skipped>,
     pub target: PathBuf,
     pub entries: u64,
@@ -379,6 +381,7 @@ fn copy_local(
     }
     target.commit(stage.path(), &received)?;
     Ok(Report {
+        stage_seal: None,
         skipped: received.skipped,
         target: target.path,
         entries: sent.entries,

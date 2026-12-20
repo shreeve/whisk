@@ -2,6 +2,10 @@
 
 Dates use Mountain Time.
 
+## Unreleased
+
+- Provide an optional metadata receipt and native staging check for PairSync. Its private peer handles live directory changes. Ordinary Whisk copies retain their existing behavior.
+
 ## 0.3.0 · December 19, 2026
 
 - Whisk preserves symbolic links verbatim, including directly selected, absolute, and dangling links. Opening a copied link can lead outside the destination. The CLI and app drop the `--unsafe-links` opt-in.

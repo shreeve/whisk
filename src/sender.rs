@@ -51,6 +51,24 @@ impl<'a> Source<'a> {
         }
     }
 
+    // Only a live, addition-only selection can omit a descendant that
+    // vanished before its header. Top-level operands are always mandatory.
+    fn lookup<T>(&self, p: &Path, result: io::Result<T>) -> io::Result<Option<T>> {
+        match result {
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && self
+                        .filters
+                        .is_some_and(|f| f.stage_receipt && !f.selected.is_empty())
+                    && p != self.member
+                    && p.parent() != Some(self.member) =>
+            {
+                Ok(None)
+            }
+            other => other.map(Some),
+        }
+    }
+
     fn select(&self, name: &Path) -> io::Result<bool> {
         if self.staging_name.is_some() && name.file_name() == self.staging_name {
             return Err(error("destination staging area encountered in source"));
@@ -231,11 +249,20 @@ fn identity(m: &Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
         m.ctime_nsec(),
     )
 }
-fn regular(w: &mut impl Sink, disk: &Path, p: &Path, m: &Metadata, nanos: bool) -> io::Result<()> {
-    let mut file = OpenOptions::new()
+fn open_regular(disk: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .read(true)
         .custom_flags(NOFOLLOW | rustix::fs::OFlags::NONBLOCK.bits() as i32)
-        .open(disk)?;
+        .open(disk)
+}
+
+fn regular(
+    w: &mut impl Sink,
+    mut file: File,
+    p: &Path,
+    m: &Metadata,
+    nanos: bool,
+) -> io::Result<()> {
     if identity(&file.metadata()?) != identity(m) {
         return Err(error("changed before read"));
     }
@@ -262,6 +289,7 @@ enum Piece {
     Data(Slot),
     Link(PathBuf, Metadata),
     Skipped(crate::Skipped),
+    Vanished,
     EndBatch,
     Done,
     Failed(io::Error),
@@ -332,7 +360,9 @@ fn entry(source: &Source, w: &mut Producer, p: &Path, nanos: bool) -> io::Result
         return w.write_all(root.as_bytes());
     }
     let disk = source.resolve(p);
-    let m = fs::symlink_metadata(&disk)?;
+    let Some(m) = source.lookup(p, fs::symlink_metadata(&disk))? else {
+        return w.send(Piece::Vanished);
+    };
     if let Some(expected) = source.filters.and_then(|f| f.expected_file) {
         if !m.is_file() || [m.dev(), m.ino(), m.len()] != expected || p != source.member {
             return Err(error("reviewed source file changed"));
@@ -341,7 +371,9 @@ fn entry(source: &Source, w: &mut Producer, p: &Path, nanos: bool) -> io::Result
     if m.is_dir() {
         header(w, p, &m, b'5', None, nanos)
     } else if m.is_symlink() {
-        let target = fs::read_link(&disk)?;
+        let Some(target) = source.lookup(p, fs::read_link(&disk))? else {
+            return w.send(Piece::Vanished);
+        };
         header(w, p, &m, b'2', Some(&target), nanos)
     } else if !m.is_file() {
         let t = m.file_type();
@@ -366,12 +398,15 @@ fn entry(source: &Source, w: &mut Producer, p: &Path, nanos: bool) -> io::Result
         w.flush()?;
         w.send(Piece::Link(p.to_owned(), m))
     } else {
+        let Some(file) = source.lookup(p, open_regular(&disk))? else {
+            return w.send(Piece::Vanished);
+        };
         // Mark the slot containing this file's header. Only the ordered merge
         // reports progress, so parallel readers cannot run the display ahead.
         if source.filters.is_some_and(|f| f.sending.is_some()) {
             w.reserve()?.files.advance(1, p);
         }
-        regular(w, &disk, p, &m, nanos)
+        regular(w, file, p, &m, nanos)
     }
 }
 fn work(
@@ -400,7 +435,8 @@ fn merge(
     out: &mut impl Write,
     mut lanes: Vec<Lane>,
     nanos: bool,
-) -> io::Result<(u64, Vec<crate::Skipped>)> {
+) -> io::Result<(u64, Vec<crate::Skipped>, u64)> {
+    let mut vanished = 0;
     let tracking = source.filters.and_then(|f| f.sending.as_ref());
     let mut skipped = Vec::new();
     let mut w = BufWriter::with_capacity(MIB, out);
@@ -435,22 +471,29 @@ fn merge(
                 let _ = lane.recycle.send(buf);
             }
             Piece::Link(p, m) => {
-                if let Some(tracker) = tracking {
-                    tracker.lock().unwrap().advance(1, &p);
-                }
                 // Serialize the first occurrence and reference it in subsequent headers.
                 let mut counted = Counter(&mut w, 0);
                 if let Some(first) = links.get(&(m.dev(), m.ino())) {
                     header(&mut counted, &p, &m, b'1', Some(first), nanos)
                         .map_err(|e| at(&p, e))?;
                 } else {
-                    regular(&mut counted, &source.resolve(&p), &p, &m, nanos)
-                        .map_err(|e| at(&p, e))?;
-                    links.insert((m.dev(), m.ino()), p);
+                    let Some(file) = source
+                        .lookup(&p, open_regular(&source.resolve(&p)))
+                        .map_err(|e| at(&p, e))?
+                    else {
+                        vanished += 1;
+                        continue;
+                    };
+                    regular(&mut counted, file, &p, &m, nanos).map_err(|e| at(&p, e))?;
+                    links.insert((m.dev(), m.ino()), p.clone());
+                }
+                if let Some(tracker) = tracking {
+                    tracker.lock().unwrap().advance(1, &p);
                 }
                 bytes += counted.1;
             }
             Piece::Skipped(item) => skipped.push(item),
+            Piece::Vanished => vanished += 1,
             Piece::EndBatch => i += 1,
             Piece::Done => {
                 lanes.remove(i);
@@ -459,7 +502,7 @@ fn merge(
         }
     }
     w.flush()?;
-    Ok((bytes, skipped))
+    Ok((bytes, skipped, vanished))
 }
 struct Counter<'a, W>(&'a mut W, u64);
 impl<W: Write> Write for Counter<'_, W> {
@@ -530,9 +573,22 @@ impl Walk {
                 }
             }
             let mut children = Vec::new();
-            for child in fs::read_dir(source.resolve(&path)).map_err(|e| at(&path, e))? {
+            let Some(entries) = source
+                .lookup(&path, fs::read_dir(source.resolve(&path)))
+                .map_err(|e| at(&path, e))?
+            else {
+                return Ok(());
+            };
+            for child in entries {
                 let c = child.map_err(|e| at(&path, e))?;
-                children.push((c.file_name(), c.file_type()?.is_dir()));
+                let kind = match c.file_type() {
+                    Ok(kind) => kind,
+                    Err(e) => {
+                        source.lookup::<()>(&path.join(c.file_name()), Err(e))?;
+                        continue;
+                    }
+                };
+                children.push((c.file_name(), kind.is_dir()));
             }
             children.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             for (name, subdir) in children {
@@ -606,7 +662,7 @@ impl Encoder {
 
             // On failure dropping the lanes disconnects every blocked producer.
             // Scoped threads must all finish before the caller receives a result.
-            let (bytes, skipped) = merge(source, &mut out, lanes, nanos)?;
+            let (bytes, skipped, vanished) = merge(source, &mut out, lanes, nanos)?;
             for h in handles {
                 h.join().map_err(|_| error("reader panicked"))??;
             }
@@ -616,7 +672,7 @@ impl Encoder {
             out.write_all(&[0u8; 1024])?;
             out.flush()?;
             Ok(Sent {
-                entries,
+                entries: entries - vanished,
                 skipped,
                 bytes: bytes + 1024,
             })
@@ -626,6 +682,48 @@ impl Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_selection_only_omits_missing_descendants_before_headers() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut filters = Filters {
+            stage_receipt: true,
+            ..Filters::default()
+        };
+        filters.select(b"project\0")?;
+        let source = Source::for_copy(dir.path(), Path::new("stage"), &filters);
+        let child = Path::new("root/project/gone");
+        let root = Path::new("root/project");
+        let (tx, rx) = sync_channel(4);
+        let (recycle, pool) = sync_channel(1);
+        let mut producer = Producer {
+            tx,
+            pool,
+            buf: None,
+        };
+        entry(&source, &mut producer, child, true)?;
+        assert_eq!(
+            entry(&source, &mut producer, root, true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(source
+            .lookup::<()>(child, Err(io::ErrorKind::PermissionDenied.into()))
+            .is_err());
+        producer.send(Piece::Done)?;
+        let mut output = Vec::new();
+        let (bytes, skipped, vanished) =
+            merge(&source, &mut output, vec![Lane { rx, recycle }], true)?;
+        assert_eq!((bytes, skipped.len(), vanished), (0, 0, 1));
+        assert!(output.is_empty());
+        filters.stage_receipt = false;
+        let strict = Source::for_copy(dir.path(), Path::new("stage"), &filters);
+        assert!(strict
+            .lookup::<()>(child, Err(io::ErrorKind::NotFound.into()))
+            .is_err());
+        Ok(())
+    }
+
     #[test]
     fn pax_lengths_include_their_own_digits() {
         for len in 0..=1024 {

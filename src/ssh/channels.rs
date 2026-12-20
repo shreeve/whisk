@@ -131,7 +131,12 @@ pub struct Login {
 }
 
 impl Login {
-    pub fn open(host: &str, multi: bool, control: Option<&Path>) -> io::Result<(Self, Session)> {
+    pub fn open(
+        host: &str,
+        multi: bool,
+        control: Option<&Path>,
+        receipt: bool,
+    ) -> io::Result<(Self, Session)> {
         use std::io::IsTerminal;
         // Keep both Unix socket paths under the macOS length limit.
         let dir = multi.then(private_dir).transpose()?;
@@ -155,7 +160,9 @@ impl Login {
         let script = include_str!("bootstrap.sh").replace('\'', "'\\''");
         // PairSync pins a verified master and always uses direct transport.
         // Give each bundled CLI its own peer, independent of standalone updates.
-        let client = if control.is_some() {
+        let client = if receipt {
+            crate::stage::PEER
+        } else if control.is_some() {
             concat!("pairsync/", env!("CARGO_PKG_VERSION"))
         } else {
             "standalone"

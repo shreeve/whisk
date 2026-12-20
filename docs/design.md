@@ -76,6 +76,16 @@ The `--files-from0` interface takes a single directory and a NUL-terminated sele
 | `whisk A:photos A:docs/notes ./incoming/` | A | B creates `./incoming/photos` and `./incoming/notes`. |
 | `whisk A:photos C:/archive/` | A | Remote-to-remote transfers are planned. |
 
+### PairSync staging receipts
+
+PairSync uses the private `--stage-receipt` option with JSON, a pinned SSH master, a fresh directory and an exact selection. Both peers still speak `WHISK-8`. The pinned client and installer also check the `--whisk-stage-protocol` identifier. The staging peer lives at `~/.local/lib/pairsync/<version>/stage-v2/whisk`. Option bit 8 signals a live selection in either direction. On push the receiver appends the 64 ASCII hex characters of its metadata seal to DONE. On pull the local receiver produces the same seal. Only this mode adds `stage_seal` to the completion event.
+
+The sender can omit a descendant that disappears before its header starts. It subtracts those names from the stream counts. Explicitly selected names remain mandatory. Other read errors and changes during a file read fail the stream. A live copy reflects observations at different times. Run another sync to reconcile later edits.
+
+The receiver keeps a 32-byte SHA-256 metadata digest per delivered entry in archive order, plus vector capacity and bookkeeping for directories and links. Each record binds the raw relative path, type, size, device, inode, modification and change times, link count, permissions and ownership. The receiver records open files after writing, updates link groups after creating aliases, records directories after applying attributes, and refreshes the enclosing root after its rename. The completion seal hashes those ordered records. File contents are never reread for this receipt.
+
+PairSync calls the read-only `--whisk-check-stage` on the receiving Mac before moving any roots. A single traversal in the sender's sorted order verifies the metadata seal, counts entries and regular files, checks hard-link containment and reports unique and logical bytes. It also produces PairSync's Undo digest for descendants. PairSync verifies the selected names, authorizes exclusive moves and records the moved roots separately. This check detects changes since the writer finished each entry. It cannot freeze the filesystem.
+
 Each endpoint resolves its own paths. Local relative paths start in the invoking directory. Remote relative paths start in the remote account's home, and absolute paths stay absolute. Let the controller's SSH client resolve aliases, usernames, and connection settings. An alias known to B may mean nothing to A or C.
 
 ## SSH authentication and setup

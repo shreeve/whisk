@@ -1,5 +1,5 @@
 //! Streaming decoder for the single-root tar/PAX stream emitted by the sender.
-use crate::{plan::Filters, ROOT};
+use crate::{plan::Filters, stage::Ledger, ROOT};
 use filetime::FileTime;
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
@@ -7,6 +7,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::Arc;
 use std::thread;
 
 fn invalid(msg: &str) -> io::Error {
@@ -77,39 +78,70 @@ pub(crate) struct Prepared {
     pub skipped: Vec<crate::Skipped>,
     pub entries: u64,
     pub bytes: u64,
-    directories: Vec<(PathBuf, Attributes)>,
-    hard_links: Vec<(PathBuf, PathBuf)>,
-    symlinks: Vec<(PathBuf, PathBuf, FileTime)>,
+    ledger: Option<Arc<Ledger>>,
+    directories: Vec<(PathBuf, Attributes, usize)>,
+    hard_links: Vec<(PathBuf, PathBuf, usize)>,
+    symlinks: Vec<(PathBuf, PathBuf, FileTime, usize)>,
 }
 
 impl Prepared {
     // No symlinks may exist while resolving hard link sources. All writers
     // must finish first, including those holding the initial copy of an inode.
     fn link_files(&mut self) -> io::Result<()> {
-        for (path, first) in self.hard_links.drain(..) {
-            if !fs::symlink_metadata(&first)?.is_file() {
+        let mut originals = std::collections::HashMap::<&Path, crate::stage::Linked>::new();
+        for (path, first, _) in &self.hard_links {
+            let meta = fs::symlink_metadata(first)?;
+            if !meta.is_file() {
                 return Err(invalid("invalid hard link"));
+            }
+            if let Some(ledger) = &self.ledger {
+                use std::collections::hash_map::Entry;
+                match originals.entry(first.as_path()) {
+                    Entry::Vacant(v) => {
+                        v.insert(ledger.before_link(first, meta)?);
+                    }
+                    Entry::Occupied(mut v) => v.get_mut().links += 1,
+                }
             }
             fs::hard_link(first, path)?;
         }
-        for (path, target, time) in self.symlinks.drain(..) {
-            symlink(target, &path)?;
-            filetime::set_symlink_file_times(path, time, time)?;
+        if let Some(ledger) = &self.ledger {
+            ledger.relink(originals)?;
+            for (path, _, index) in &self.hard_links {
+                ledger.put(*index, path, &fs::symlink_metadata(path)?)?;
+            }
         }
-
+        self.hard_links.clear();
+        for (path, target, time, index) in self.symlinks.drain(..) {
+            symlink(target, &path)?;
+            filetime::set_symlink_file_times(&path, time, time)?;
+            if let Some(ledger) = &self.ledger {
+                ledger.put(index, &path, &fs::symlink_metadata(&path)?)?;
+            }
+        }
         Ok(())
     }
 
     // Children and links change their parent timestamps. Finalize deepest first.
     pub fn finish_directories(&self) -> io::Result<()> {
-        for (path, attrs) in self.directories.iter().rev() {
+        for (path, attrs, index) in self.directories.iter().rev() {
             attrs.apply(path)?;
+            if let Some(ledger) = &self.ledger {
+                ledger.put(*index, path, &fs::symlink_metadata(path)?)?;
+            }
         }
         Ok(())
     }
 
+    pub fn stage_seal(&self, batch: &Path) -> io::Result<Option<String>> {
+        self.ledger
+            .as_ref()
+            .map(|ledger| ledger.finish(batch, self.entries - self.skipped.len() as u64))
+            .transpose()
+    }
+
     pub fn allow_cleanup(&self) {
-        for (path, _) in &self.directories {
+        for (path, _, _) in &self.directories {
             let _ = fs::set_permissions(path, Permissions::from_mode(0o700));
         }
     }
@@ -118,6 +150,8 @@ impl Prepared {
 const SMALL_FILE: u64 = 128 * 1024;
 
 struct Job {
+    index: usize,
+    ledger: Option<Arc<Ledger>>,
     path: PathBuf,
     attrs: Attributes,
     data: Vec<u8>,
@@ -131,9 +165,9 @@ fn create(path: &Path) -> io::Result<File> {
     File::options().write(true).create_new(true).open(path)
 }
 
-fn finish(mut file: File, attrs: &Attributes) -> io::Result<()> {
+fn finish(file: &mut File, attrs: &Attributes) -> io::Result<()> {
     file.flush()?;
-    filetime::set_file_handle_times(&file, None, Some(attrs.modified))?;
+    filetime::set_file_handle_times(file, None, Some(attrs.modified))?;
     file.set_permissions(Permissions::from_mode(attrs.mode))
 }
 
@@ -141,7 +175,10 @@ impl Job {
     fn write(self, written: &AtomicU64) -> io::Result<()> {
         let mut file = create(&self.path).map_err(|e| at(&self.path, e))?;
         file.write_all(&self.data).map_err(|e| at(&self.path, e))?;
-        finish(file, &self.attrs).map_err(|e| at(&self.path, e))?;
+        finish(&mut file, &self.attrs).map_err(|e| at(&self.path, e))?;
+        if let Some(ledger) = self.ledger {
+            ledger.put(self.index, &self.path, &file.metadata()?)?;
+        }
         written.fetch_add(self.data.len() as u64, Relaxed);
         Ok(())
     }
@@ -237,7 +274,10 @@ fn decode(
     filters: &Filters,
     mut report: impl FnMut(),
 ) -> io::Result<Prepared> {
-    let mut result = Prepared::default();
+    let mut result = Prepared {
+        ledger: filters.stage_receipt.then(|| Arc::new(Ledger::new(stage))),
+        ..Prepared::default()
+    };
     let mut archive = tar::Archive::new(input);
     let mut roots = 0;
 
@@ -292,16 +332,23 @@ fn decode(
                 report();
             }
         }
+        let index = result.entries as usize - result.skipped.len();
         let attrs = Attributes::read(&mut entry)?;
         if kind.is_dir() {
             fs::create_dir(&path).map_err(|e| at(&name, e))?;
-            result.directories.push((path, attrs));
+            result.directories.push((path, attrs, index));
         } else if kind.is_file() {
             let size = entry.size();
             if pool.limit > 1 && size <= SMALL_FILE && name != Path::new(ROOT) {
                 let mut data = vec![0; size as usize];
                 entry.read_exact(&mut data)?;
-                pool.submit(Job { path, attrs, data })?;
+                pool.submit(Job {
+                    path,
+                    attrs,
+                    data,
+                    index,
+                    ledger: result.ledger.clone(),
+                })?;
                 report();
             } else {
                 let mut file = create(&path).map_err(|e| at(&name, e))?;
@@ -315,7 +362,10 @@ fn decode(
                     report();
                     left -= n as u64;
                 }
-                finish(file, &attrs).map_err(|e| at(&name, e))?;
+                finish(&mut file, &attrs).map_err(|e| at(&name, e))?;
+                if let Some(ledger) = &result.ledger {
+                    ledger.put(index, &path, &file.metadata()?)?;
+                }
             }
             result.bytes += size;
         } else if kind.is_hard_link() || kind.is_symlink() {
@@ -325,13 +375,13 @@ fn decode(
                 .into_owned();
             if kind.is_hard_link() {
                 let first = stage.join(member(&target)?);
-                result.hard_links.push((path, first));
+                result.hard_links.push((path, first, index));
             } else {
                 // No symlinks exist while writing files or resolving hard links.
                 if !path.parent().is_some_and(Path::is_dir) {
                     return Err(invalid("missing symlink parent"));
                 }
-                result.symlinks.push((path, target, attrs.modified));
+                result.symlinks.push((path, target, attrs.modified, index));
             }
         } else {
             return Err(invalid("unsupported archive entry"));

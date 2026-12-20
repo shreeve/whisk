@@ -68,8 +68,10 @@ fn report(
     bytes: u64,
     stream_bytes: u64,
     transport: Transport,
+    stage_seal: Option<String>,
 ) -> Report {
     Report {
+        stage_seal,
         skipped,
         target,
         entries,
@@ -154,7 +156,12 @@ fn transfer(
         mode = Mode::Direct;
     }
     let multi = multi && mode != Mode::Direct;
-    let (login, mut ssh) = Login::open(host, multi, plan.ssh_control.as_deref())?;
+    let (login, mut ssh) = Login::open(
+        host,
+        multi,
+        plan.ssh_control.as_deref(),
+        plan.filters.stage_receipt,
+    )?;
     let bridge = (mode != Mode::Ssh).then(|| {
         let host = host.to_owned();
         thread::spawn(move || bridge::Bridge::discover(Some(&host)))
@@ -167,7 +174,9 @@ fn transfer(
         u8::from(multi),
         u8::from(requested.is_some()),
         mode as u8,
-        (u8::from(!push && plan.filters.expected_file.is_some()) << 1) | (u8::from(batch) << 2),
+        (u8::from(!push && plan.filters.expected_file.is_some()) << 1)
+            | (u8::from(batch) << 2)
+            | (u8::from(plan.filters.stage_receipt) << 3),
     ])?;
     if batch {
         // The receiver only needs basenames. Only a remote sender needs full paths.
@@ -271,6 +280,14 @@ fn transfer(
         if &reply != b"DONE" {
             return Err(unknown(io::Error::other("missing acknowledgment")));
         }
+        let seal = if plan.filters.stage_receipt {
+            Some(
+                String::from_utf8(wire::read::<64>(&mut ssh).map_err(unknown)?.to_vec())
+                    .map_err(io::Error::other)?,
+            )
+        } else {
+            None
+        };
         ssh.finish()?;
         let target = if !batch && plan.destination.trailing_slash {
             dst.join(src.file_name().unwrap_or_default())
@@ -284,6 +301,7 @@ fn transfer(
             bytes,
             sent.bytes,
             transport,
+            seal,
         ))
     } else {
         let target = Destination::new(dst, name.as_os_str(), &plan.filters)?;
@@ -298,6 +316,7 @@ fn transfer(
         }
         ssh.finish()?;
         target.commit(stage.path(), &received)?;
+        let seal = received.stage_seal(&target.path)?;
         Ok(report(
             received.skipped,
             target.path,
@@ -305,6 +324,7 @@ fn transfer(
             received.bytes,
             bytes,
             transport,
+            seal,
         ))
     }
 }
@@ -313,6 +333,16 @@ pub fn helper(mode: &OsStr) -> io::Result<()> {
     match mode.to_str() {
         Some("--whisk-protocol") => {
             println!("WHISK-8");
+            Ok(())
+        }
+        Some("--whisk-stage-protocol") => {
+            println!("{}", stage::PEER);
+            Ok(())
+        }
+        Some("--whisk-check-stage") => {
+            let mut path = String::new();
+            io::stdin().read_to_string(&mut path)?;
+            println!("{}", stage::check(Path::new(&path))?);
             Ok(())
         }
         Some("--whisk-peer") => peer(io::stdin().lock(), io::stdout().lock()),
@@ -352,10 +382,16 @@ fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
     out.write_all(b"WHISK-8\n")?;
     out.flush()?;
     let [push, multi, force, transport, options] = wire::read(&mut input)?;
-    if options & !6 != 0 || (options & 2 != 0 && (push == 1 || options & 4 != 0)) {
+    if options & !14 != 0
+        || (options & 8 != 0 && options != 8)
+        || (options & 2 != 0 && (push == 1 || options & 4 != 0))
+    {
         return Err(io::Error::other("invalid copy options"));
     }
-    let mut filters = Filters::default();
+    let mut filters = Filters {
+        stage_receipt: options & 8 != 0,
+        ..Filters::default()
+    };
     if options & 4 != 0 {
         let mut remaining = 16 * MIB;
         loop {
@@ -413,7 +449,14 @@ fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
             if let Err(e) = target.commit(stage.path(), &received) {
                 return wire::fail(&mut out, &e);
             }
+            let seal = match received.stage_seal(&target.path) {
+                Ok(seal) => seal,
+                Err(e) => return wire::fail(&mut out, &e),
+            };
             out.write_all(b"DONE")?;
+            if let Some(seal) = seal {
+                out.write_all(seal.as_bytes())?;
+            }
             out.flush()
         }
         0 => {
@@ -427,6 +470,9 @@ fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
             let size = u32::from_be_bytes(wire::read(&mut input)?) as usize;
             if size > 16 * 1024 * 1024 {
                 return Err(io::Error::other("selection too large"));
+            }
+            if size == 0 && filters.stage_receipt {
+                return Err(io::Error::other("missing live selection"));
             }
             if size > 0 {
                 let mut data = vec![0; size];
