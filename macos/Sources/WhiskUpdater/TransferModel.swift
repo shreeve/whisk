@@ -46,6 +46,12 @@ final class TransferModel: ObservableObject {
         success = false
     }
 
+    func refreshFolders() {
+        guard !running, review == nil else { return }
+        clearResult()
+        refreshID = UUID()
+    }
+
     private static var packagedCLI: URL? {
         Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("whisk")
     }
@@ -89,7 +95,7 @@ final class TransferModel: ObservableObject {
         success = false
         stopping = false
         if let job {
-            status = job.applying ? "Applying \(job.action.title)…" :
+            status = job.applying ? "\(job.action.title) in progress…" :
                 (job.checksum ? "Comparing checksums…" : "Comparing folders…")
             progress = job.destination
         } else {
@@ -115,7 +121,8 @@ final class TransferModel: ObservableObject {
                         stream = try await FolderStream.read(out.fileHandleForReading, job: job) { report in
                             Task { @MainActor in
                                 guard self.process === child, !self.stopping else { return }
-                                self.progress = "\(report.files) files  ·  \(report.bytes.fileSize)  ·  \(report.path.displayPath)"
+                                let count = report.files
+                                self.progress = "Preparing \(count) \(count == 1 ? "change" : "changes")  ·  \(report.bytes.fileSize)  ·  \(report.path.displayPath)"
                             }
                         }
                     } else {
@@ -165,9 +172,15 @@ final class TransferModel: ObservableObject {
     private func finishFolder(_ job: FolderJob, stream: FolderStream?, code: Int32?) {
         progress = ""
         if job.applying { refreshID = UUID() }
-        guard code == 0, !stopping, let stream else {
-            status = stopping ? "Stopped" : failure ?? log.split(separator: "\n").last.map(String.init) ?? "Whisk failed"
-            if job.applying { progress = "Some changes may have been made. Compare again before continuing." }
+        // A late Stop can race the final receipt. A completed apply has already published.
+        guard code == 0, let stream, !stopping || stream.completion != nil else {
+            let diagnostic = log.split(separator: "\n").last.map(String.init)
+            if job.applying {
+                status = failure ?? diagnostic ?? (stopping ? "Stopped" : "Whisk did not confirm completion.")
+                progress = "See Details for the full message and any recovery path."
+            } else {
+                status = stopping ? "Stopped" : failure ?? diagnostic ?? "Whisk failed"
+            }
             return
         }
         if let result = stream.completion {

@@ -1,34 +1,72 @@
 import SwiftUI
 
-/// Observe local input without changing the responder, selection, or event.
+/// One modality for a workspace and its presentations. A sheet inherits the
+/// opening gesture and the parent retains the gesture that closed the sheet.
+@MainActor
+final class FocusInput: ObservableObject {
+    @Published private var keyboard = false
+    private let scopes = NSHashTable<NSView>.weakObjects()
+    private var monitor: Any?
+
+    func visible(enabled: Bool) -> Bool { enabled && keyboard }
+
+    func receive(_ type: NSEvent.EventType, keyCode: UInt16 = 0,
+                 modifiers: NSEvent.ModifierFlags = [], editing: Bool = false) {
+        switch type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            if keyboard { keyboard = false }
+        case .keyDown:
+            // Tab (including Shift-Tab), Escape, shortcuts, and control navigation.
+            let navigation = [36, 49, 76, 115, 116, 119, 121, 123, 124, 125, 126].contains(keyCode)
+            guard keyCode == 48 || keyCode == 53 || modifiers.contains(.command) || (!editing && navigation)
+            else { return }
+            if !keyboard { keyboard = true }
+        default: break
+        }
+    }
+
+    func register(_ view: NSView) {
+        scopes.add(view)
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [
+            .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown
+        ]) { [weak self] event in
+            guard let self, let window = event.window ?? NSApp.keyWindow,
+                  self.scopes.allObjects.contains(where: { $0.window === window }) else { return event }
+            self.receive(event.type, keyCode: event.type == .keyDown ? event.keyCode : 0,
+                         modifiers: event.modifierFlags, editing: window.firstResponder is NSText)
+            return event
+        }
+    }
+
+    deinit {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+    }
+}
+
+private struct FocusScope: NSViewRepresentable {
+    let input: FocusInput
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        input.register(view)
+        return view
+    }
+    func updateNSView(_ view: NSView, context: Context) {}
+}
+
 struct KeyboardFocus: ViewModifier {
     @AppStorage("showKeyboardFocus") private var enabled = false
-    @State private var keyboard = false
-    @State private var monitor: Any?
+    @EnvironmentObject private var input: FocusInput
 
     func body(content: Content) -> some View {
-        indicator(content)
-            .onAppear {
-                guard monitor == nil else { return }
-                monitor = NSEvent.addLocalMonitorForEvents(matching: [
-                    .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel
-                ]) { event in
-                    let key = event.type == .keyDown
-                    if key != keyboard { keyboard = key }
-                    return event
-                }
-            }
-            .onDisappear {
-                if let monitor { NSEvent.removeMonitor(monitor) }
-                monitor = nil
-            }
+        indicator(content).background(FocusScope(input: input).allowsHitTesting(false))
     }
 
     @ViewBuilder private func indicator(_ content: Content) -> some View {
         if #available(macOS 14, *) {
-            content.focusEffectDisabled(!enabled || !keyboard)
+            content.focusEffectDisabled(!input.visible(enabled: enabled))
         } else {
-            content.background(LegacyFocusRing(visible: enabled && keyboard))
+            content.background(LegacyFocusRing(visible: input.visible(enabled: enabled)))
         }
     }
 }

@@ -21,6 +21,7 @@ enum FolderAction: String {
 }
 
 struct FolderJob: Equatable {
+    static let checksumAlgorithm = "XXH3-128"
     let action: FolderAction
     let source: String
     let destination: String
@@ -41,6 +42,13 @@ struct FolderJob: Equatable {
 struct FolderChange: Identifiable {
     enum Action: String, Decodable, CaseIterable {
         case add, update, metadata, extra, delete, skip, conflict
+
+        var writes: Bool {
+            switch self {
+            case .add, .update, .metadata, .delete: return true
+            case .extra, .skip, .conflict: return false
+            }
+        }
     }
     let id: Int
     let action: Action
@@ -91,6 +99,19 @@ struct FolderFailure: LocalizedError {
 
 /// The UI receives one immutable preview after the command has exited successfully.
 struct FolderStream {
+    // Require both keys, including an explicit null algorithm for a quick comparison.
+    private struct Policy: Decodable {
+        enum CodingKeys: CodingKey { case checksum, algorithm }
+        let checksum: Bool
+        let algorithm: String?
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            checksum = try fields.decode(Bool.self, forKey: .checksum)
+            algorithm = try fields.decode(String?.self, forKey: .algorithm)
+        }
+    }
+
     private struct Event: Decodable {
         let event: String
         let action: FolderChange.Action?
@@ -108,6 +129,8 @@ struct FolderStream {
     private var rows = [FolderChange]()
     private var deletions = [FolderChange]()
     private var counts = [FolderChange.Action: Int]()
+    private var writes = 0
+    private var writeBytes: UInt64 = 0
     private(set) var review: FolderReview?
     private(set) var completion: FolderReceipt?
 
@@ -121,20 +144,28 @@ struct FolderStream {
         case "change" where !job.applying:
             guard let action = item.action, let path = item.path, let bytes = item.bytes,
                   action != .delete || job.action == .mirror else { throw FolderFailure() }
+            if action.writes {
+                let (sum, overflow) = writeBytes.addingReportingOverflow(bytes)
+                guard !overflow else { throw FolderFailure("Preview byte count overflowed.") }
+                writes += 1
+                writeBytes = sum
+            }
             let row = FolderChange(id: rows.count, action: action, path: path, bytes: bytes)
             rows.append(row)
             counts[action, default: 0] += 1
             if action == .delete { deletions.append(row) }
         case "plan" where !job.applying:
-            let writes = [FolderChange.Action.add, .update, .metadata, .delete].reduce(0) { $0 + counts[$1, default: 0] }
-            guard let id = item.id, id.utf8.count == 64, id.allSatisfy({ $0.isASCII && $0.isHexDigit }),
-                  item.changes == writes,
-                  let blocked = item.blocked, let bytes = item.bytes,
+            guard let policy = try? decoder.decode(Policy.self, from: line),
+                  policy.checksum == job.checksum,
+                  policy.algorithm == (job.checksum ? FolderJob.checksumAlgorithm : nil)
+            else { throw FolderFailure("Whisk did not confirm the requested comparison method. Preview rejected.") }
+            guard let id = item.id, id.utf8.count == 32, id.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+                  item.changes == writes, item.bytes == writeBytes, let blocked = item.blocked,
                   let skipped = item.skipped, skipped == counts[.skip, default: 0]
             else { throw FolderFailure() }
             let unsafe = counts[.conflict] != nil || (skipped > 0 && !deletions.isEmpty)
             review = FolderReview(job: job, planID: id, rows: rows, deletions: deletions, counts: counts,
-                                  changes: writes, bytes: bytes, blocked: blocked || unsafe, skipped: skipped)
+                                  changes: writes, bytes: writeBytes, blocked: blocked || unsafe, skipped: skipped)
         case "progress" where job.applying:
             return try decoder.decode(FolderProgress.self, from: line)
         case "complete" where job.applying:

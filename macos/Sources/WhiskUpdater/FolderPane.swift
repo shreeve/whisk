@@ -75,16 +75,15 @@ struct FolderPane: View {
     let left: Bool
     let source: Bool
     let refreshID: UUID
+    let refresh: () -> Void
     @Environment(\.isEnabled) private var enabled
     @State private var targeted = false
-    @State private var reload = UUID()
     @State private var rows: [FolderItem]?
     @State private var error: String?
     @State private var selection: Int?
 
     private struct Listing: Equatable {
         let root: URL?
-        let reload: UUID
         let refresh: UUID
     }
 
@@ -99,7 +98,7 @@ struct FolderPane: View {
                 if let error {
                     VStack(spacing: 12) {
                         Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
-                        Button("Retry") { reload = UUID() }
+                        Button("Retry", action: refresh)
                     }.padding()
                 } else if root == nil {
                     VStack(spacing: 12) {
@@ -138,7 +137,7 @@ struct FolderPane: View {
             root = url
             return true
         } isTargeted: { targeted = $0 }
-        .task(id: Listing(root: root, reload: reload, refresh: refreshID)) {
+        .task(id: Listing(root: root, refresh: refreshID)) {
             error = nil
             selection = nil
             rows = nil
@@ -170,8 +169,8 @@ struct FolderPane: View {
                     Button(action: choose) { Image(systemName: "folder") }
                         .help("Choose folder…").accessibilityLabel("Choose \(side.lowercased()) folder")
                         .keyboardShortcut(left ? "1" : "2")
-                    Button { reload = UUID() } label: { Image(systemName: "arrow.clockwise") }
-                        .help("Refresh").accessibilityLabel("Refresh \(side.lowercased()) folder")
+                    Button(action: refresh) { Image(systemName: "arrow.clockwise") }
+                        .help("Refresh both folders").accessibilityLabel("Refresh both folders")
                 }
             }
             HStack(spacing: 6) {

@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct TransferWindow: View {
     @ObservedObject var model: TransferModel
     let updates: SPUUpdater?
+    @StateObject private var focusInput = FocusInput()
     @State private var copy = false
     @State private var settings = false
 
@@ -58,6 +59,7 @@ struct TransferWindow: View {
         .frame(minWidth: 820, idealWidth: 1000, minHeight: 540, idealHeight: 650)
         .onChange(of: copy) { _ in model.clearResult() }
         .modifier(KeyboardFocus())
+        .environmentObject(focusInput)
     }
 
     private func direction(reversed: Bool) -> some View {

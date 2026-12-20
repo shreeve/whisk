@@ -7,9 +7,11 @@ struct FolderWorkspace: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                FolderPane(root: $model.pair.left, left: true, source: !model.pair.reversed, refreshID: model.refreshID)
+                FolderPane(root: $model.pair.left, left: true, source: !model.pair.reversed,
+                           refreshID: model.refreshID, refresh: model.refreshFolders)
                 Divider()
-                FolderPane(root: $model.pair.right, left: false, source: model.pair.reversed, refreshID: model.refreshID)
+                FolderPane(root: $model.pair.right, left: false, source: model.pair.reversed,
+                           refreshID: model.refreshID, refresh: model.refreshFolders)
             }
             .environment(\.layoutDirection, .leftToRight)
             .disabled(model.running || model.review != nil)
@@ -102,7 +104,7 @@ private struct FolderReviewSheet: View {
                     .font(.largeTitle).foregroundStyle(mirror ? Color.red : Color.accentColor)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                    Text("Entire folders, including hidden items  ·  \(plan.job.checksum ? "Checksums" : "Size and modification time")")
+                    Text("Entire folders, including hidden items  ·  \(plan.job.checksum ? FolderJob.checksumAlgorithm : "Size and modification time")")
                         .foregroundStyle(.secondary)
                 }
                 Spacer()

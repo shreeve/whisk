@@ -1,4 +1,5 @@
 import XCTest
+import AppKit
 @testable import WhiskUpdater
 
 final class FolderTests: XCTestCase {
@@ -6,8 +7,15 @@ final class FolderTests: XCTestCase {
                                   right: URL(fileURLWithPath: "/right:'$()", isDirectory: true))
     private let add = #"{"event":"change","action":"add","path":"a\nb","bytes":12}"#
     private let delete = #"{"event":"change","action":"delete","path":"extra","bytes":0}"#
-    private let id = String(repeating: "0f", count: 32)
-    private var plan: String { #"{"event":"plan","id":"\#(id)","changes":1,"bytes":12,"blocked":false,"skipped":0}"# }
+    private let id = String(repeating: "0f", count: 16)
+    private var plan: String { receipt() }
+    private func receipt(checked: Bool = false, changes: Int = 1, bytes: Int = 12, skipped: Int = 0,
+                         blocked: Bool = false) -> String {
+        let algorithm = checked ? #""XXH3-128""# : "null"
+        return """
+        {"event":"plan","id":"\(id)","changes":\(changes),"bytes":\(bytes),"blocked":\(blocked),"skipped":\(skipped),"checksum":\(checked),"algorithm":\(algorithm)}
+        """
+    }
     private var binary: URL {
         URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("target/release/whisk")
@@ -93,6 +101,13 @@ final class FolderTests: XCTestCase {
         XCTAssertTrue(model.success, model.status)
         XCTAssertEqual(model.review?.rows.count, 0)
         XCTAssertEqual(model.review?.job.checksum, true)
+        model.dismissReview()
+        let revision = model.refreshID
+        try payload.write(to: extra)
+        model.refreshFolders()
+        XCTAssertNotEqual(model.refreshID, revision)
+        XCTAssertFalse(model.success)
+        XCTAssertTrue(model.status.isEmpty)
     }
 
     @MainActor func testCancellationAndStaleApprovalWithCLI() async throws {
@@ -122,6 +137,54 @@ final class FolderTests: XCTestCase {
         XCTAssertNil(model.review)
     }
 
+    @MainActor func testStopDuringStagingShowsRecoveryInstructions() async throws {
+        try await stopDuringStaging(blockCleanup: true)
+    }
+
+    @MainActor func testCleanStopBeforePublication() async throws {
+        try await stopDuringStaging(blockCleanup: false)
+    }
+
+    @MainActor private func stopDuringStaging(blockCleanup: Bool) async throws {
+        let (left, right) = try folders()
+        for index in 0..<1024 {
+            try Data([1]).write(to: left.appendingPathComponent("new-\(index)"))
+        }
+        let model = TransferModel()
+        model.pair = FolderPair(left: left, right: right)
+        model.preview(.sync, binary: binary)
+        try await wait(model)
+        let review = try XCTUnwrap(model.review, model.status)
+        let transaction = right.appendingPathComponent(".whisk-transaction", isDirectory: true)
+        var staged = ""
+        let observation = model.$progress.sink { text in
+            if text.contains("new-"), staged.isEmpty {
+                staged = text
+                if blockCleanup {
+                    // An unexpected entry in this disposable fixture must prevent automatic cleanup.
+                    let marker = transaction.appendingPathComponent("untracked")
+                    XCTAssertTrue(FileManager.default.createFile(atPath: marker.path, contents: Data([1])))
+                }
+                model.stop()
+            }
+        }
+        defer { observation.cancel() }
+        model.apply(review.id, confirmed: false, binary: binary)
+        try await wait(model)
+        XCTAssertTrue(staged.hasPrefix("Preparing 1 change  ·"), staged)
+        XCTAssertFalse(model.success)
+        XCTAssertFalse(model.progress.contains("Compare again"))
+        if blockCleanup {
+            XCTAssertTrue(model.status.contains("journal"), model.status)
+            XCTAssertTrue(model.status.contains(".whisk-transaction"), model.status)
+            XCTAssertTrue(model.progress.contains("Details"), model.progress)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: transaction.appendingPathComponent("journal").path))
+        } else {
+            XCTAssertEqual(model.status, "Stopped before publication")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: right.path), [])
+        }
+    }
+
     func testLiteralOperandsAndDirection() throws {
         var pair = pair
         XCTAssertNil(FolderPair().job(.compare))
@@ -141,15 +204,74 @@ final class FolderTests: XCTestCase {
             let job = try XCTUnwrap(pair.job(mode))
             var stream = FolderStream(job: job)
             try stream.receive(Data(add.utf8))
-            try stream.receive(Data(plan.utf8))
+            try stream.receive(Data(receipt(checked: job.checksum).utf8))
             let review = try XCTUnwrap(stream.review)
             XCTAssertEqual(review.rows.first?.path, "a\nb")
             XCTAssertEqual(review.canApply, mode == .sync || mode == .mirror)
             XCTAssertThrowsError(try stream.receive(Data(add.utf8)))
             var blocked = FolderStream(job: job)
             try blocked.receive(Data(add.utf8))
-            try blocked.receive(Data(plan.replacingOccurrences(of: "false", with: "true").utf8))
+            try blocked.receive(Data(receipt(checked: job.checksum, blocked: true).utf8))
             XCTAssertEqual(blocked.review?.canApply, false)
+        }
+    }
+
+    func testChecksumPolicyAndWriteBytesMustMatch() throws {
+        var pair = pair
+        pair.checksum = true
+        let checked = receipt(checked: true, changes: 0, bytes: 0)
+        let unchecked = receipt(changes: 0, bytes: 0)
+        for action in [FolderAction.verify, .compare, .sync, .mirror] {
+            let job = try XCTUnwrap(pair.job(action))
+            for response in [unchecked,
+                             checked.replacingOccurrences(of: #","checksum":true"#, with: ""),
+                             checked.replacingOccurrences(of: #","algorithm":"XXH3-128""#, with: ""),
+                             checked.replacingOccurrences(of: "XXH3-128", with: "other"),
+                             receipt(checked: true, changes: 0, bytes: 1)] {
+                var stream = FolderStream(job: job)
+                XCTAssertThrowsError(try stream.receive(Data(response.utf8)), response)
+                XCTAssertNil(stream.review)
+            }
+        }
+        pair.checksum = false
+        let job = try XCTUnwrap(pair.job(.sync))
+        for response in [checked, unchecked.replacingOccurrences(of: "null", with: #""XXH3-128""#),
+                         unchecked.replacingOccurrences(of: #","algorithm":null"#, with: "")] {
+            var stream = FolderStream(job: job)
+            XCTAssertThrowsError(try stream.receive(Data(response.utf8)))
+        }
+        var stream = FolderStream(job: job)
+        try stream.receive(Data(add.utf8))
+        XCTAssertThrowsError(try stream.receive(Data(receipt(bytes: 11).utf8)))
+        let overflow = add.replacingOccurrences(of: "12", with: String(UInt64.max))
+        XCTAssertThrowsError(try stream.receive(Data(overflow.utf8)))
+        XCTAssertNil(stream.review)
+    }
+
+    @MainActor func testFocusFollowsNavigationAcrossPresentations() {
+        for enabled in [false, true] {
+            let input = FocusInput()
+            XCTAssertFalse(input.visible(enabled: enabled))
+            input.receive(.keyDown, keyCode: 36, modifiers: .command) // Command-Return opens a review.
+            XCTAssertEqual(input.visible(enabled: enabled), enabled)
+            input.receive(.scrollWheel)
+            XCTAssertEqual(input.visible(enabled: enabled), enabled)
+            input.receive(.leftMouseDown)
+            input.receive(.keyDown, keyCode: 0, editing: true) // Type 'a'.
+            input.receive(.keyDown, keyCode: 49, editing: true) // Type a space.
+            XCTAssertFalse(input.visible(enabled: enabled))
+            for modifiers: NSEvent.ModifierFlags in [[], .shift] {
+                input.receive(.keyDown, keyCode: 48, modifiers: modifiers, editing: true)
+                XCTAssertEqual(input.visible(enabled: enabled), enabled)
+                input.receive(.leftMouseDown)
+                XCTAssertFalse(input.visible(enabled: enabled))
+            }
+            input.receive(.keyDown, keyCode: 53) // Escape restores keyboard focus.
+            XCTAssertEqual(input.visible(enabled: enabled), enabled)
+            input.receive(.leftMouseDown)
+            XCTAssertFalse(input.visible(enabled: enabled))
+            input.receive(.keyDown, keyCode: 43, modifiers: .command) // Command-comma opens Settings.
+            XCTAssertEqual(input.visible(enabled: enabled), enabled)
         }
     }
 
@@ -175,8 +297,8 @@ final class FolderTests: XCTestCase {
         for action in ["extra", "skip", "delete"] {
             try stream.receive(Data(delete.replacingOccurrences(of: "delete", with: action).utf8))
         }
-        XCTAssertThrowsError(try stream.receive(Data(plan.utf8)))
-        try stream.receive(Data(plan.replacingOccurrences(of: #""skipped":0"#, with: #""skipped":1"#).utf8))
+        XCTAssertThrowsError(try stream.receive(Data(receipt(bytes: 0).utf8)))
+        try stream.receive(Data(receipt(bytes: 0, skipped: 1).utf8))
         XCTAssertEqual(stream.review?.changes, 1)
         XCTAssertEqual(stream.review?.skipped, 1)
         XCTAssertEqual(stream.review?.blocked, true)
@@ -195,8 +317,7 @@ final class FolderTests: XCTestCase {
         let (left, _) = try folders()
         let file = left.appendingPathComponent("plan.jsonl")
         let header = String(repeating: add + "\n", count: 10000) + delete + "\n"
-        let trailer = plan.replacingOccurrences(of: #""changes":1"#, with: #""changes":10001"#)
-            .replacingOccurrences(of: #""bytes":12"#, with: #""bytes":120000"#)
+        let trailer = receipt(checked: true, changes: 10001, bytes: 120000)
         try Data((header + trailer).utf8).write(to: file)
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
