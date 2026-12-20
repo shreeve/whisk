@@ -245,7 +245,19 @@ impl Transaction {
         let mut count = 0;
         for (i, row) in writes.clone() {
             check_cancelled()?;
-            writeln!(log, "{i} {} {:?}", row.action.name(), row.path)?;
+            write!(log, "{i} {} {:?}", row.action.name(), row.path)?;
+            for (label, inventory) in [("source", &job.left), ("destination", &job.right)] {
+                if let Some(s) = inventory.get(&row.path) {
+                    write!(
+                        log,
+                        " {label}={}:{} size={} ctime={}.{:09}",
+                        s.dev, s.ino, s.size, s.ctime.0, s.ctime.1
+                    )?;
+                } else {
+                    write!(log, " {label}=absent")?;
+                }
+            }
+            writeln!(log)?;
             count += 1;
         }
         log.flush()?;
@@ -290,6 +302,7 @@ impl Transaction {
                 let row = &job.rows[i];
                 match result {
                     Ok(Some(stamp)) => {
+                        writeln!(log, "slot {i} staged={}:{}", stamp.dev, stamp.ino)?;
                         self.slots.insert(i, stamp);
                     }
                     Ok(None) => {}
@@ -315,6 +328,7 @@ impl Transaction {
             if let Some(e) = error {
                 return Err(e);
             }
+            log.flush()?;
             require(done == count, &self.path)
         })
     }
@@ -460,6 +474,7 @@ impl Transaction {
             check_cancelled()?;
             let dir = dst.dir(rel)?;
             let s = &job.left[rel];
+            writeln!(self.log, "finalize {rel:?}")?;
             attributes(&dir, s)?;
             let d = dir.metadata()?;
             require(

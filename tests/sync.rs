@@ -212,17 +212,28 @@ fn literal_link_bytes_and_nested_journals_are_protected() {
 
 #[test]
 fn changed_stage_stops_publication_and_keeps_evidence() {
+    use std::os::unix::fs::MetadataExt;
     let t = Trees::new();
     fs::write(t.a.join("x"), "new").unwrap();
     fs::write(t.b.join("x"), "prior").unwrap();
     let job = whisk::sync::compare(&t.a, &t.b, whisk::sync::Mode::Update, true).unwrap();
     let tx = t.b.join(".whisk-transaction");
+    let expected = fs::metadata(t.b.join("x")).unwrap();
     assert!(job
         .apply(job.id(), |_, _, _| fs::write(tx.join("0"), "altered")
             .unwrap())
         .is_err());
     assert_eq!(fs::read(t.b.join("x")).unwrap(), b"prior");
     assert!(tx.join("journal").exists());
+    let log = fs::read_to_string(tx.join("journal")).unwrap();
+    assert!(log.contains(&format!(
+        "destination={}:{}",
+        expected.dev(),
+        expected.ino()
+    )));
+    let staged = fs::metadata(tx.join("0")).unwrap();
+    assert!(log.contains(&format!("staged={}:{}", staged.dev(), staged.ino())));
+    assert!(!log.contains("committed"));
     assert!(!t.run(&["mirror"]).status.success());
 }
 
