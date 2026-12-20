@@ -172,7 +172,7 @@ struct SettingsSheet: View {
                        $workspace.parallelTransfers, id: "parallelTransfers")
                 Hairline()
                 option("Use Whisk on Thunderbolt",
-                       "Copy new folders and large new files over a verified cable. Whisk can install its helper in ~/.local/bin on the other Mac.",
+                       "PairSync includes Whisk for fast copies over a verified cable. It can install a private helper in ~/.local/lib/pairsync on the other Mac.",
                        $workspace.useWhisk, id: "useWhisk")
                     .disabled(!workspace.parallelTransfers)
                 Hairline()

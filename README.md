@@ -24,7 +24,9 @@
 
 **Apple silicon · macOS 27 or later · rsync 3**
 
-The app and disk image are signed with Developer ID and notarized by Apple.
+The [published release](https://github.com/shreeve/pairsync/releases/tag/v0.13.1) is **0.13.1**. Its app and disk image are signed with Developer ID and notarized by Apple. For optional Thunderbolt acceleration in this release, install [Whisk 0.2.2](https://github.com/shreeve/whisk/releases/tag/v0.2.2) on both Macs. See the [0.13.1 guide](https://github.com/shreeve/pairsync/blob/v0.13.1/README.md) for setup.
+
+**Development source · 0.14.0** includes Whisk in the app and expands skipped-item reporting. The feature descriptions below cover this source version. [Release notes](CHANGELOG.md) distinguish published and unreleased changes.
 
 ### Homebrew
 
@@ -40,21 +42,21 @@ Already using the cask? Quit PairSync, then run `brew update` followed by `brew 
 
 1. Install rsync 3 with `brew install rsync` or `sudo port install rsync`. PairSync looks in `/opt/homebrew/bin` and `/opt/local/bin`. The remote Mac can use Apple's built-in rsync.
 2. Download the DMG from [GitHub Releases](https://github.com/shreeve/pairsync/releases/latest). Each release includes a matching `.dmg.sha256` file and instructions for verifying the download.
-3. Open the image, drag PairSync to Applications, eject the image and open PairSync from Applications.
+3. Open the image, drag PairSync to Applications, eject the image, and open PairSync from Applications.
 
 ### In-app updates
 
-Starting with 0.8.2, both installs support **PairSync → Check for Updates…**. PairSync checks GitHub daily through [Sparkle](https://sparkle-project.org/) and asks before installing. The updater verifies the signed feed and disk image and waits for any active sync, Undo or open review to finish before restarting. Turn off automatic checks in **Settings → Updates** if you prefer to update manually. Keep rsync current separately.
+Both installation methods support **PairSync → Check for Updates…**. PairSync checks GitHub daily through [Sparkle](https://sparkle-project.org/) and asks before installing. The updater verifies the signed feed and disk image and waits for any active sync, Undo, or open review to finish before restarting. Turn off automatic checks in **Settings → Updates** if you prefer to update manually. Keep rsync current separately.
 
 ## Adjust the browser
 
-Choose **View → View Size** or **Settings → General → View size**. **Large** is the default. Use **⌘−** for a smaller view or **⌘+** for a larger one. Both panes change together and PairSync remembers the size. **Small** fits 19 full rows in the default window, **Medium** fits 14 and **Large** fits 10. Reviews and warnings stay full size.
+Choose **View → View Size** or **Settings → General → View size**. **Large** is the default. Use **⌘−** for a smaller view or **⌘+** for a larger one. Both panes change together and PairSync remembers the size. Row spacing is 24 points in **Small**, 29 in **Medium**, and 35 in **Large**. The number of visible rows depends on the window, transfer status, and log. Reviews and warnings stay full size.
 
 When you open a folder, the previous list stays visible until the new one is ready. Its controls are inactive during the switch. For a slow connection, watch the status bar. If opening fails, choose **Retry** or **Back**.
 
 ## Choose what to copy
 
-1. Open folders with a double-click, the breadcrumbs or the folder picker. Both panes start at your home folder. Double-click a file to inspect it with **Quick Look**.
+1. Open folders with a double-click, the breadcrumbs, or the folder picker. Both panes start at your home folder. When they show the same local folder, **Choose Destination…** opens the folder picker. Double-click a file to inspect it with **Quick Look**.
 2. Click **←** or **→** beside the center button in the top toolbar. The arrows only set direction. Look for **To** beside the receiving machine. Hover over the center button for the full destination path.
 3. Click to check or uncheck an item. **Shift-click** selects a range. **⌘-click** toggles another item and **⇧⌘-click** adds a separate range. **All** selects visible entries. A checked folder includes its hidden contents.
 4. Click **Copy** for new items or **Sync** when any name already exists at the destination. The button changes automatically. With nothing checked, PairSync asks before using the entire folder, including hidden items. **Cancel** is the default.
@@ -75,7 +77,7 @@ PairSync counts selected top-level items and checks names against the destinatio
 
 ## Review the preview
 
-Extra items are kept by default. When the preview finds extras, check **Delete extra items** to remove them. The rows change from **Keep** to **Delete** and the confirmation shows the deletion count. Toggling the checkbox reuses the same comparison. Each new review starts unchecked.
+Extra items are kept by default. When the preview finds extras, use the checkbox that names the count and destination, such as **Delete 2 extra items in Archive**. The rows change from **Keep** to **Delete** and the confirmation shows the deletion count. Toggling the checkbox reuses the same comparison. Each new review starts unchecked.
 
 For example, selecting **Artwork** can offer to remove two extra files inside `Archive/Artwork`. The unselected `Drafts` folder in Archive stays untouched.
 
@@ -86,29 +88,37 @@ For example, selecting **Artwork** can offer to remove two extra files inside `A
   </picture>
 </p>
 
-- **Transfer** shows the combined size of the files rsync expects to write, including those inside folders. The example has nine changes but only five files to write, totaling 6.5 MB. Deletions, unchanged files, metadata and recovery copies are excluded.
+- **Transfer** shows the combined size of the files rsync expects to write, including those inside folders. The example has nine changes but only five files to write, totaling 6.5 MB. Deletions, unchanged files, metadata, and recovery copies are excluded.
 - The list puts extras and type replacements first. **Update** changes an existing item, **Add** creates an entry, and **Metadata** changes attributes such as permissions or modification time. A folder may have both a metadata change and edits to its contents.
 - Click the selection count to review the source names. Search and category filters only change the view. Confirming applies the entire preview.
 - By default, rsync compares regular files by size and modification time. Enable **Settings → Sync → Compare file contents by checksum** when two different versions might have the same size and timestamp. This reads more data on both machines.
 - Confirming skips a second full preview. PairSync saves recovery files, checks folder identities and metadata for affected entries, and limits the transfer to reviewed paths and their parent folders. Changes to those entries can require a fresh preview. Unlisted files stay out of the transfer, even when deleting extras.
 - PairSync rejects overlapping folder trees on this Mac, including recognized SSH connections back to this Mac. Distinct hosts can still expose the same shared storage. Check those paths yourself.
-- A preview is a snapshot. Avoid other writers during sync. Cancellation, permission errors or a lost connection can leave partial changes and temporary files. Inspect **Show Log** and preview again. The live log retains up to 10,000 lines and reports omissions. Preview details are kept separately.
+- A preview is a snapshot. Avoid other writers during sync. Cancellation, permission errors, or a lost connection can leave partial changes and temporary files. Inspect **Show Log** and preview again. The live log retains up to 10,000 lines and reports omissions. Preview details are kept separately.
 
-PairSync uses rsync archive mode for ordinary copies and recovery. PairSync preserves symbolic links as written, including absolute and broken links. Opening a link later can take you outside the destination. PairSync skips named pipes (FIFOs). Click the skipped count on the completion bar to see their paths, or open **Show Log**. Affected file contents are checked by checksum before automatic undo becomes available. Neither operation captures every macOS ACL, extended attribute, resource fork or hard-link relationship.
+### What gets copied
+
+| Source entry | Handling |
+| --- | --- |
+| Regular file or folder | Copy within the selected scope. |
+| Symbolic link, including an absolute or broken link | Preserve the link text. Opening it later can lead outside the destination. |
+| Named pipe (FIFO), Unix socket, character device, or block device | Skip and report the type and path. Keep any matching destination item and its contents. |
+
+Click the skipped count in the preview or completion bar for details. If a quick operation has nothing to copy, check **Show Log**. PairSync uses rsync archive mode for ordinary copies and recovery. Affected file contents are checked by checksum before automatic Undo becomes available. Sync and recovery can omit macOS ACLs, extended attributes, resource forks, and hard-link relationships.
 
 ## How PairSync chooses a transfer
 
 PairSync checks the selected names first. With Whisk enabled on a verified cable, Copy and Quick Sync stream eligible missing items together without a recursive dry run. For a mixed Quick Sync, rsync compares the other selected names in parallel. PairSync verifies the private copy by checksum and uses the resulting paths for Undo before publishing the new items. The byte counter starts without a total because the stream discovers the files as it goes. The **Thunderbolt** label shows which connection is active. During a copy, the badge beside the progress bar identifies the engine moving data. The completed transfer and **Show Log** record which engines contributed.
 
-- **Whisk** can send thousands of new files and folders in one encrypted stream. Enable both **Settings → Sync → Accelerate additions over SSH** and **Use Whisk on Thunderbolt**. The second option is off by default. Install [Whisk 0.2.2](https://github.com/shreeve/whisk/releases/tag/v0.2.2) on both Macs with `brew install --cask shreeve/tap/whisk`. Whisk uses the verified Thunderbolt login for setup and may install its helper at `~/.local/bin/whisk` on the peer.
+- **Whisk** can send thousands of new files and folders in one encrypted stream. Enable both **Settings → Sync → Accelerate additions over SSH** and **Use Whisk on Thunderbolt**. The second option is off by default. Every packaged 0.14.0 build includes the [Whisk](https://github.com/shreeve/whisk) command-line helper. On compatible Macs, PairSync uses the verified SSH login to install a matching private copy at `~/.local/lib/pairsync/0.3.0/whisk` on the peer. Updating PairSync updates its bundled helper. The standalone Whisk app and CLI remain independent.
 - **SFTP** can use up to four channels for eligible new files of at least 256 MiB when Whisk is unavailable or disabled.
 - **rsync** handles changes to existing files, so it can reuse matching blocks. It also handles local copies, reviewed deletions, Undo, and replacements. Turn off **Accelerate additions over SSH** to use rsync alone.
 
 For a reviewed sync that keeps extras, PairSync batches additions when there are at least 2,000 new regular files with nonzero total size, a new folder with at least 64 MiB of total additions, or multiple new files of at least 256 MiB each. A single large addition can use Whisk independently. These are starting thresholds. See the [two-Mac benchmark](docs/whisk-benchmark.md) for measured times.
 
-Acceleration requires rsync 3, compatible system Ruby, and a destination on the same volume as private temporary storage. Reviewed batches also require a source that supports APFS clones into temporary storage. The direct path for missing items skips the source clone. Unsupported entries such as sparse files or hard links can send the job back to rsync. For a fully allocated large addition on a verified cable, Whisk takes priority even when an archive has a compressible header or padding. When choosing between parallel SFTP and rsync, PairSync favors rsync compression only if all three samples compress well. **Show Log** explains why a transfer used a fallback.
+Acceleration requires rsync 3 and compatible system Ruby on both Macs, plus a destination on the same volume as private temporary storage. Reviewed batches also require a source that supports APFS clones into temporary storage. The direct path for missing items skips the source clone. Unsupported entries such as sparse files or hard links can send the job back to rsync. For a fully allocated large addition on a verified cable, Whisk takes priority even when an archive has a compressible header or padding. When choosing between parallel SFTP and rsync, PairSync favors rsync compression only if all three samples compress well. **Show Log** explains why a transfer used a fallback.
 
-PairSync rechecks the preview before it creates anything in the destination. Each staged item requires a free name. If staging fails, PairSync discards the private copies and rechecks before trying rsync. Once publication begins, an error stops the sync. Check the log for partial changes. The final checksum check covers every engine and produces a single Undo record. After an interruption, the next eligible accelerated sync with the same Mac can clean up leftover staging files.
+For reviewed changes, PairSync rechecks the affected paths before writing to the destination. Each staged item requires a free name. Some staging errors allow a retry with rsync after cleanup and revalidation. A failed checksum stops the operation. Once publication begins, an error stops the sync. Check the log for partial changes. Direct Copy verifies the private staging copy before publication. Reviewed syncs verify the affected files after transfer. A successful verified sync produces one Undo record. After an interruption, the next eligible accelerated sync with the same Mac can clean up leftover staging files.
 
 ## Follow a transfer
 
@@ -116,7 +126,7 @@ The status bar shows the current step and elapsed time. During staging you can s
 
 PairSync remembers whether you left the log open or closed. It records file changes either way and keeps up to 10,000 recent lines. Scroll up in **Show Log** to pause following. Scroll back to the bottom or turn on **Follow output** to resume. Hover over a shortened line for the full path.
 
-**Settings → Sync → Use sparse files** is on by default. PairSync uses [rsync’s `-S` (`--sparse`) option](https://www.samba.org/ftp/rsync/rsync.1.html) for copies, recovery files and restores. On supported filesystems such as [APFS](https://developer.apple.com/documentation/foundation/about-apple-file-system), long runs of zeros can occupy much less disk space than the displayed file size. The file reads back identically. Keep free space for future writes. Turn this option off for files that deliberately reserve disk space with zeros. Changing it won’t rewrite unchanged files.
+**Settings → Sync → Use sparse files** is on by default. PairSync uses [rsync’s `-S` (`--sparse`) option](https://www.samba.org/ftp/rsync/rsync.1.html) for copies, recovery files, and restores. On supported filesystems such as [APFS](https://developer.apple.com/documentation/foundation/about-apple-file-system), long runs of zeros can occupy much less disk space than the displayed file size. The file reads back identically. Keep free space for future writes. Turn this option off for files that deliberately reserve disk space with zeros. Changing it won’t rewrite unchanged files.
 
 For databases and virtual machines, shut down the writer or copy a consistent snapshot or backup. Sparse copying changes how bytes are stored. It cannot coordinate with an active writer.
 
@@ -128,9 +138,9 @@ Before a sync or undo, PairSync saves the previous versions in a dated folder un
 
 With sparse files enabled, PairSync can speed up backups of large files at the top level of a local destination. When the recovery folder is on the same APFS volume, PairSync can clone those files into the archive. Each copy stays independent as the original changes. PairSync still verifies the saved contents by checksum.
 
-Only the most recent successfully verified sync has automatic undo. PairSync checks for later edits, recreated files, changed access permissions and moved folders. It stops if it cannot verify that restoration is safe. Cancelled and partial transfers can leave some changes in place.
+Only the most recent successfully verified sync has automatic undo. PairSync checks for later edits, recreated files, changed access permissions, and moved folders. It stops if it cannot verify that restoration is safe. Cancelled and partial transfers can leave some changes in place.
 
-For an older sync, a partial transfer or a conflict, choose **Sync → Show Recovery Files**. Open the dated folder and inspect `Before`. Copy the versions you need to a separate folder for comparison. `Recovery.json` lists the original destination and affected paths. Files added by the sync have no previous version. Dated copies remain until you remove them in Finder. Removing the latest copy prevents automatic undo.
+For an older sync, a partial transfer, or a conflict, choose **Sync → Show Recovery Files**. Open the dated folder and inspect `Before`. Copy the versions you need to a separate folder for comparison. `Recovery.json` lists the original destination and affected paths. Files added by the sync have no previous version. Dated copies remain until you remove them in Finder. Removing the latest copy prevents automatic undo.
 
 The recovery feature covers syncs. A separate context-menu **Delete Permanently** on an SSH host still deletes the item immediately after confirmation.
 
@@ -144,7 +154,7 @@ ssh -o BatchMode=yes user@host true
 
 Click **SSH**, enter `user@host` or a `~/.ssh/config` alias, then press Return. If SSH cannot resolve a short name such as `alex@studio`, PairSync tries `alex@studio.local` once. Login failures, host key warnings, and connection timeouts stop the attempt. Use an alias for a custom port or jump host. PairSync uses your keys and SSH configuration. It has no password prompt. **Disconnect** restores the previous local folder.
 
-**Prefer Thunderbolt when available** is on by default. Plug in the cable before connecting, then enter the other Mac’s name (for example, `studio.local`). PairSync first logs in normally. If both Macs have active Thunderbolt Bridges on the same IPv4 network, it verifies a direct SSH route to the same Mac and account. A **Thunderbolt** label beside the host shows when PairSync selected that route. Browsing, transfers and Undo share the choice. Reconnect after attaching the cable. If the SSH pane says **This Mac**, disconnect that pane and use a local folder there.
+**Prefer Thunderbolt when available** is on by default. Plug in the cable before connecting, then enter the other Mac’s name (for example, `studio.local`). PairSync first logs in normally. If both Macs have active Thunderbolt Bridges on the same IPv4 network, it verifies a direct SSH route to the same Mac and account. A **Thunderbolt** label beside the host shows when PairSync selected that route. Browsing, transfers, and Undo share the choice. Reconnect after attaching the cable. If the SSH pane says **This Mac**, disconnect that pane and use a local folder there.
 
 If the check fails, PairSync keeps the original connection. Enter a literal IP address or clear the checkbox in the SSH dialog to use your chosen route. Custom ports, jump hosts, proxies and explicit SSH interface bindings keep their configured routes. To switch after plugging or unplugging the cable, disconnect and reconnect. If a transfer was interrupted, check the destination and preview again.
 
@@ -152,7 +162,7 @@ If a name ending in `.local` fails, check the other Mac’s local hostname under
 
 The remote needs rsync and a POSIX shell with `stat` and `xargs -0`. PairSync looks for Homebrew or MacPorts rsync 3 first, then uses rsync on the remote PATH. Direct remote-to-remote copies are unsupported.
 
-On Macs with a compatible system Ruby, PairSync uses it over SSH to list folders and check groups of files faster. No extra installation is needed. Other hosts use the standard rsync listing and `stat` checks. All hosts use rsync for planning, changed files and checksum verification.
+On Macs with a compatible system Ruby, PairSync uses it over SSH to list folders and check groups of files faster. No extra installation is needed. Other hosts use the standard rsync listing and `stat` checks. All hosts use rsync for planning, changed files, and checksum verification.
 
 Right-click a file and choose **Quick Look**, or double-click it. Previewing leaves its checkmark alone. Local files open in place. SSH previews use a temporary copy that PairSync removes when you close the preview. Files over 25 MB require your approval before downloading. Quick Look supports regular files and skips symbolic links.
 
@@ -181,23 +191,33 @@ Use **⇧⌘.** to toggle hidden files, **⌘,** for Settings, **⌘F** to focus
 
 ## Build from source
 
-Build from the repository root with Swift 6 and the macOS 27 SDK installed.
+Use an Apple silicon Mac with Swift 6, the macOS 27 SDK, current stable Rust with Cargo, and CMake. SwiftPM downloads the pinned Sparkle framework. Packaging builds the CLI from [Whisk 0.3.0 source](https://github.com/shreeve/whisk/tree/6e93ff843558a69a8e504514085333bd664f30fd) with its locked dependencies. The script checks version 0.3.0 and protocol `WHISK-8`.
+
+From the PairSync root, use an existing matching checkout at `../whisk` or set `WHISK_SOURCE` to its absolute path. To get the tested revision in a separate directory on a fresh machine, run this once.
+
+```sh
+export WHISK_SOURCE="$PWD/../whisk-pairsync-0.3.0"
+git clone https://github.com/shreeve/whisk.git "$WHISK_SOURCE"
+git -C "$WHISK_SOURCE" switch --detach 6e93ff843558a69a8e504514085333bd664f30fd
+```
+
+Build and open the development app in the same shell.
 
 ```sh
 ./Scripts/build-app.sh
 open dist/PairSync.app
 ```
 
-The development app includes **PairSync → Check for Updates…**. A bare `swift run PairSync` executable has no app bundle for Sparkle to replace. See [LAUNCH.md](LAUNCH.md) for disk images, signing and release checks.
+The development app includes the bundled CLI and **PairSync → Check for Updates…**. A bare `swift run PairSync` omits the packaged helper and updater. See [LAUNCH.md](LAUNCH.md) for disk images, signing and release checks.
 
 ## Test
 
 ```sh
-swift test                     # Local tests, skips SSH fixtures
-./Scripts/test-remote.sh        # All tests on this Mac, including private loopback SSH
+swift test                     # Local tests without SSH or a hardware peer
+./Scripts/test-remote.sh        # Local tests plus private loopback SSH
 ./Scripts/test-remote.sh -c release -Xswiftc -warnings-as-errors
 ```
 
-The loopback script uses private temporary keys and a random port on 127.0.0.1. It needs no changes to Remote Login or your SSH configuration. See [HANDOFF.md](HANDOFF.md) for the architecture, the packaged-window test and checks on a second Mac.
+The Swift suite runs without a Whisk checkout. Six physical Thunderbolt checks require a separate [two-Mac run](HANDOFF.md#two-mac-whisk-check). The loopback script uses private temporary keys and a random port on 127.0.0.1. It needs no changes to Remote Login or your SSH configuration. See [HANDOFF.md](HANDOFF.md) for the architecture, the packaged-window test, and checks on a second Mac.
 
 [Changelog](CHANGELOG.md) · MIT license

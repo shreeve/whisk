@@ -59,7 +59,7 @@ Speed = component
         div
           p class: 'label', 'Thunderbolt'
           h2 '21,083 files. One cable.'
-          p class: 'body', 'Connect two Macs over SSH. PairSync checks for a Thunderbolt route to the same Mac and account. Add Whisk to stream eligible new files together. For existing files, rsync can send just the changed parts.'
+          p class: 'body', 'Connect two Macs over SSH. PairSync checks for a Thunderbolt route to the same Mac and account. Enable Whisk to stream eligible new files together. For existing files, rsync can send just the changed parts.'
           a class: 'link', href: "#{REPO}#how-pairsync-chooses-a-transfer"
             'Set up Whisk acceleration'
             Icon name: 'arrow', class: 'size-4'
@@ -118,9 +118,9 @@ Install = component
         details
           summary 'Do I need Whisk?'
           p
-            'Whisk is optional and off by default. For eligible transfers over a verified Thunderbolt connection, install '
-            a href: 'https://shreeve.github.io/whisk/', 'Whisk'
-            ' 0.2.1 or later. In Settings → Sync, enable Accelerate additions over SSH and Use Whisk on Thunderbolt.'
+            'Whisk acceleration is off by default. With PairSync 0.13.1, install '
+            a href: 'https://github.com/shreeve/whisk/releases/tag/v0.2.2', 'Whisk 0.2.2'
+            ' on both Macs. In Settings → Sync, enable Accelerate additions over SSH and Use Whisk on Thunderbolt. The 0.14.0 development build includes the helper.'
         details
           summary 'How do I check for updates?'
           p 'Choose PairSync → Check for Updates. The app also checks daily and asks before installing. Update rsync separately.'

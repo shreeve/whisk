@@ -38,9 +38,9 @@ final class TransferLog {
         }
     }
 
-    func reportSkippedPipes(_ paths: [String]) {
+    func reportSkippedItems(_ paths: [SkippedItem]) {
         guard !paths.isEmpty else { return }
-        append(paths.map { "Skipped named pipe  ·  " + $0.displayPath }, isError: false)
+        append(paths.map { "Skipped " + $0.description }, isError: false)
     }
 
     func clear() {
@@ -173,7 +173,7 @@ struct TransferResult {
     let detail: String
     let bytes: Int64?
     let elapsed: TimeInterval
-    let skippedPipes: [String]
+    let skippedItems: [SkippedItem]
     let leftRevision: UUID
     let rightRevision: UUID
 
@@ -414,9 +414,10 @@ final class Workspace {
             }
             if (intent == .syncNow || additionsOnly) && !preview.hasDestructiveChanges {
                 guard !preview.changes.isEmpty else {
-                    self.status = "No changes needed"
+                    let count = preview.skippedItems.count
+                    self.status = count == 0 ? "No changes needed" : "No changes needed  ·  \(count.formatted()) skipped  ·  See log"
                     self.log.append(self.status)
-                    self.log.reportSkippedPipes(preview.skippedPipes)
+                    self.log.reportSkippedItems(preview.skippedItems)
                     return
                 }
                 self.activity = .saving
@@ -484,13 +485,13 @@ final class Workspace {
         log.append("✓ " + status)
         let files = receipt.files == 1 ? "1 file" : "\(receipt.files.formatted()) files"
         let detail = "\(receipt.engines)  ·  \(plan.destination.folderName)  ·  \(receipt.bytes.formattedFileSize) in \(files)"
-        log.reportSkippedPipes(receipt.skippedPipes)
+        log.reportSkippedItems(receipt.skippedItems)
         // Refresh before capturing the revisions displayed by the receipt.
         destination.refresh()
         refreshed = true
         result = TransferResult(verified: true, undo: false, destination: plan.destination,
                                 detail: detail, bytes: receipt.bytes, elapsed: Date().timeIntervalSince(started),
-                                skippedPipes: receipt.skippedPipes, leftRevision: left.revision, rightRevision: right.revision)
+                                skippedItems: receipt.skippedItems, leftRevision: left.revision, rightRevision: right.revision)
         return true
     }
 
@@ -555,11 +556,11 @@ final class Workspace {
                 let detail = verified ? "\(engineNames)  ·  \(target.folderName)  ·  \(preview.transferSummary)\(removed)"
                     : "Some changes may remain. Check the log and recovery files before trying again."
                 statusNeedsAttention = !verified
-                self.log.reportSkippedPipes(preview.skippedPipes)
+                self.log.reportSkippedItems(preview.skippedItems)
                 self.result = TransferResult(verified: verified, undo: undo != nil, destination: target,
                                              detail: detail, bytes: verified ? preview.transferBytes : nil,
                                              elapsed: Date().timeIntervalSince(started),
-                                             skippedPipes: preview.skippedPipes,
+                                             skippedItems: preview.skippedItems,
                                              leftRevision: left.revision, rightRevision: right.revision)
             }
         }

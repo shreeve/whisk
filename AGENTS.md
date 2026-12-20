@@ -1,5 +1,24 @@
 # PairSync
 
+## Start here
+
+- Read [HANDOFF.md](HANDOFF.md) for the transfer paths, tests, and current release boundary. [README.md](README.md) covers the user experience. [LAUNCH.md](LAUNCH.md) covers packaging and distribution.
+- Run `git status -sb`, `git branch -avv`, and `git worktree list` first. Keep the main checkout on `main`. Preserve other work. Use a separate worktree for a requested branch and remove it after merge. Never discard unmerged work.
+- A source push to `main` deploys the [website](website/README.md) from `docs/`. Publish binaries, tags, the Sparkle feed, or the Homebrew cask only with explicit owner approval. Keep signing material out of Git.
+- Make focused changes. Reproduce bugs before fixing them, add regression coverage, and read test results before landing. Preserve benchmark data. Use brief imperative commit messages without attribution trailers.
+
+## Development checks
+
+Use a logged-in Apple silicon Mac with the macOS 27 SDK, Swift 6, and rsync 3. The Swift tests can run without Whisk. Packaging needs the [matching Whisk source](README.md#build-from-source) and Rust. Keep the build script, Swift protocol check, and Whisk CLI in agreement.
+
+Run `./Scripts/test-remote.sh -c release -Xswiftc -warnings-as-errors` for transfer changes. On shared build Macs, serialize heavy work through Ripsaw, e.g. `~/.local/bin/ripsaw run -j pairsync:check --max-job 1 -t 20m -- ./Scripts/test-remote.sh -c release -Xswiftc -warnings-as-errors`. Use only disposable fixtures and isolated recovery stores. Physical peer and foreground checks need a trusted test Mac or a quiet desktop respectively. See [test instructions](HANDOFF.md#run-the-checks).
+
+## Transfer rules
+
+- Keep direction separate from the action. An empty selection always requires whole-folder confirmation. Copy authorizes additions only. Keep extras by default and require review for deletions and type replacements.
+- Preserve symlink text, including dangling links. Skip and report source FIFOs, Unix sockets, character devices, and block devices. Protect the corresponding destination paths and their children.
+- Keep the approved scope, identity checks, private staging, recovery lock, checksum verification, and Undo receipt intact across engines. Stop on ambiguity. Never retry a write on another route after publication starts.
+
 ## Keyboard focus
 
 Use `:focus-visible` behavior throughout the app. Hide focus rings after mouse clicks, show a subtle outline for keyboard navigation, and preserve keyboard focus and accessibility.

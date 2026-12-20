@@ -17,7 +17,10 @@ struct FileChange: Equatable, Sendable {
     let modified: String
 
     var isDirectory: Bool { path.hasSuffix("/") }
-    var isSpecial: Bool { flags.dropFirst().first == "S" } // sockets and FIFOs
+    var isSpecial: Bool {
+        let type = flags.dropFirst().first
+        return flags == "*device" || type == "S" || type == "D"
+    }
     var isLink: Bool { flags.dropFirst().first == "L" }
     var unchanged: Bool { flags.hasSuffix("         ") }
     var transfersFile: Bool { flags.dropFirst().first == "f" && kind != .metadata }
@@ -28,7 +31,16 @@ struct FileChange: Equatable, Sendable {
     init(_ line: Substring) throws {
         let invalid = UserError("Can't interpret this rsync preview line. \(line.prefix(160))")
         let rawName: String
-        if line.hasPrefix("*deleting ") {
+        // An unprivileged rsync receiver reports devices outside --out-format.
+        // Require a literal, validated path and an independent lstat before skipping.
+        let skipped = "skipping non-regular file \""
+        if line.hasPrefix(skipped), line.hasSuffix("\"") {
+            kind = .add
+            flags = "*device"
+            size = 0
+            modified = ""
+            rawName = String(line.dropFirst(skipped.count).dropLast())
+        } else if line.hasPrefix("*deleting ") {
             kind = .delete
             flags = "*deleting"
             size = 0
@@ -71,7 +83,7 @@ struct SyncPreview: Equatable, Sendable {
     /// or delta matching. Filters never change this approved total.
     let transferBytes: Int64
     let transferFiles: Int
-    let skippedPipes: [String]
+    let skippedItems: [SkippedItem]
     let paths: RecoveryPaths
     let sourceVersions: FileVersions
     let destinationVersions: FileVersions
@@ -108,19 +120,64 @@ struct SyncPreview: Equatable, Sendable {
     }
 }
 
+struct SkippedItem: Equatable, Sendable {
+    enum Kind: String, Sendable {
+        case pipe = "named pipe"
+        case socket = "Unix socket"
+        case character = "character device"
+        case block = "block device"
+    }
+
+    let path: String
+    let kind: Kind
+    var description: String { "\(kind.rawValue)  ·  \(path.displayPath)" }
+}
+
 extension SyncEndpoint {
-    // Probe only rsync's special entries. A symlink to a pipe is still a link.
-    func namedPipes(_ paths: [String]) async throws -> Set<String> {
+    // Confirm only rsync's S and D entries. Never follow links, open a device,
+    // or forgive a missing regular file during checksum verification.
+    func specialItems(_ paths: [String]) async throws -> [SkippedItem] {
         guard !paths.isEmpty else { return [] }
-        if let host { return try await host.paths(paths, in: dir, matching: .namedPipe) }
-        return try Set(paths.filter { path in
-            try Task.checkCancellation()
-            var info = stat()
-            guard lstat(dir.withSlash + path, &info) == 0 else {
-                throw UserError("Can’t verify “\(path.displayPath)”. Refresh the folder.")
+        let changed = UserError("A special file changed during comparison. Refresh the folder.")
+        let kinds: [SkippedItem.Kind]
+        if let host {
+            let check = #"""
+            for p do
+              if [ -L "$p" ]; then exit 1
+              elif [ -p "$p" ]; then printf p
+              elif [ -S "$p" ]; then printf s
+              elif [ -c "$p" ]; then printf c
+              elif [ -b "$p" ]; then printf b
+              else exit 1; fi
+            done
+            """#
+            let script = try host.checkedDirectory(dir) + "\nxargs -0 sh -c \(shellQuote(check)) sh"
+            let output = try await host.shell(script, input: paths.nulDelimited)
+            guard output.utf8.count == paths.count else { throw changed }
+            kinds = try output.map {
+                switch $0 {
+                case "p": return .pipe
+                case "s": return .socket
+                case "c": return .character
+                case "b": return .block
+                default: throw changed
+                }
             }
-            return info.st_mode & S_IFMT == S_IFIFO
-        })
+        } else {
+            kinds = try paths.map { path in
+                try Task.checkCancellation()
+                var info = stat()
+                guard lstat(dir.withSlash + path, &info) == 0 else { throw changed }
+                switch info.st_mode & S_IFMT {
+                case S_IFIFO: return .pipe
+                case S_IFSOCK: return .socket
+                case S_IFCHR: return .character
+                case S_IFBLK: return .block
+                default: throw changed
+                }
+            }
+        }
+        return zip(paths, kinds).map { SkippedItem(path: $0, kind: $1) }.sorted { $0.path < $1.path }
     }
 
     func existingPaths(_ names: [String]) async throws -> Set<String> {
@@ -172,22 +229,23 @@ extension SyncPlan {
             changes.append(change)
         }
 
-        // A pipe replacing a folder also produces proposed deletions for its
+        // A special entry replacing a folder also produces proposed deletions for its
         // children. Keep the entire destination subtree out of the reviewed set.
-        let pipes: Set<String>
+        let skipped: [SkippedItem]
         if case .recovery = scope {
-            pipes = [] // Restore exactly what was archived.
+            skipped = [] // Restore exactly what was archived.
         } else {
-            pipes = try await source.namedPipes(specials)
+            skipped = try await source.specialItems(specials)
         }
-        if !pipes.isEmpty {
+        if !skipped.isEmpty {
+            let protected = Set(skipped.map(\.path))
             changes.removeAll { change in
-                if pipes.contains(change.name) { return true }
+                if protected.contains(change.name) { return true }
                 guard change.kind == .delete else { return false }
                 var parent = change.name.utf8[...]
                 while let slash = parent.lastIndex(of: 47) {
                     parent = parent[..<slash]
-                    if pipes.contains(String(decoding: parent, as: UTF8.self)) { return true }
+                    if protected.contains(String(decoding: parent, as: UTF8.self)) { return true }
                 }
                 return false
             }
@@ -228,7 +286,7 @@ extension SyncPlan {
         let paths = RecoveryPaths(ordered)
         let stamps = try await versions(of: paths)
         return SyncPreview(plan: self, folders: folders, changes: ordered, counts: counts,
-                           transferBytes: bytes, transferFiles: files, skippedPipes: pipes.sorted(), paths: paths,
+                           transferBytes: bytes, transferFiles: files, skippedItems: skipped, paths: paths,
                            sourceVersions: stamps.source, destinationVersions: stamps.destination,
                            checkBeforeDeleting: deferCheck)
     }
@@ -277,7 +335,7 @@ extension SyncPreview {
             }
         }
         return SyncPreview(plan: adjusted, folders: folders, changes: kept, counts: totals,
-                           transferBytes: transferBytes, transferFiles: transferFiles, skippedPipes: skippedPipes, paths: subset,
+                           transferBytes: transferBytes, transferFiles: transferFiles, skippedItems: skippedItems, paths: subset,
                            sourceVersions: stamps(sourceVersions, paths.incoming, subset.incoming),
                            destinationVersions: stamps(destinationVersions, paths.before, subset.before))
     }

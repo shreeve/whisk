@@ -96,8 +96,8 @@ extension ParallelStage {
     require "digest/sha2"
     def scan(path, name, approved, digest, original)
       s = File.lstat(path)
-      # The private source clone may contain pipes omitted from the review.
-      return if original && s.pipe? && !approved.key?(name)
+      # The private source clone may contain special entries omitted from the review.
+      return if original && !approved.key?(name) && (s.pipe? || s.socket? || s.chardev? || s.blockdev?)
       kind = if s.directory?
         "d"
       elsif s.symlink?

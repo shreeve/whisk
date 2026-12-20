@@ -1,5 +1,7 @@
 # PairSync over Thunderbolt
 
+These measurements describe the December 2026 builds. The reproduction instructions use the [current source build](../README.md#build-from-source). Record both source revisions when comparing results.
+
 December 16, 2026. The controlling Mac used an Apple M5 and rsync 3.5.1. The peer used an Apple M5 Pro and rsync 3.5.2. PairSync copied one selected folder into a fresh destination on each trial. The folder contained 21,083 generated files of 329,316 random bytes each, grouped in 165 subfolders, plus an empty folder. The payload was **6,942,969,228 bytes**. No user project files were copied.
 
 ## Immediate copy of a missing folder
@@ -53,15 +55,15 @@ Each control included two selected folders, a symlink, and generated 4 KiB files
 | 1,024 | 4 MiB | 0.679 | 0.364 | 0.462 | 0.457 |
 | 2,048 | 8 MiB | 0.746 | 0.546 | 0.564 | 0.811 |
 
-PairSync uses 2,000 files as an initial threshold for small-file batches. At 2,048 files, rsync still won on push and Whisk won on pull. The crossover depends on the machines and the data. The large trials preceded final adjustments to eligibility, private folder cleanup, and error reporting. The 2,048-file control exercised those changes with the bundled Whisk.
+PairSync uses 2,000 files as an initial threshold for small-file batches. At 2,048 files, rsync still won on push and Whisk won on pull. The crossover depends on the machines and the data. The large trials preceded final adjustments to eligibility, private folder cleanup, and error reporting. The 2,048-file control exercised those changes with the Whisk binary supplied to the test.
 
 ## Reproduce
 
-Use a verified Thunderbolt connection to a second Mac, a working noninteractive SSH login, rsync 3 on both sides, and an executable Whisk with the matching protocol. Allow room for the generated source and the copy. The test uses disposable paths and checks the staged byte count, the number of Whisk copy launches, and verification for every trial.
+Use a verified Thunderbolt connection to a second Mac, a working noninteractive SSH login, rsync 3 on both sides, and the CLI from a packaged development build. From the repository root, check `dist/PairSync.app/Contents/MacOS/whisk --whisk-protocol` for `WHISK-8`. Allow room for the generated source and all six round-trip copies. The tree benchmark retains about 49 GB locally and 42 GB remotely until teardown. The test uses disposable paths and checks the staged byte count, the number of Whisk copy launches, and verification for every trial.
 
 ```sh
 PAIRSYNC_TEST_PEER=other-mac.local \
-PAIRSYNC_TEST_WHISK=/Applications/Whisk.app/Contents/MacOS/whisk \
+PAIRSYNC_TEST_WHISK="$PWD/dist/PairSync.app/Contents/MacOS/whisk" \
 PAIRSYNC_TREE_BENCH=1 swift test -c release --filter WhiskDirectoryTests.testNewTree
 ```
 

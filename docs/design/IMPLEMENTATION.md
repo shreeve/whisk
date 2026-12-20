@@ -11,22 +11,24 @@ These are 2× SwiftUI renders from version 0.13.0, with synthetic Studio and Arc
 
 ## Layout
 
-The center of the Copy or Sync button sits on the pane divider. The arrows set direction. The receiving pane gains a To label. Both folder names stay in place.
+When both panes display the same local folder, show **Choose Destination…**. Otherwise, the center of the Copy or Sync button sits on the pane divider. The arrows set direction. The receiving pane gains a To label. Both folder names stay in place.
 
-| View size | Row height | Filename | Full rows at 1224 × 760 |
+| View size | Row pitch | Filename | Toolbar height |
 | --- | ---: | ---: | ---: |
-| Small | 24 pt | 12 pt | 19 |
-| Medium | 29 pt | 13 pt | 14 |
-| Large (default) | 35 pt | 14 pt | 10 |
+| Small | 24 pt | 12 pt | 54 pt |
+| Medium | 29 pt | 13 pt | 62 pt |
+| Large (default) | 35 pt | 14 pt | 72 pt |
 
-Use `BrowserSize` for measurements. Size changes preserve selection in both panes. Reviews, confirmation sheets and warnings keep their text size. Check the browser at its 920 × 520 minimum and at the default size in light and dark appearances.
+Use [`BrowserSize`](../../Sources/Theme.swift) for measurements. Row pitch includes the one-point gap. The [toolbar](../../Sources/WindowHeader.swift) stays in place when the transfer bar, result, or log changes the available list height. Size changes preserve selection in both panes. Reviews, confirmation sheets, and warnings keep their text size. Check the browser at its 920 × 520 minimum and at the default 1224 × 760 size in light and dark appearances.
+
+The ignored local design exports are historical studies. Use this file and the tracked screenshots for the implemented layout.
 
 ## Navigation
 
 Keep the last complete folder visible during reads. Block operations on those rows immediately. A fast open should jump directly from the old folder to the new one. A slower read adds a small progress indicator after 150 ms. Never dim or blank the file list for a pending read. After a failure, identify the attempted folder and offer Retry or Back. A superseded request must leave the current display untouched.
 
-`ViewTests.testOpeningFolderPreservesTheDisplayedFrameUntilTheListingArrives` compares pixels within one window before, during and after a directory change. `RemoteTests.testSlowSSHShowsOnlyTheCurrentRequestAndBlocksStaleActions` exercises the delayed indicator and request cancellation over SSH.
+`ViewTests.testOpeningFolderPreservesTheDisplayedFrameUntilTheListingArrives` compares pixels within one window before, during, and after a directory change. `RemoteTests.testSlowSSHShowsOnlyTheCurrentRequestAndBlocksStaleActions` exercises the delayed indicator and request cancellation over SSH.
 
 ## Actions
 
-Copy confirms additions when the selected names are new. Sync opens a review when any selected name exists. Keep extras by default. Opting to delete extras marks the affected rows in red and adds the count to the confirmation. Keep the whole-folder confirmation for an empty selection. Option-click skips routine review, keeps extras, and still requires approval for type replacements.
+Copy confirms additions when the selected names are new, unless the user has turned off that prompt. Sync opens a review when any selected name exists. Keep extras by default. Opting to delete extras marks the affected rows in red and adds the count to the confirmation. Keep the whole-folder confirmation for an empty selection. Option-click skips routine review, keeps extras, and still requires approval for type replacements.

@@ -11,11 +11,13 @@ final class SyncPlanTests: XCTestCase {
         XCTAssertTrue(preview.arguments.contains("--delete"))
         XCTAssertTrue(preview.arguments.contains("-S"))
         XCTAssertTrue(preview.arguments.contains("--dry-run"))
+        XCTAssertFalse(preview.arguments.contains("--super"))
         XCTAssertFalse(preview.arguments.contains("--checksum"))
         let transfer = folder.command(dryRun: false, deletionLimit: 4)
         XCTAssertTrue(transfer.arguments.contains("--max-delete=4"))
         XCTAssertTrue(transfer.arguments.contains("-S"))
         XCTAssertFalse(transfer.arguments.contains("--dry-run"))
+        XCTAssertFalse(transfer.arguments.contains("--super"))
 
         let selection = try SyncPlan(from: .init(dir: "/src"), to: .init(dir: "/dst"), mode: .update,
                                      scope: .selection(["x", "y z", "new\nline", "#123"]), checksum: true)

@@ -653,6 +653,31 @@ final class RemoteTests: XCTestCase {
         }
     }
 
+    func testSpecialFilesAreReportedInBothDirections() async throws {
+        let host = try await connect()
+        let root = try temporaryDirectory()
+        let src = root + "/src"
+        try createFolder(src)
+        XCTAssertEqual(mkfifo(src + "/pipe", 0o600), 0)
+        _ = try await Command("/usr/bin/ruby", ["--disable-gems", "-rsocket", "-e",
+            "Dir.chdir(ARGV.first); UNIXServer.new('endpoint').close", src]).run().output()
+        try FileManager.default.createSymbolicLink(atPath: src + "/broken", withDestinationPath: "/missing")
+        for upload in [true, false] {
+            let dst = root + "/dst-\(upload)"
+            try createFolder(dst)
+            let target = SyncEndpoint(host: upload ? host : nil, dir: dst)
+            let source = SyncEndpoint(host: upload ? nil : host, dir: src)
+            let plan = try SyncPlan(from: source, to: target, mode: .update, scope: .folder)
+            let preview = try await plan.preview()
+            XCTAssertEqual(preview.skippedItems, [.init(path: "endpoint", kind: .socket), .init(path: "pipe", kind: .pipe)])
+            XCTAssertEqual(preview.changes.filter { $0.name != "." }.map(\.name), ["broken"])
+            let devices = try SyncPlan(from: .init(host: source.host, dir: "/dev"), to: target, mode: .update, scope: .selection(["null"]))
+            let check = try await devices.preview()
+            XCTAssertEqual(check.skippedItems, [.init(path: "null", kind: .character)])
+            XCTAssertTrue(check.changes.isEmpty)
+        }
+    }
+
     func testSyncsBothWaysOverSSH() async throws {
         let host = try await connect()
         let root = try temporaryDirectory()

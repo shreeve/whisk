@@ -11,6 +11,55 @@ final class PreviewTests: XCTestCase {
         return (.init(dir: root + "/src"), .init(dir: root + "/dst"))
     }
 
+    func testDevicePreviewIsReadOnly() async throws {
+        let (_, dst) = try pair()
+        let plan = try SyncPlan(from: .init(dir: "/dev"), to: dst, mode: .update, scope: .selection(["null"]))
+        let preview = try await plan.preview()
+        XCTAssertEqual(preview.skippedItems, [.init(path: "null", kind: .character)])
+        XCTAssertTrue(preview.changes.isEmpty)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dst.dir), [])
+    }
+
+    func testSpecialFileChecksDoNotFollowLinksOrAcceptRegularFiles() async throws {
+        let (src, _) = try pair()
+        try write(src.dir + "/file", "unchanged")
+        try FileManager.default.createSymbolicLink(atPath: src.dir + "/link", withDestinationPath: "/dev/null")
+        for path in ["file", "link", "missing"] {
+            do {
+                _ = try await src.specialItems([path])
+                XCTFail("A skipped file must still be a special entry.")
+            } catch is UserError {}
+        }
+        // lstat only. Do not open a device or ask rsync to read one.
+        var info = stat()
+        if lstat("/dev/disk0", &info) == 0 && info.st_mode & S_IFMT == S_IFBLK {
+            let devices = try await SyncEndpoint(dir: "/dev").specialItems(["disk0"])
+            XCTAssertEqual(devices, [.init(path: "disk0", kind: .block)])
+        }
+        XCTAssertThrowsError(try FileChange(#"skipping non-regular file "../outside""#))
+        let warning = try FileChange(##"skipping non-regular file "data/with\#012newline""##)
+        XCTAssertTrue(warning.isSpecial)
+        XCTAssertEqual(warning.name, "data/with\nnewline")
+    }
+
+    func testSocketDoesNotReplaceExistingFolder() async throws {
+        let (src, dst) = try pair()
+        try createFolder(dst.dir + "/endpoint")
+        try write(dst.dir + "/endpoint/keep", "keep")
+        _ = try await Command("/usr/bin/ruby", ["--disable-gems", "-rsocket", "-e",
+            "Dir.chdir(ARGV.first); UNIXServer.new('endpoint').close", src.dir]).run().output()
+        try write(src.dir + "/payload", "regular")
+        let plan = try SyncPlan(from: src, to: dst, mode: .mirror, scope: .folder)
+        let preview = try await plan.preview()
+        XCTAssertEqual(preview.skippedItems, [.init(path: "endpoint", kind: .socket)])
+        XCTAssertFalse(preview.hasDestructiveChanges)
+        guard !preview.hasDestructiveChanges else { return }
+        let store = RecoveryStore(root: URL(fileURLWithPath: try temporaryDirectory() + "/history"))
+        _ = try await transfer(preview, store: store)
+        XCTAssertEqual(try String(contentsOfFile: dst.dir + "/endpoint/keep", encoding: .utf8), "keep")
+        XCTAssertEqual(try String(contentsOfFile: dst.dir + "/payload", encoding: .utf8), "regular")
+    }
+
     func testSkipPipesWithoutReplacingDestinationOrFollowingLinks() async throws {
         let (src, dst) = try pair()
         try createFolder(src.dir + "/project")
@@ -24,9 +73,9 @@ final class PreviewTests: XCTestCase {
         let plan = try SyncPlan(from: src, to: dst, mode: .mirror, scope: .selection(["project"]))
         let preview = try await plan.preview()
         XCTAssertFalse(preview.hasDestructiveChanges)
-        XCTAssertEqual(preview.skippedPipes, ["project/occupied", "project/pipe"])
+        XCTAssertEqual(preview.skippedItems, [.init(path: "project/occupied", kind: .pipe), .init(path: "project/pipe", kind: .pipe)])
         let keeping = try await preview.keepingExtras()
-        XCTAssertEqual(keeping.skippedPipes, preview.skippedPipes)
+        XCTAssertEqual(keeping.skippedItems, preview.skippedItems)
         XCTAssertFalse(preview.changes.contains { $0.name == "project/pipe" })
         guard !preview.hasDestructiveChanges else { return }
         let store = RecoveryStore(root: URL(fileURLWithPath: try temporaryDirectory() + "/history"))

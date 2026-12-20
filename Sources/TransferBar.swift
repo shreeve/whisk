@@ -97,22 +97,22 @@ struct TransferBar: View {
     }
 }
 
-struct SkippedPipesButton: View {
-    let paths: [String]
+struct SkippedItemsButton: View {
+    let paths: [SkippedItem]
     @State private var showing = false
 
     var body: some View {
         if !paths.isEmpty {
-            Button(paths.count == 1 ? "1 pipe skipped" : "\(paths.count.formatted()) pipes skipped") {
+            Button(paths.count == 1 ? "1 item skipped" : "\(paths.count.formatted()) items skipped") {
                 showing = true
             }
             .buttonStyle(.link)
-            .accessibilityIdentifier("result.skippedPipes")
+            .accessibilityIdentifier("result.skippedItems")
             .popover(isPresented: $showing) {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Skipped named pipes").font(.headline)
+                    Text("Skipped special files").font(.headline)
                     ScrollView {
-                        Text(verbatim: paths.map(\.displayPath).joined(separator: "\n"))
+                        Text(verbatim: paths.map(\.description).joined(separator: "\n"))
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -139,7 +139,7 @@ struct TransferResultBar: View {
                     Text(result.title)
                         .font(.system(size: 15, weight: .semibold))
                         .accessibilityIdentifier("result.title")
-                    SkippedPipesButton(paths: result.skippedPipes)
+                    SkippedItemsButton(paths: result.skippedItems)
                 }
                 Text(result.detail)
                     .font(.system(size: 13))

@@ -13,7 +13,7 @@ struct QuickCopy: Sendable {
     let files: Int
     let bytes: Int64
     let usedRsync: Bool
-    let skippedPipes: [String]
+    let skippedItems: [SkippedItem]
 
     var engines: String { usedRsync ? "Whisk + rsync" : "Whisk" }
 
@@ -127,7 +127,7 @@ struct QuickCopy: Sendable {
             try await store.complete(saved, stamp: stamp)
             return QuickCopy(files: verified.files + (rest?.transferFiles ?? 0),
                              bytes: receipt.bytes + (rest?.transferBytes ?? 0), usedRsync: command != nil,
-                             skippedPipes: (verified.pipes + (rest?.skippedPipes ?? [])).sorted())
+                             skippedItems: (verified.skipped + (rest?.skippedItems ?? [])).sorted { $0.path < $1.path })
         } catch {
             if stage.recorded { try await stage.discard() }
             try Task.checkCancellation()
@@ -140,7 +140,7 @@ struct QuickCopy: Sendable {
     // One unfiltered checksum pass over just the copied roots also gives us
     // the exact Undo manifest. No preflight walk or per-file include rules.
     private static func verify(_ plan: SyncPlan, roots: [String], staged: SyncEndpoint,
-                               receipt: WhiskTransfer.Receipt) async throws -> (paths: Set<String>, files: Int, pipes: [String]) {
+                               receipt: WhiskTransfer.Receipt) async throws -> (paths: Set<String>, files: Int, skipped: [SkippedItem]) {
         let check = try SyncPlan(from: plan.source, to: staged, mode: .mirror, scope: .selection(roots),
                                  checksum: true, sparseFiles: plan.sparseFiles)
         let folders = try await check.validateFolders()
@@ -166,12 +166,12 @@ struct QuickCopy: Sendable {
                 bytes += entry.size
             }
         }
-        // Only a confirmed source FIFO may be missing from the private copy.
-        let pipes = try await plan.source.namedPipes(missingSpecials)
-        guard pipes.count == missingSpecials.count, allowed.isSubset(of: paths),
+        // Only a confirmed special entry may be missing from the private copy.
+        let skipped = try await plan.source.specialItems(missingSpecials)
+        guard skipped == receipt.skipped, allowed.isSubset(of: paths),
               paths.count + 1 == receipt.entries, bytes == receipt.bytes else {
             throw UserError("Whisk and rsync reported different contents.")
         }
-        return (paths, files, missingSpecials)
+        return (paths, files, skipped)
     }
 }

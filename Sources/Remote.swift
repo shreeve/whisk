@@ -179,7 +179,6 @@ struct RemoteHost: Equatable, Sendable {
 
     enum PathTest: String {
         case existing = #"[ -e "$p" ] || [ -L "$p" ]"#
-        case namedPipe = #"[ ! -L "$p" ] && [ -p "$p" ]"#
         case unreadable = #"[ ! -r "$p" ]"#
     }
 

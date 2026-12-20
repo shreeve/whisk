@@ -82,7 +82,7 @@ struct PreviewSheet: View {
                 .font(.system(size: 15)).lineLimit(2).truncationMode(.middle)
             Text(plan.checksum ? "Compared by checksum." : "Compared by size and modification time.")
                 .foregroundStyle(Ink.secondary)
-            SkippedPipesButton(paths: preview.skippedPipes)
+            SkippedItemsButton(paths: preview.skippedItems)
             Button("Done") { workspace.dismissReview() }
                 .keyboardShortcut(.defaultAction)
                 .accessibilityIdentifier("review.cancel")

@@ -209,6 +209,8 @@ final class QuickCopyTests: XCTestCase {
         try createFolder(local + "/Code")
         try write(local + "/Code/README", "text")
         XCTAssertEqual(mkfifo(local + "/Code/pipe", 0o600), 0)
+        _ = try await Command("/usr/bin/ruby", ["--disable-gems", "-rsocket", "-e",
+            "Dir.chdir(ARGV.first); UNIXServer.new('endpoint').close", local + "/Code"]).run().output()
         try FileManager.default.createSymbolicLink(atPath: local + "/Code/link", withDestinationPath: "pipe")
         try write(local + "/file", "hello")
         let key = "PairSyncTests." + UUID().uuidString
@@ -237,7 +239,7 @@ final class QuickCopyTests: XCTestCase {
         try await waitFor { !workspace.isWorking && workspace.right.isReady }
         XCTAssertNil(workspace.error)
         XCTAssertTrue(try XCTUnwrap(workspace.transferResult).detail.hasPrefix("Whisk  ·"))
-        XCTAssertEqual(workspace.transferResult?.skippedPipes, ["Code/pipe"])
+        XCTAssertEqual(workspace.transferResult?.skippedItems, [.init(path: "Code/endpoint", kind: .socket), .init(path: "Code/pipe", kind: .pipe)])
         XCTAssertTrue(workspace.log.entries.last?.message.contains("Code/pipe") == true)
         XCTAssertTrue(workspace.left.selection.isEmpty)
         XCTAssertEqual(workspace.right.items.count, 2)
@@ -258,7 +260,7 @@ final class QuickCopyTests: XCTestCase {
         try await waitFor { !workspace.isWorking && workspace.left.isReady }
         XCTAssertNil(workspace.error)
         XCTAssertTrue(try XCTUnwrap(workspace.transferResult).detail.hasPrefix("Whisk  ·"))
-        XCTAssertEqual(workspace.transferResult?.skippedPipes, [])
+        XCTAssertEqual(workspace.transferResult?.skippedItems, [])
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: back + "/Code/link"), "pipe")
         XCTAssertTrue(workspace.hasUndo)
         XCTAssertEqual(try String(contentsOfFile: back + "/Code/README", encoding: .utf8), "text")

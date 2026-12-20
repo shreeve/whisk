@@ -2,6 +2,11 @@
 
 Dates use Mountain Time. Development builds use the date the version first appeared in Git.
 
+## 0.14.0 · Unreleased
+
+- PairSync includes the Whisk 0.3.0 command-line helper. Enable **Use Whisk on Thunderbolt** in Sync settings to use it. A matching private helper on the other Mac leaves standalone Whisk untouched.
+- Transfers skip named pipes, Unix sockets, character devices, and block devices. Open the skipped count or **Show Log** for each type and path. A skipped source item leaves its destination counterpart intact.
+
 ## 0.13.1 · December 19, 2026
 
 - Directory transfers skip named pipes (FIFOs). Click the skipped count after a transfer to see the paths, or open **Show Log**.
