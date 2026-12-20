@@ -27,8 +27,8 @@ export CopyDemo = component
         ' to copy inside a directory. Leave it off to give the copy an exact name.'
 
 export SyncDemo = component
-  checksum := false
-  compare ~= if checksum then 'compare --checksum' else 'compare'
+  checksum := true
+  flag ~= if checksum then ' --checksum' else ''
 
   render
     ol class: 'workflow'
@@ -38,17 +38,18 @@ export SyncDemo = component
           button type: 'button', class: 'filter inline-flex items-center', aria-pressed: (if checksum then 'true' else 'false'), @click: (-> checksum = !checksum)
             span class: 'switch', aria-hidden: 'true'
             'Checksum'
-        Command value: "whisk #{compare} photos backup/photos", label: 'Copy compare command'
+        Command value: "./target/release/whisk compare#{flag} photos backup/photos", label: 'Copy compare command'
       li
         h3 'Preview the mirror'
-        Command value: 'whisk sync --dry-run photos backup/photos', label: 'Copy dry-run command'
+        p class: 'fine', 'Review every change, especially deletions. If there’s no plan ID, skip the apply step.'
+        Command value: "./target/release/whisk mirror#{flag} --dry-run photos backup/photos", label: 'Copy dry-run command'
       li
         h3 'Apply the reviewed plan'
         p class: 'fine'
           'Replace '
           code 'ID'
-          ' with the ID from the dry run.'
-        Command value: 'whisk sync --apply ID photos backup/photos'
+          ' with the full ID from the dry run. Keep the same checksum setting.'
+        Command value: "./target/release/whisk mirror#{flag} --apply ID photos backup/photos"
       li
         h3 'Verify the result'
-        Command value: 'whisk verify photos backup/photos', label: 'Copy verification command'
+        Command value: './target/release/whisk verify photos backup/photos', label: 'Copy verification command'

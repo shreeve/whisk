@@ -36,7 +36,7 @@ export Home = component
               h1
                 'Copy files. '
                 span 'Sync folders.'
-              p class: 'intro', 'Copy locally or over SSH with the native Mac app or the macOS and Linux CLI. See what sync would add, update, or delete.'
+              p class: 'intro', 'Copy locally or over SSH with the native Mac app or the macOS and Linux CLI. Preview every change before you mirror a folder.'
               div class: 'actions flex items-center gap-3'
                 a class: 'action primary', href: '#install'
                   Icon name: 'pull', class: 'size-[18px]'
@@ -61,13 +61,26 @@ export Home = component
         section class: 'tint', id: 'sync'
           div class: 'shell split'
             div
-              p class: 'kicker', 'Sync · Development preview'
+              p class: 'kicker', 'Sync and mirror · Development preview'
               h2 'Know what will change.'
-              p class: 'lede', 'Compare two local directories, then preview a one-way mirror. The dry run lists the changes and gives you a plan ID. Review every entry before you apply it.'
+              p class: 'lede'
+                'For two local directories, '
+                code 'sync'
+                ' keeps destination-only files. '
+                code 'mirror'
+                ' proposes deleting them. Both require a reviewed plan ID to apply changes.'
               p class: 'warning'
-                strong 'A mirror deletes destination-only files.'
-                ' Save anything you want to keep elsewhere first.'
-              p class: 'fine', "Compare, sync, and verify are local only and aren’t in the #{RELEASE} download."
+                strong 'There’s no Undo.'
+                ' Back up anything you need and stop other writers in both folders before starting.'
+              p class: 'fine'
+                "Use a development build. Whisk #{RELEASE} can treat these commands as copy sources. First run "
+                code './target/release/whisk --help'
+                ' and confirm it lists compare, mirror, and verify.'
+              p class: 'fine'
+                code '--checksum'
+                ' reads every regular file using XXH3-128. Turn it off to compare size and modification time instead. '
+                code 'verify'
+                ' always uses XXH3-128.'
             SyncDemo
         Measurements
         section id: 'install', class: 'tint'

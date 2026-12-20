@@ -48,19 +48,31 @@ export Icon = component extends svg
 export Command = component
   @value: string
   @label: string = ''
+  request := null
   status := ''
   handle := 0
 
+  ~>
+    if request and request.command isnt value
+      request = null
+      status = ''
+
   copy: ->
     clearTimeout(handle)
+    current = { command: value }
+    request = current
     try
-      navigator.clipboard.writeText!(value)
+      navigator.clipboard.writeText!(current.command)
+      return unless request is current
       status = 'Copied'
     catch
+      return unless request is current
       status = 'Select the command to copy'
     handle = window.setTimeout((-> status = ''), 1800)
 
-  beforeUnmount: -> clearTimeout(handle)
+  beforeUnmount: ->
+    request = null
+    clearTimeout(handle)
 
   render
     div class: 'command flex items-center gap-2'

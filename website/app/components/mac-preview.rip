@@ -52,4 +52,4 @@ export MacPreview = component
           a href: '#sync', class: 'plan inline-flex items-center gap-1'
             'Review plan'
             Icon name: 'arrow', class: 'size-3.5'
-      figcaption 'Mac app concept · Local sync preview'
+      figcaption 'Mac app concept · Local mirror preview'
