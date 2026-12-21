@@ -74,6 +74,14 @@ cp "$bin/PairSync" "$app/Contents/MacOS/"
 cp "$helper" "$app/Contents/MacOS/whisk"
 cp Resources/Info.plist "$app/Contents/"
 cp Resources/AppIcon.icns "$app/Contents/Resources/"
+# AppKit displays this resource below the version in the standard About panel.
+# A source archive inside another checkout must not inherit its parent's ID.
+if [[ -e .git ]] && revision=$(git rev-parse --verify --short=7 HEAD 2>/dev/null); then
+    changes=$(git status --porcelain)
+    if [[ -n "$changes" ]]; then revision="$revision (modified)"; fi
+    printf '%s\n' "{\\rtf1\\ansi{\\fonttbl{\\f0 Helvetica;}}\\qc\\f0\\fs22 Git commit $revision}" \
+        > "$app/Contents/Resources/Credits.rtf"
+fi
 if ! $notarize; then
     # Sparkle sorts 16d1 before 16, but ignores a hyphenated suffix.
     build=$(plutil -extract CFBundleVersion raw Resources/Info.plist)
