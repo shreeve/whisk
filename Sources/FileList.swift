@@ -101,7 +101,7 @@ struct FileList: View {
             guard press.modifiers == .command else { return .ignored }
             pane.selectAll()
         } else if press.key == "y" {
-            guard press.modifiers == .command, !current.isDirectory else { return .ignored }
+            guard press.modifiers == .command, current.canPreview else { return .ignored }
             workspace.previewFile(current, on: side)
         } else if press.key == .space && press.modifiers == .shift {
             extendSelection(to: cursor, from: cursor, adding: false)
@@ -109,7 +109,7 @@ struct FileList: View {
             guard press.modifiers.isDisjoint(with: [.command, .option, .shift, .control]) else { return .ignored }
             if press.key == .return {
                 if current.isDirectory { pane.open(current.path) }
-                else { workspace.previewFile(current, on: side) }
+                else if current.canPreview { workspace.previewFile(current, on: side) }
             } else {
                 toggle(current, at: cursor)
             }
@@ -202,7 +202,7 @@ struct FileList: View {
                     // including when navigation fails or is cancelled.
                     if clickedRevision == pane.revision { pane.toggle(item, at: index) }
                     if item.isDirectory { pane.open(item.path) }
-                    else { workspace.previewFile(item, on: side) }
+                    else if item.canPreview { workspace.previewFile(item, on: side) }
                 } else {
                     toggle(item, at: index)
                     clickedRevision = count == 1 ? pane.revision : nil
@@ -219,14 +219,14 @@ struct FileList: View {
             .accessibilityActions {
                 if item.isDirectory {
                     Button("Open folder") { openFolder(item, at: index) }
-                } else {
+                } else if item.canPreview {
                     Button("Quick Look") { workspace.previewFile(item, on: side) }
                 }
             }
             .contextMenu {
                 if item.isDirectory {
                     Button("Open", systemImage: "folder") { openFolder(item, at: index) }
-                } else {
+                } else if item.canPreview {
                     Button("Quick Look", systemImage: "eye") { workspace.previewFile(item, on: side) }
                 }
                 Button(selected ? "Deselect" : "Select", systemImage: selected ? "circle" : "checkmark.circle") {
@@ -297,8 +297,16 @@ private struct FileRow: View {
             }
             .frame(width: size.points(14, 16, 18), height: size.points(14, 16, 18))
             .frame(width: 18)
-            FileIcon(fileName: item.isDirectory ? nil : item.name, size: size.points(16, 19, 22))
-                .frame(width: 26)
+            Group {
+                if item.isDirectory || item.canPreview {
+                    FileIcon(fileName: item.isDirectory ? nil : item.name, size: size.points(16, 19, 22))
+                } else {
+                    Image(systemName: item.isSymbolicLink ? "link" : "doc.badge.ellipsis")
+                        .font(.system(size: size.points(14, 16, 18)))
+                        .help(item.kindLabel)
+                }
+            }
+            .frame(width: 26)
             Text(item.name.displayPath)
                 .font(.system(size: size.nameSize))
                 .foregroundStyle(Ink.text)
@@ -331,7 +339,14 @@ private struct FileRow: View {
 }
 
 @MainActor private extension FileItem {
-    var spokenName: String { "\(name.displayPath), \(isDirectory ? "folder" : "file")" }
+    var kindLabel: String {
+        if isDirectory { return "folder" }
+        if canPreview { return "file" }
+        if isSymbolicLink { return "symbolic link" }
+        return "special file"
+    }
+
+    var spokenName: String { "\(name.displayPath), \(kindLabel)" }
 
     func details(selected: Bool) -> String {
         var parts = [selected ? "Selected" : "Not selected"]

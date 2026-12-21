@@ -97,6 +97,25 @@ func whiskRoot(_ path: String) -> String {
     return path
 }
 
+/// Cache one bundled executable. Recheck identity, size, mtime, and ctime
+/// before reuse and after the probe. SSH still checks the peer on every session.
+private actor HelperProbe {
+    static let shared = HelperProbe()
+    private var verified: (path: String, version: FileVersion)?
+
+    func check(_ path: String) async throws {
+        try Task.checkCancellation()
+        let version = try FileVersion(path, requireRegular: true)
+        if let verified, verified.path.utf8.elementsEqual(path.utf8), verified.version == version { return }
+        let protocolID = try await Command(path, ["--whisk-engine-protocol"]).run().output()
+        guard protocolID == WhiskJob.engineProtocol + "\n",
+              try FileVersion(path, requireRegular: true) == version else {
+            throw UserError("The bundled Whisk helper does not match PairSync.")
+        }
+        verified = (path, version)
+    }
+}
+
 /// The only input that crosses the bridge. Review rows never come back as instructions.
 struct WhiskRequest: Encodable, Sendable {
     let source, destination, mode: String
@@ -125,10 +144,7 @@ struct WhiskRequest: Encodable, Sendable {
         }
 
         func verifyHelper() async throws {
-            let protocolID = try await Command(helper, ["--whisk-engine-protocol"]).run().output()
-            guard protocolID == WhiskJob.engineProtocol + "\n" else {
-                throw UserError("The bundled Whisk helper does not match PairSync.")
-            }
+            try await HelperProbe.shared.check(helper)
         }
     }
 
@@ -291,15 +307,22 @@ final class WhiskJob: @unchecked Sendable {
         return try? JSONDecoder().decode(WhiskProgress.self, from: data)
     }
 
-    private struct Failure: Decodable { let error: String; let cancelled: Bool }
+    struct Failure: Decodable, LocalizedError {
+        let error: String
+        let cancelled, unpublished: Bool
+        var errorDescription: String? { "Whisk: " + error }
+    }
     private struct Approval: Decodable { let id: String }
 
     private func run<T: Decodable & Sendable>(
         cancelJob: Bool = true,
+        executing: Bool = false,
         _ call: @escaping @Sendable (OpaquePointer) throws -> UnsafeMutablePointer<CChar>?
     ) async throws -> T {
         try await withTaskCancellationHandler {
-            try Task.checkCancellation()
+            // Even a pre-cancelled execute must consume the approval and get
+            // the receiver's disposition. The cancellation handler sets its token.
+            if !executing { try Task.checkCancellation() }
             return try await withCheckedThrowingContinuation { continuation in
                 queue.async { [self] in
                     continuation.resume(with: Result {
@@ -308,6 +331,7 @@ final class WhiskJob: @unchecked Sendable {
                         let data = Data(bytes: output, count: strlen(output))
                         let decoder = JSONDecoder()
                         if let failure = try? decoder.decode(Failure.self, from: data) {
+                            if executing { throw failure }
                             if failure.cancelled { throw CancellationError() }
                             throw UserError("Whisk: " + failure.error)
                         }
@@ -349,7 +373,7 @@ final class WhiskJob: @unchecked Sendable {
     }
 
     func execute(_ request: WhiskRequest, recovery: String) async throws -> WhiskReceipt {
-        try await run { try whisk_execute($0, request.json, recovery) }
+        try await run(executing: true) { try whisk_execute($0, request.json, recovery) }
     }
 
     func inspect(destination: String, recovery: String, id: String) async throws -> WhiskReceipt {
@@ -390,7 +414,7 @@ final class WhiskJob: @unchecked Sendable {
 extension RemoteHost {
     struct ListingRow: Decodable, Sendable {
         let name: String
-        let directory: Bool
+        let directory, symlink: Bool
         let size, seconds, nanos: Int64
         let version: String?
     }
@@ -407,13 +431,15 @@ extension RemoteHost {
         return try rows.map { row in
             try Task.checkCancellation()
             guard row.name.isItemName, row.size >= 0, (0..<1_000_000_000).contains(row.nanos),
-                  !row.directory || row.version == nil, seen.insert(row.name).inserted else {
+                  !(row.directory && row.symlink), !(row.directory || row.symlink) || row.version == nil,
+                  seen.insert(row.name).inserted else {
                 throw UserError("Invalid or ambiguous remote listing. Refresh the folder.")
             }
             let modified = TimeInterval(row.seconds) + TimeInterval(row.nanos) / 1_000_000_000
             return FileItem(path: dir.withSlash + row.name, name: row.name, isDirectory: row.directory,
                             isHidden: row.name.hasPrefix("."), size: row.size,
-                            modified: Date(timeIntervalSince1970: modified), remoteVersion: row.version)
+                            modified: Date(timeIntervalSince1970: modified), remoteVersion: row.version,
+                            isSymbolicLink: row.symlink, canPreview: row.version != nil)
         }.sorted(by: FileItem.displayOrder)
     }
 

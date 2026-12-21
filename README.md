@@ -91,7 +91,9 @@ The development build uses the Whisk Rust library for local transfers and for tr
 
 ## Follow a transfer
 
-**Show Log** displays the job ID, destination recovery location, and outcome. Receipts report published items, logical bytes, and the full skipped count. The live log shows the last 256 skipped paths and how many earlier entries it omitted. Click the skipped count to page through all recorded paths and types. **Esc** requests cancellation. A stopped transfer can leave published files. Inspect the destination before starting a fresh preview. PairSync never retries a failed write on another route.
+**Show Log** displays the job ID, destination recovery location, and outcome. Receipts report published items, logical bytes, and the full skipped count. PairSync warns when a source item changed or disappeared and keeps the selection for review. The live log shows the last 256 skipped paths and how many earlier entries it omitted. Click the skipped count to page through all recorded paths and types.
+
+**Esc** requests cancellation. **Destination unchanged** means the job stopped before publication and left no private job to inspect. Otherwise a stopped transfer can leave published files. Inspect the destination before starting a fresh preview. PairSync keeps unresolved jobs available for inspection and never retries a failed write on another route.
 
 Whisk needs private recovery storage on the destination volume outside both trees. On the receiver’s home volume, local jobs and SSH downloads use `~/Library/Application Support/PairSync/Recovery`. SSH uploads use `~/.pairsync-recovery` on the receiving host. On a separate volume, the receiver uses `.pairsync-recovery-<uid>` at the volume root. Choose a destination folder inside that volume and make sure your account can create the private directory. **Show Log** gives the exact location. **Sync → Show Recovery Files** opens local storage, including existing dated archives.
 
@@ -121,7 +123,7 @@ If a name ending in `.local` fails, check the other Mac’s local hostname under
 
 Use a POSIX shell and an SSH account that permits multiplexing. Reconnect if the pinned master expires. Whisk handles remote folder listings and Quick Look downloads over the authenticated connection. Direct remote-to-remote copies are unsupported.
 
-Right-click a file and choose **Quick Look**, or double-click it. Previewing leaves its checkmark alone. Local files open in place. SSH previews use a temporary copy that PairSync removes when you close the preview. Files over 25 MB require your approval before downloading. Quick Look supports regular files and skips symbolic links.
+Right-click a file and choose **Quick Look**, or double-click it. Previewing leaves its checkmark alone. Local files open in place. SSH previews use a temporary copy that PairSync removes when you close the preview. Files over 25 MB require your approval before downloading. Quick Look supports regular files and skips symbolic links. In both panes, select a symbolic link to copy the link itself. To browse a linked folder, open its actual location.
 
 Right-click an item to select or remove it. **Move to Trash** applies to individual local items. **Delete Permanently** on an SSH connection removes the remote item and its contents. Each requires confirmation.
 

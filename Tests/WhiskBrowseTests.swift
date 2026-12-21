@@ -14,6 +14,30 @@ final class WhiskBrowseTests: XCTestCase {
         return host
     }
 
+    func testRepeatedHelperProbeRechecksReplacedExecutable() async throws {
+        let host = try await connect()
+        let dir = try temporaryDirectory()
+        let helper = dir + "/helper"
+        func install(_ version: String) throws {
+            let script = "#!/bin/sh\necho probe >> \"$0.calls\"\necho '\(version)'\n"
+            try script.write(toFile: helper, atomically: true, encoding: .utf8)
+            XCTAssertEqual(chmod(helper, 0o700), 0)
+        }
+        try install(WhiskJob.engineProtocol)
+        let peer = try WhiskRequest.Peer(host, helper: helper, push: false, thunderbolt: false)
+        try await peer.verifyHelper()
+        try await peer.verifyHelper()
+        XCTAssertEqual(try String(contentsOfFile: helper + ".calls", encoding: .utf8), "probe\n")
+        try install("wrong")
+        do {
+            try await peer.verifyHelper()
+            XCTFail("A replacement needs its own protocol check.")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("does not match")) }
+        try install(WhiskJob.engineProtocol)
+        try await peer.verifyHelper()
+        XCTAssertEqual(try String(contentsOfFile: helper + ".calls", encoding: .utf8), "probe\nprobe\nprobe\n")
+    }
+
     func testSparsePreviewNeedsConsentAndPreservesOnlyData() async throws {
         let host = try await connect()
         let dir = try temporaryDirectory()

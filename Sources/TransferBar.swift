@@ -1,6 +1,15 @@
 import Observation
 import SwiftUI
 
+extension WhiskReceipt {
+    static let sourceWarning = "Some source items changed or disappeared."
+
+    var completionTitle: String {
+        if sourceChanged { return "Sync completed • Review source" }
+        return skippedCount > 0 ? "Sync completed with skips" : "Sync completed"
+    }
+}
+
 /// Keep a compact receipt, never the full change list or the recovery lock.
 struct TransferResult {
     let destination: SyncEndpoint
@@ -10,14 +19,22 @@ struct TransferResult {
     let skippedJob: WhiskJob?
     let leftRevision: UUID
     let rightRevision: UUID
+    var unpublished = false
 
     var verified: Bool { receipt?.complete == true }
     var bytes: Int64? { receipt?.publishedBytes }
     var skippedItems: [SkippedItem] { receipt?.skipped ?? [] }
     var skippedCount: Int { receipt?.skippedCount ?? 0 }
-    var title: String { verified ? "Sync completed" : "Check the destination" }
+    var title: String {
+        if unpublished { return "Destination unchanged" }
+        guard let receipt, receipt.complete else { return "Check the destination" }
+        return receipt.completionTitle
+    }
+    var needsAttention: Bool { !verified || receipt?.sourceChanged == true }
     var detail: String {
+        if unpublished { return "Whisk stopped before publishing any changes. Review the log before trying again." }
         guard let receipt else { return "Whisk stopped. Check the destination and job \(id) in the log." }
+        if receipt.complete && receipt.sourceChanged { return WhiskReceipt.sourceWarning }
         return "Whisk  ·  \(destination.folderName)  ·  \(receipt.publishedBytes.formattedFileSize)  ·  \(receipt.published.formatted()) published  ·  \(receipt.uncertain) uncertain"
     }
 }
@@ -66,7 +83,8 @@ struct TransferBar: View {
         return switch activity {
         case .planning, .previewing: "Comparing files"
         case .transferring:
-            if workspace.transferProgress?.phase == .publishing {
+            if workspace.transferProgress?.phase == .preparing { "Checking reviewed items" }
+            else if workspace.transferProgress?.phase == .publishing {
                 workspace.transfer?.summary.requiresQuiet == true ? "Applying changes" : "Placing items in destination"
             } else if workspace.transferProgress?.phase == .verifying { "Checking the destination" }
             else if workspace.transfer?.summary.requiresQuiet == true { "Updating existing files" }
@@ -77,6 +95,12 @@ struct TransferBar: View {
     }
 
     private var detail: String {
+        if let progress = workspace.transferProgress, progress.phase == .preparing, activity != .stopping {
+            if activity == .transferring, let rows = workspace.transfer?.summary.rows {
+                return "\(progress.entries.formatted()) of \(rows.formatted()) items checked"
+            }
+            return "\(progress.entries.formatted()) items compared"
+        }
         return switch activity {
         case .transferring: ""
         case .planning: "Checking for deletions and type replacements."
@@ -103,7 +127,7 @@ struct TransferBar: View {
                                 .monospacedDigit()
                                 .help("\(progress.processed.exactFileSize) of \(progress.bytes.exactFileSize)")
                                 .accessibilityIdentifier("transfer.bytes")
-                        } else if let bytes = workspace.transferBytes, bytes > 0 {
+                        } else if workspace.transferProgress?.phase != .preparing, let bytes = workspace.transferBytes, bytes > 0 {
                             Text("\(bytes.formattedFileSize) total")
                                 .monospacedDigit()
                                 .layoutPriority(1)
@@ -239,8 +263,13 @@ struct TransferResultBar: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            SheetIcon(symbol: result.verified ? "checkmark.circle" : "exclamationmark.triangle",
-                      tone: result.verified ? .success : .warning, size: 42)
+            if result.needsAttention {
+                SheetIcon(symbol: "exclamationmark.triangle", tone: .warning, size: 42)
+            } else if result.skippedCount > 0 {
+                SheetIcon(symbol: "info.circle", tone: .neutral, size: 42)
+            } else {
+                SheetIcon(symbol: "checkmark.circle", tone: .success, size: 42)
+            }
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text(result.title)
@@ -262,12 +291,12 @@ struct TransferResultBar: View {
                 }
                 .buttonStyle(ActionStyle(.secondary))
                 .accessibilityIdentifier("result.recovery")
-            } else {
+            } else if !result.unpublished {
                 Button("Inspect Last Job", action: workspace.inspectLastJob)
                     .buttonStyle(ActionStyle(.secondary))
                     .accessibilityIdentifier("result.inspect")
             }
-            if !result.verified {
+            if result.needsAttention {
                 Button { workspace.preview() } label: {
                     Label("Preview Again", systemImage: "arrow.clockwise")
                 }
@@ -345,7 +374,7 @@ final class TransferLog {
             append("Showing the last \(receipt.skipped.count) skipped items • \(missing) omitted")
         }
         if receipt.sourceChanged {
-            append("Some source items changed or disappeared. Review the source before syncing again.", isError: true)
+            append(WhiskReceipt.sourceWarning + " Review the source before syncing again.", isError: true)
         }
         append(receipt.skipped.map { "Skipped " + $0.description }, isError: false)
     }

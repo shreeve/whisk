@@ -59,7 +59,7 @@ extension Int64 {
 struct FileItem: Identifiable, Hashable, Sendable {
     let path: String
     let name: String
-    /// Only local browsing follows symlinks to folders.
+    /// Only a directory entry itself can be opened as a folder.
     let isDirectory: Bool
     /// Dot files, plus local files flagged hidden (like ~/Library).
     let isHidden: Bool
@@ -67,6 +67,8 @@ struct FileItem: Identifiable, Hashable, Sendable {
     let modified: Date?
     /// The exact Whisk listing version. Remote links and special files have no preview.
     var remoteVersion: String?
+    var isSymbolicLink = false
+    var canPreview = false
 
     var id: String { path }
 
@@ -79,21 +81,42 @@ struct FileItem: Identifiable, Hashable, Sendable {
 
 // MARK: - Local files
 
-/// Lists a local directory, hidden entries included. Symlinks to folders count as folders.
+/// Pin the folder before listing it. A stale row or a replaced ancestor must
+/// never redirect navigation, and metadata must describe the link itself.
 func listLocal(_ dir: String) async throws -> [FileItem] {
-    let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isHiddenKey, .fileSizeKey, .contentModificationDateKey]
-    let urls = try FileManager.default.contentsOfDirectory(at: URL(fileURLWithPath: dir, isDirectory: true),
-                                                           includingPropertiesForKeys: Array(keys))
-    return try urls.map { url in
+    guard dir.isAbsoluteFolder else { throw UserError("Choose an absolute folder path.") }
+    let fd = open(whiskRoot(dir), O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+    guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+    guard let stream = fdopendir(fd) else {
+        let error = POSIXError(.init(rawValue: errno) ?? .EIO)
+        close(fd)
+        throw error
+    }
+    defer { closedir(stream) }
+    var items = [FileItem]()
+    while true {
         try Task.checkCancellation()
-        let values = try url.resourceValues(forKeys: keys)
-        let isDirectory = values.isSymbolicLink == true
-            ? (try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-            : values.isDirectory == true
-        return FileItem(path: dir.withSlash + url.lastPathComponent, name: url.lastPathComponent, isDirectory: isDirectory,
-                        isHidden: values.isHidden == true, size: Int64(values.fileSize ?? 0),
-                        modified: values.contentModificationDate)
-    }.sorted(by: FileItem.displayOrder)
+        errno = 0
+        guard let entry = readdir(stream) else {
+            guard errno == 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+            break
+        }
+        let length = Int(entry.pointee.d_namlen)
+        let raw = withUnsafeBytes(of: &entry.pointee.d_name) { String(validating: $0.prefix(length), as: UTF8.self) }
+        guard let name = raw else { throw UserError("A filename in this folder is not valid UTF-8.") }
+        if name == "." || name == ".." { continue }
+        var info = stat()
+        guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        let type = info.st_mode & S_IFMT
+        let hidden = name.utf8.first == 46 || info.st_flags & UInt32(UF_HIDDEN) != 0
+        let modified = TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000
+        items.append(FileItem(path: dir.withSlash + name, name: name, isDirectory: type == S_IFDIR,
+                              isHidden: hidden, size: info.st_size, modified: Date(timeIntervalSince1970: modified),
+                              isSymbolicLink: type == S_IFLNK, canPreview: type == S_IFREG))
+    }
+    return items.sorted(by: FileItem.displayOrder)
 }
 
 // MARK: - Path and identity checks
@@ -166,9 +189,9 @@ struct FileVersion: Equatable, Codable, Sendable {
     let changed: time_t
     let changedNanos: Int
 
-    init(_ path: String) throws {
+    init(_ path: String, requireRegular: Bool = false) throws {
         var entry = stat()
-        guard lstat(path, &entry) == 0 else {
+        guard lstat(path, &entry) == 0, !requireRegular || entry.st_mode & S_IFMT == S_IFREG else {
             throw UserError("Can't verify “\(path.displayPath)”. Please refresh the folder.")
         }
         id = FileID(device: entry.st_dev, inode: entry.st_ino)

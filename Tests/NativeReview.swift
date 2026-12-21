@@ -79,12 +79,16 @@ extension XCTestCase {
 
     func assertStale(_ review: NativeReview, approved: Bool = false, recovery: String? = nil,
                      file: StaticString = #filePath, line: UInt = #line) async {
+        var executing = false
         do {
             if !approved { _ = try await review.approve() }
+            executing = true
             _ = try await review.job.execute(review.request, recovery: recovery ?? privateStore())
             XCTFail("A changed item escaped review", file: file, line: line)
         } catch {
-            XCTAssertTrue(error is UserError && error.localizedDescription.hasPrefix("Whisk: "),
+            XCTAssertTrue(executing ? error is WhiskJob.Failure : error is UserError,
+                          error.localizedDescription, file: file, line: line)
+            XCTAssertTrue(error.localizedDescription.hasPrefix("Whisk: "),
                           error.localizedDescription, file: file, line: line)
         }
     }

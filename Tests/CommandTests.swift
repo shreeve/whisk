@@ -114,7 +114,11 @@ final class CommandTests: XCTestCase {
         do {
             _ = try await review.job.execute(review.request, recovery: privateStore())
             XCTFail("A stopped transfer must report cancellation")
-        } catch is CancellationError {}
+        } catch let failure as WhiskJob.Failure {
+            XCTAssertTrue(failure.cancelled)
+            XCTAssertTrue(failure.unpublished)
+            XCTAssertEqual(failure.error, "job cancelled")
+        }
         XCTAssertEqual(try String(contentsOfFile: destination, encoding: .utf8), "original")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: plan.destination.dir), ["large"])
     }

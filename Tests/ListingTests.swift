@@ -6,10 +6,10 @@ final class ListingTests: XCTestCase {
     func testWhiskListingKeepsLiteralNamesVersionsAndTimes() throws {
         let names = [" lead", "two  spaces.txt", "café", "back\\#012slash", "new\nline"]
         var rows = names.map {
-            RemoteHost.ListingRow(name: $0, directory: false, size: 5_000_000_000, seconds: 100,
+            RemoteHost.ListingRow(name: $0, directory: false, symlink: false, size: 5_000_000_000, seconds: 100,
                                   nanos: 500_000_000, version: "exact version")
         }
-        rows.append(.init(name: ".hidden", directory: true, size: 0, seconds: 200, nanos: 0, version: nil))
+        rows.append(.init(name: ".hidden", directory: true, symlink: false, size: 0, seconds: 200, nanos: 0, version: nil))
         let items = try RemoteHost.items(rows, in: "/")
         XCTAssertEqual(items.first?.path, "/.hidden")
         XCTAssertTrue(items[0].isHidden && items[0].isDirectory)
@@ -17,6 +17,12 @@ final class ListingTests: XCTestCase {
         XCTAssertEqual(items[1].modified, Date(timeIntervalSince1970: 100.5))
         XCTAssertEqual(items[1].size, 5_000_000_000)
         XCTAssertEqual(items[1].remoteVersion, "exact version")
+        XCTAssertTrue(items[1].canPreview)
+        let alias = RemoteHost.ListingRow(name: "alias", directory: false, symlink: true, size: 6, seconds: 100, nanos: 0, version: nil)
+        let link = try XCTUnwrap(RemoteHost.items([alias], in: "/").first)
+        XCTAssertTrue(link.isSymbolicLink)
+        XCTAssertFalse(link.isDirectory)
+        XCTAssertFalse(link.canPreview)
         XCTAssertTrue(try RemoteHost.items([], in: "/").isEmpty)
         XCTAssertThrowsError(try JSONDecoder().decode([RemoteHost.ListingRow].self, from: Data("[{}]".utf8)))
     }
@@ -38,7 +44,7 @@ final class ListingTests: XCTestCase {
 
     func testAmbiguousAndInvalidEntriesFailClosed() {
         func row(_ name: String, size: Int64 = 1, nanos: Int64 = 0) -> RemoteHost.ListingRow {
-            .init(name: name, directory: false, size: size, seconds: 1, nanos: nanos, version: nil)
+            .init(name: name, directory: false, symlink: false, size: size, seconds: 1, nanos: nanos, version: nil)
         }
         for name in ["", ".", "..", "../x", "/etc", "sub/file", "new\0line"] {
             XCTAssertThrowsError(try RemoteHost.items([row(name)], in: "/srv"), name)
@@ -110,18 +116,48 @@ final class ListingTests: XCTestCase {
         XCTAssertEqual(try success.sshOutput(for: "laptop"), "listing")
     }
 
-    func testLocalListingIncludesHiddenAndOpensFolderLinks() async throws {
+    func testLocalListingIncludesHiddenAndKeepsLinksLiteral() async throws {
         let dir = try temporaryDirectory()
         try FileManager.default.createDirectory(atPath: dir + "/folder", withIntermediateDirectories: true)
         try Data("x".utf8).write(to: URL(fileURLWithPath: dir + "/file10.txt"))
         try Data("x".utf8).write(to: URL(fileURLWithPath: dir + "/file9.txt"))
         try Data().write(to: URL(fileURLWithPath: dir + "/.env"))
-        try FileManager.default.createSymbolicLink(atPath: dir + "/link", withDestinationPath: dir + "/folder")
+        XCTAssertEqual(chflags(dir + "/file10.txt", UInt32(UF_HIDDEN)), 0)
+        for (name, target) in [("link", "folder"), ("dangling", "missing"), ("loop", "loop")] {
+            try FileManager.default.createSymbolicLink(atPath: dir + "/" + name, withDestinationPath: target)
+        }
 
         let items = try await listLocal(dir)
-        XCTAssertEqual(items.map(\.name), ["folder", "link", ".env", "file9.txt", "file10.txt"])
-        XCTAssertEqual(items.filter(\.isHidden).map(\.name), [".env"])
+        XCTAssertEqual(items.map(\.name), ["folder", ".env", "dangling", "file9.txt", "file10.txt", "link", "loop"])
+        XCTAssertEqual(items.filter(\.isDirectory).map(\.name), ["folder"])
+        XCTAssertEqual(items.filter(\.isHidden).map(\.name), [".env", "file10.txt"])
+        XCTAssertEqual(items.filter(\.isSymbolicLink).map(\.name), ["dangling", "link", "loop"])
+        XCTAssertEqual(items.filter(\.canPreview).map(\.name), [".env", "file9.txt", "file10.txt"])
+        XCTAssertEqual(items.first { $0.name == "link" }?.size, Int64("folder".utf8.count))
         XCTAssertEqual(items.first { $0.name == "file9.txt" }?.size, 1)
+    }
+
+    func testLocalNavigationRejectsReplacedFolderAndRestoresLiteralSelection() async throws {
+        let dir = try temporaryDirectory()
+        try createFolder(dir + "/folder")
+        try createFolder(dir + "/target/child")
+        let pane = FileBrowserViewModel(path: dir)
+        defer { pane.stop() }
+        try await waitFor { pane.isReady }
+        let folder = try XCTUnwrap(pane.items.first { $0.name == "folder" })
+        pane.toggle(folder)
+        try FileManager.default.removeItem(atPath: folder.path)
+        try FileManager.default.createSymbolicLink(atPath: folder.path, withDestinationPath: "target")
+        for path in [folder.path, folder.path + "/child"] {
+            pane.open(path)
+            try await waitFor { !pane.isLoading }
+            XCTAssertNotNil(pane.loadError)
+            pane.returnToListing()
+            try await waitFor { !pane.isLoading }
+            XCTAssertEqual(pane.path, dir)
+            XCTAssertEqual(try pane.scope(), .selection(["folder"]))
+            XCTAssertEqual(try pane.checkedItems().first?.isDirectory, false)
+        }
     }
 
     func testLocalListingReportsErrors() async {

@@ -121,7 +121,10 @@ final class QuickCopyTests: XCTestCase {
         do {
             _ = try await review.job.execute(review.request, recovery: base + "/history")
             XCTFail("Cancelled approval was accepted")
-        } catch is CancellationError {}
+        } catch let failure as WhiskJob.Failure {
+            XCTAssertTrue(failure.cancelled)
+            XCTAssertTrue(failure.unpublished)
+        }
         let content = try await peer.shell("cat \(base)/dst/file")
         XCTAssertEqual(content, "unrelated\n")
     }

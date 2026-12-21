@@ -185,6 +185,9 @@ struct WhiskReviewSheet: View {
         loading = true
         defer { if !Task.isCancelled { loading = false } }
         do {
+            if !input.search.isEmpty && input.offset == 0 {
+                try await Task.sleep(for: .milliseconds(150))
+            }
             let result = try await review.filteredPage(action: input.action, search: input.search, offset: input.offset)
             try Task.checkCancellation()
             page = result.rows

@@ -4,6 +4,8 @@ Dates use Mountain Time. Development builds use the date the version first appea
 
 ## Unreleased
 
+- Interrupt stalled network transfers on cancellation. Remove a failed attempt from unresolved jobs only after confirmed cleanup, and retain the diagnostic in the log.
+- Show comparison and preparation counts, distinguish skipped special files from source changes, and treat folder links as literal links in both panes.
 - PairSync links Whisk 0.4.0 for local, SSH, and verified Thunderbolt jobs. The app includes a private SSH peer. A single new owner-writable folder appears in one step, including hard-linked files. An unselected source alias no longer causes a conflict on the next sync.
 - Preserve Hidden and No Dump while leaving document tracking and storage compression to macOS. Copy Desktop-style protected folders and verify short sparse gaps after APFS writeback.
 - Quick Mode trusts matching sizes and precise modification times. Turn it off to detect same-size edits with restored timestamps. Delete Extras requires a reviewed deletion count. Changing either setting, verification, or the data route dismisses pending transfer prompts and previews.

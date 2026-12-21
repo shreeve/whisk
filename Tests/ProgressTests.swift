@@ -52,6 +52,8 @@ final class ProgressTests: XCTestCase {
         let review = try await plan.preview()
         XCTAssertEqual(review.summary.bytes, 8)
         XCTAssertEqual(review.job.progress()?.phase, .preparing)
+        XCTAssertEqual(review.job.progress()?.entries, 2)
+        XCTAssertEqual(review.job.progress()?.published, 0)
         try FileManager.default.removeItem(atPath: plan.source.dir + "/b")
         let receipt = try await apply(review)
         XCTAssertEqual(receipt.skipped.map(\.path), ["b"])

@@ -970,11 +970,13 @@ final class WorkspaceTests: XCTestCase {
                 XCTAssertNil(ws.transferResult)
             } else {
                 XCTAssertEqual(ws.transferResult?.verified, false)
+                let id = try XCTUnwrap(ws.transferResult?.id)
+                XCTAssertEqual(ws.transferResult?.title, "Destination unchanged")
                 ws.dismissTransferResult()
                 XCTAssertNil(ws.transferResult)
-                XCTAssertEqual(ws.outstandingJobs.count, 1)
-                let record = try XCTUnwrap(ws.outstandingJobs.first)
-                XCTAssertNil(try FileID.read(record.recovery + "/.whisk-complete-" + record.id))
+                XCTAssertTrue(ws.outstandingJobs.isEmpty)
+                XCTAssertNil(try FileID.read(ws.recovery.root.path + "/.whisk-complete-" + id))
+                XCTAssertNil(try FileID.read(ws.recovery.root.path + "/.whisk-preparing-" + id))
             }
         }
     }
@@ -1019,7 +1021,15 @@ final class WorkspaceTests: XCTestCase {
     }
 
     func testUnsuccessfulStageRefreshesDestinationAndKeepsWarning() async throws {
-        let ws = try await workspace()
+        let key = "PairSync.PriorJob.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: key))
+        defer { defaults.removePersistentDomain(forName: key) }
+        let previous = WhiskRecord(id: String(repeating: "a", count: 32), target: SyncEndpoint(dir: "/prior"),
+                                   recovery: "/prior-store")
+        defaults.set(previous.saved, forKey: "lastWhiskJob")
+        defaults.set([previous.saved], forKey: "outstandingWhiskJobs")
+        let ws = try await workspace(defaults: defaults)
+        defer { ws.stop() }
         let locked = ws.left.path + "/locked"
         try write(ws.right.path + "/café", "original bytes")
         try write(locked, "unreadable")
@@ -1039,8 +1049,13 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertTrue(ws.log.entries.last?.isError == true)
         XCTAssertTrue(ws.statusNeedsAttention)
         XCTAssertEqual(ws.transferResult?.verified, false)
-        let record = try XCTUnwrap(ws.outstandingJobs.first)
-        XCTAssertNil(try FileID.read(record.recovery + "/.whisk-complete-" + record.id))
+        let id = try XCTUnwrap(ws.transferResult?.id)
+        XCTAssertEqual(ws.outstandingJobs, [previous])
+        XCTAssertEqual(defaults.dictionary(forKey: "lastWhiskJob") as? [String: String], previous.saved)
+        XCTAssertEqual(defaults.array(forKey: "outstandingWhiskJobs") as? [[String: String]], [previous.saved])
+        XCTAssertNil(try FileID.read(ws.recovery.root.path + "/.whisk-complete-" + id))
+        XCTAssertNil(try FileID.read(ws.recovery.root.path + "/.whisk-preparing-" + id))
+        XCTAssertFalse(ws.log.entries.contains { $0.message.contains("Could not inspect") })
         let folders = try FileManager.default.contentsOfDirectory(at: ws.recovery.root, includingPropertiesForKeys: nil,
                                                                 options: .skipsHiddenFiles)
         XCTAssertTrue(folders.isEmpty)
@@ -1083,6 +1098,45 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertTrue(ws.status.contains("Destination unchanged"))
         XCTAssertNil(try FileID.read(ws.recovery.root.path))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: ws.right.path), ["stale"])
+    }
+
+    func testCancellationDuringPublishedRereadKeepsInspectionRecord() async throws {
+        let ws = try await workspace()
+        defer { ws.stop() }
+        ws.verifyContents = true
+        let source = ws.left.path + "/sparse"
+        try write(source, "published")
+        let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: source))
+        try handle.truncate(atOffset: 1_000_000_000)
+        try handle.close()
+        ws.left.refresh()
+        try await waitFor { ws.canPreview }
+        ws.left.toggle(try XCTUnwrap(ws.left.items.first { $0.name == "sparse" }))
+        ws.preview()
+        try await waitFor { !ws.isWorking }
+        let review = try XCTUnwrap(ws.review)
+        ws.apply(review)
+        try await waitFor { review.job.progress()?.phase == .verifying }
+        XCTAssertEqual(ws.activity, .transferring)
+        ws.cancel()
+        try await waitFor { !ws.isWorking && ws.right.isReady }
+        let record = try XCTUnwrap(ws.outstandingJobs.first)
+        XCTAssertEqual(ws.transferResult?.id, record.id)
+        XCTAssertEqual(ws.transferResult?.unpublished, false)
+        XCTAssertEqual(ws.transferResult?.verified, false)
+        XCTAssertTrue(ws.statusNeedsAttention)
+        XCTAssertEqual(ws.left.selection, [source])
+        let file = try FileHandle(forReadingFrom: URL(fileURLWithPath: ws.right.path + "/sparse"))
+        defer { try? file.close() }
+        XCTAssertEqual(try file.read(upToCount: 9), Data("published".utf8))
+        XCTAssertEqual(try file.seekToEnd(), 1_000_000_000)
+        ws.inspectLastJob()
+        try await waitFor { !ws.isWorking }
+        let inspection = try XCTUnwrap(ws.interruption, ws.error ?? ws.status)
+        XCTAssertEqual(inspection.record, record)
+        XCTAssertEqual(inspection.receipt.published, 1)
+        XCTAssertTrue(inspection.receipt.pending)
+        XCTAssertFalse(inspection.receipt.complete)
     }
 
     func testOccupiedRecoveryPathDoesNotStartTransfer() async throws {

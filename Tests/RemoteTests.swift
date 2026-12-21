@@ -103,6 +103,8 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(mkfifo(dir + "/pipe", 0o600), 0)
         let items = try await host.list(dir)
         XCTAssertEqual(items.filter(\.isDirectory).map(\.name), ["folder"])
+        XCTAssertEqual(items.filter(\.isSymbolicLink).map(\.name), ["alias"])
+        XCTAssertEqual(items.filter(\.canPreview).map(\.name), ["item"])
         try FileManager.default.removeItem(atPath: dir + "/item")
         try write(dir + "/item", "new")
         for name in ["item", "pipe", "alias"] {
@@ -116,13 +118,22 @@ final class RemoteTests: XCTestCase {
     }
 
     func testCancelInFlightSSHPushPreservesOriginalBytes() async throws {
+        try await cancelInFlight(push: true)
+    }
+
+    func testCancelInFlightSSHPullConfirmsCleanup() async throws {
+        try await cancelInFlight(push: false)
+    }
+
+    private func cancelInFlight(push: Bool) async throws {
         let host = try await connect()
         let pair = try localPlan()
         let source = pair.source.dir + "/large"
         let target = pair.destination.dir + "/large"
         try write(target, "original")
         try Data(repeating: 0x42, count: 64 << 20).write(to: URL(fileURLWithPath: source))
-        let plan = try SyncPlan(from: pair.source, to: .init(host: host, dir: pair.destination.dir),
+        let plan = try SyncPlan(from: .init(host: push ? nil : host, dir: pair.source.dir),
+                                to: .init(host: push ? host : nil, dir: pair.destination.dir),
                                 mode: .update, scope: .folder)
         let review = try await plan.preview()
         let id = try await review.approve()
@@ -130,11 +141,17 @@ final class RemoteTests: XCTestCase {
         let task = Task { try await review.job.execute(review.request, recovery: storage) }
         defer { task.cancel() }
         try await waitFor { FileManager.default.fileExists(atPath: storage + "/.whisk-preparing-" + id) }
+        let start = ContinuousClock.now
         task.cancel()
         do {
             _ = try await task.value
             XCTFail("Cancelled transfer completed")
-        } catch is CancellationError {}
+        } catch let failure as WhiskJob.Failure {
+            XCTAssertTrue(failure.cancelled)
+            XCTAssertEqual(failure.unpublished, !push, "Only the local receiver can attest to cleanup after disconnect.")
+        }
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(1))
+        try await waitFor { !FileManager.default.fileExists(atPath: storage + "/.whisk-preparing-" + id) }
         XCTAssertEqual(try String(contentsOfFile: target, encoding: .utf8), "original")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: pair.destination.dir), ["large"])
     }

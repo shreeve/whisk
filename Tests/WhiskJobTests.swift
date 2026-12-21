@@ -229,6 +229,41 @@ final class WhiskJobTests: XCTestCase {
         XCTAssertEqual(defaults.array(forKey: "outstandingWhiskJobs") as? [[String: String]], [prior.saved])
     }
 
+    func testCompletedSyncWarnsAboutSkippedSourceAndKeepsSelection() async throws {
+        let plan = try localPlan()
+        try write(plan.source.dir + "/keep")
+        try write(plan.source.dir + "/gone")
+        let domain = "PairSyncSourceSkips.\(UUID())"
+        defer { UserDefaults.standard.removePersistentDomain(forName: domain) }
+        let ws = Workspace(leftPath: plan.source.dir, rightPath: plan.destination.dir,
+                           defaults: try XCTUnwrap(UserDefaults(suiteName: domain)),
+                           recovery: RecoveryStore(root: URL(fileURLWithPath: try privateStore())))
+        defer { ws.stop() }
+        try await waitFor { ws.canPreview }
+        ws.left.selectAll()
+        let selection = ws.left.selection
+        ws.preview()
+        try await waitFor { !ws.isWorking }
+        let review = try XCTUnwrap(ws.review, ws.error ?? ws.status)
+        try FileManager.default.removeItem(atPath: plan.source.dir + "/gone")
+        ws.apply(review)
+        try await waitFor { !ws.isWorking && ws.right.isReady }
+        let result = try XCTUnwrap(ws.transferResult, ws.error ?? ws.status)
+        XCTAssertTrue(result.verified)
+        XCTAssertEqual(result.skippedItems, [.init(path: "gone", kind: .missing)])
+        XCTAssertEqual(result.title, "Sync completed • Review source")
+        XCTAssertTrue(result.needsAttention)
+        XCTAssertTrue(result.detail.contains("changed or disappeared"))
+        XCTAssertEqual(ws.left.selection, selection)
+        XCTAssertEqual(ws.status, result.title)
+        XCTAssertTrue(ws.statusNeedsAttention)
+        ws.inspectLastJob()
+        try await waitFor { !ws.isWorking }
+        XCTAssertNil(ws.error)
+        XCTAssertEqual(ws.status, result.title)
+        XCTAssertTrue(ws.statusNeedsAttention)
+    }
+
     func testBoundedSkipsDuringTransferAndInspection() async throws {
         let plan = try localPlan()
         try createFolder(plan.source.dir + "/tree")
@@ -249,6 +284,9 @@ final class WhiskJobTests: XCTestCase {
         let result = try XCTUnwrap(ws.transferResult, ws.error ?? ws.status)
         XCTAssertTrue(result.verified)
         XCTAssertEqual(result.skippedCount, 1025)
+        XCTAssertEqual(result.title, "Sync completed with skips")
+        XCTAssertFalse(result.needsAttention)
+        XCTAssertFalse(result.detail.contains("changed or disappeared"))
         XCTAssertEqual(result.skippedItems.count, 256)
         XCTAssertEqual(result.skippedItems.first?.path, "tree/0769")
         XCTAssertEqual(result.skippedItems.last?.path, "tree/1024")
@@ -259,6 +297,8 @@ final class WhiskJobTests: XCTestCase {
                 try await waitFor { !ws.isWorking }
                 XCTAssertNil(ws.error)
             }
+            XCTAssertEqual(ws.status, result.title)
+            XCTAssertFalse(ws.statusNeedsAttention)
             XCTAssertEqual(ws.log.entries.filter { $0.message.hasPrefix("Skipped ") }.count, 256)
             XCTAssertEqual(ws.log.omitted, 769)
             XCTAssertTrue(ws.log.entries.contains { $0.message.contains("1025 skipped") })
@@ -403,8 +443,11 @@ final class WhiskJobTests: XCTestCase {
                 XCTAssertTrue(interlock.contains(record.id), interlock)
                 XCTAssertNil(try FileID.read(record.destination + "/blocked"))
                 XCTAssertEqual(try FileID.read(pending + "/1"), slot)
-                let retry = try XCTUnwrap(profile.dictionary(forKey: "lastWhiskJob")?["id"] as? String)
+                let retry = try XCTUnwrap(fresh.transferResult?.id)
                 XCTAssertNotEqual(retry, record.id)
+                XCTAssertEqual(fresh.transferResult?.title, "Destination unchanged")
+                XCTAssertNil(profile.dictionary(forKey: "lastWhiskJob"))
+                XCTAssertTrue(fresh.outstandingJobs.isEmpty)
                 fresh.error = nil
                 fresh.requestInspection()
                 let prompt = try XCTUnwrap(fresh.inspectionPrompt)
@@ -414,7 +457,7 @@ final class WhiskJobTests: XCTestCase {
                 XCTAssertEqual(fresh.interruption?.record, record, fresh.error ?? fresh.status)
                 XCTAssertEqual(fresh.interruption?.canAcknowledge, true)
                 XCTAssertTrue(fresh.outstandingJobs.contains(record))
-                XCTAssertEqual(fresh.outstandingJobs.map(\.id), [retry, record.id])
+                XCTAssertEqual(fresh.outstandingJobs.map(\.id), [record.id])
                 XCTAssertEqual(try FileID.read(pending + "/1"), slot)
                 fresh.dismissSheet(id: try XCTUnwrap(fresh.interruption).id)
             }
