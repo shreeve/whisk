@@ -218,6 +218,19 @@ Use `--mixed --connected-only --compare` for one selected 4 GB folder with 200 d
 
 **Separate scheduling experiment.** A disposable build let workers install small files in mixed batches while the ordered reader streamed each large file. Push trials took 2.7463, 2.6817, and 2.6226 s. Pulls took 3.3787, 2.4294, and 3.1651 s. All independent checks passed. Median staging intervals were 2.160 and 2.567 s. Quick comparisons, which bypass this code, also sped up to 0.634 and 0.499 s. Since the controls moved substantially between series, the production scheduler still requires an entirely small batch. Alternate builds under the same load before attributing a gain to mixed scheduling.
 
+### Local folder placement with one hard-linked pair
+
+On December 21, 2026, a disposable PairSync release-mode test used Whisk `d111b3e` on a single local APFS volume with cloning available. Each Copy selected one new folder containing 128 directories of 128 files each, 4,096 bytes per file (16,513 entries, 67.109 MB of logical data). The two middle runs replaced the second file with a hard link to the first. All four used fresh destinations, isolated recovery, and the default verification setting. Times in seconds start at Copy, include comparison, and end at receipt in the workspace. The 125 ms UI snapshots give approximate phase boundaries. The first active byte rate and item rate were each rendered once offscreen during the series.
+
+| Source | First staging sample | First placement sample | First verification sample | Receipt |
+| --- | ---: | ---: | ---: | ---: |
+| Independent files | 0.178 | 0.952 | — | 1.063 |
+| One linked pair | 0.154 | 0.928 | 2.325 | 2.425 |
+| One linked pair | 0.154 | 0.913 | 2.334 | 2.409 |
+| Independent files | 0.153 | 1.056 | — | 1.180 |
+
+One hard-linked pair selected per-entry placement for the entire tree. Independent files permitted a single root rename. A dash means verification finished between UI samples. After timing, each destination passed independent checks of every file's contents and the pair's inode relationship. These observations isolate a local scheduling cost; they do not measure external SSD throughput.
+
 ## Whisk 0.4 development CLI: physical Thunderbolt check
 
 Two Apple silicon Macs, December 20, 2026. The [bridge check](../scripts/check-bridge.py) ran with identical 0.4.0 CLI and helper builds and an isolated helper home. The local disk reported 99% capacity in use, with about 17 GB available. Each 1.074 GB file repeated one random 1.048576 MB block. Times include login, TLS, publication, acknowledgment, and exit. The harness checked the route, bridge byte counters, and independent SHA-256 results outside the timer. It also passed small and forced SSH transfers, automatic route selection, and occupied-name checks.
