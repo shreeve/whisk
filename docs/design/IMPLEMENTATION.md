@@ -19,7 +19,7 @@ When both panes display the same local folder, show **Choose Destination…**. O
 | Medium | 29 pt | 13 pt | 62 pt |
 | Large (default) | 35 pt | 14 pt | 72 pt |
 
-Use [`BrowserSize`](../../Sources/Theme.swift) for measurements. Row pitch includes the one-point gap. The [toolbar](../../Sources/WindowHeader.swift) stays in place when the transfer bar, result, or log changes the available list height. Size changes preserve selection in both panes. Reviews, confirmation sheets, and warnings keep their text size. Check the browser at its 920 × 520 minimum and at the default 1224 × 760 size in light and dark appearances.
+Use [`BrowserSize`](../../Sources/Theme.swift) for measurements. Row pitch includes the one-point gap. The [toolbar](../../Sources/ContentView.swift) stays in place when the transfer bar, result, or log changes the available list height. Size changes preserve selection in both panes. Reviews, confirmation sheets, and warnings keep their text size. Check the browser at its 920 × 520 minimum and at the default 1224 × 760 size in light and dark appearances.
 
 The ignored local design exports are historical studies. Use this file and the tracked screenshots for the implemented layout.
 

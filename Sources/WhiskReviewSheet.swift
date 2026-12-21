@@ -83,7 +83,7 @@ struct WhiskReviewSheet: View {
                 Text("\(summary.changes.formatted()) changes will apply across all pages and filters.")
                     .foregroundStyle(Ink.secondary).accessibilityIdentifier("review.scopeNotice")
                 Spacer()
-                Button("Cancel") { workspace.dismissReview() }
+                Button("Cancel") { workspace.dismissSheet(id: review.id) }
                     .keyboardShortcut(.cancelAction).buttonStyle(ActionStyle(.secondary))
                     .accessibilityIdentifier("review.cancel")
                 Button(summary.deletions > 0 ? "Sync & Delete \(summary.deletions.formatted())" : "Sync") {
@@ -106,7 +106,7 @@ struct WhiskReviewSheet: View {
             return .handled
         }
         .task(id: query) { await load(query) }
-        .onExitCommand { workspace.dismissReview() }
+        .onExitCommand { workspace.dismissSheet(id: review.id) }
     }
 
     private func endpoint(_ role: String, _ endpoint: SyncEndpoint, id: String) -> some View {
@@ -222,5 +222,231 @@ extension WhiskReview {
             }
         }
         return (found, nil)
+    }
+}
+
+// MARK: - Scope confirmation
+
+struct SyncPromptView: View {
+    @Environment(Workspace.self) private var workspace
+    let prompt: SyncPrompt
+    @State private var dontAskAgain = false
+
+    private var plan: SyncPlan { prompt.plan }
+    private var quick: Bool { prompt.intent == .syncNow }
+    private var copy: Bool { prompt.intent == .copy }
+    private var prefix: String { copy ? "copy" : "folder" }
+    private var title: String {
+        if !copy { return quick ? "Sync the entire folder now?" : "Preview the entire folder?" }
+        let count = prompt.items.count
+        return count == 1 ? "Copy 1 new item?" : "Copy \(count.formatted()) new items?"
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 17) {
+                HStack(spacing: 16) {
+                    SheetIcon(symbol: copy ? "doc.on.doc" : "folder", tone: quick ? .warning : .neutral)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(title)
+                            .font(.system(size: 20, weight: .semibold))
+                            .accessibilityAddTraits(.isHeader)
+                            .accessibilityIdentifier("\(prefix).title")
+                        Text(copy ? "Copy only adds new items. Existing items stay unchanged." : "Sync  ·  \(plan.direction.label)")
+                            .foregroundStyle(Ink.secondary)
+                    }
+                }
+                Hairline()
+                if !copy {
+                    Text("Nothing is checked. This includes every file and subfolder in the source, including hidden items.")
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
+                    endpoint("From", plan.source)
+                    endpoint("To", plan.destination)
+                }
+                .font(.system(size: 13))
+                .textSelection(.enabled)
+                if !copy { warning }
+            }
+            .font(.system(size: 14))
+            .padding(26)
+            if copy {
+                Hairline()
+                selectedItems
+            }
+            SheetFooter {
+                if copy {
+                    Toggle("Don’t ask again for new items", isOn: $dontAskAgain)
+                        .toggleStyle(.checkbox).controlFocus()
+                        .accessibilityIdentifier("copy.dontAskAgain")
+                        .help("Turn confirmation back on in Settings → General.")
+                }
+                Spacer()
+                Button("Cancel") { workspace.dismissSheet(id: prompt.id) }
+                    .keyboardShortcut(copy ? .cancelAction : .defaultAction)
+                    .accessibilityIdentifier("\(prefix).cancel")
+                    .buttonStyle(ActionStyle(.secondary))
+                if copy {
+                    Button("Copy") { workspace.confirm(prompt, dontAskAgain: dontAskAgain) }
+                        .keyboardShortcut(.defaultAction)
+                        .buttonStyle(ActionStyle())
+                        .accessibilityIdentifier("copy.apply")
+                } else {
+                    Button(quick ? "Sync Entire Folder" : "Preview Entire Folder") { workspace.confirm(prompt) }
+                        .buttonStyle(ActionStyle(quick ? .quick : .primary))
+                        .accessibilityIdentifier("folder.preview")
+                }
+            }
+        }
+        .frame(width: copy ? 576 : 558)
+        .foregroundStyle(Ink.text)
+        .background(Ink.canvas)
+        .onExitCommand { workspace.dismissSheet(id: prompt.id) }
+    }
+
+    private var warning: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(plan.mode == .mirror
+                 ? "Delete Extras is on. Review destination-only items before deleting them."
+                 : "Sync can overwrite matching files. Extra items stay unless you choose to delete them.")
+            if quick {
+                Text("Additions can start immediately. Changes to existing items require review.").fontWeight(.semibold)
+            } else {
+                Text("You’ll review the changes first.").foregroundStyle(Ink.secondary)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("folder.warning")
+    }
+
+    private func endpoint(_ title: String, _ endpoint: SyncEndpoint) -> some View {
+        GridRow {
+            Text(title).foregroundStyle(Ink.secondary)
+            Text(endpoint.label.displayPath)
+                .fontWeight(.medium).lineLimit(3).truncationMode(.middle)
+                .help(endpoint.label.displayPath)
+                .accessibilityIdentifier("\(prefix).\(title.lowercased())")
+        }
+    }
+
+    private var selectedItems: some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(prompt.items) { item in
+                    HStack(spacing: 10) {
+                        FileIcon(fileName: item.isDirectory ? nil : item.name, size: 20)
+                        Text(item.name.displayPath).lineLimit(1).truncationMode(.middle).help(item.name.displayPath)
+                        Spacer()
+                        let size = item.isDirectory ? "Folder" : item.size.exactFileSize
+                        Text(item.isDirectory ? "Folder" : item.size.formattedFileSize)
+                            .monospacedDigit().help(size).accessibilityLabel(size)
+                            .foregroundStyle(Ink.secondary)
+                    }
+                    .frame(height: 32)
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .padding(.horizontal, 24)
+        }
+        .frame(height: CGFloat(min(prompt.items.count, 7)) * 32)
+        .padding(.vertical, 8)
+        .controlFocus()
+    }
+}
+
+// MARK: - Recovery and acknowledgment
+
+struct InspectionSheet: View {
+    @Environment(Workspace.self) private var workspace
+    let prompt: InspectionPrompt
+    @State private var input = ""
+    @FocusState private var editing: Bool
+
+    var body: some View {
+        let id = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Inspect job by ID").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Text("Destination: \(prompt.target.label.displayPath)").textSelection(.enabled)
+                Text("Enter the job ID from the receiver’s message or the sync log. Inspection leaves the lock in place.")
+                TextField("32-digit hexadecimal job ID", text: $input)
+                    .monospaced().focused($editing).controlFocus()
+                    .accessibilityIdentifier("inspection.id")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(26)
+            SheetFooter {
+                Spacer()
+                Button("Cancel") { workspace.dismissSheet(id: prompt.id) }
+                    .keyboardShortcut(.cancelAction).buttonStyle(ActionStyle(.secondary))
+                Button("Inspect") { workspace.inspectJob(id: id, prompt: prompt) }
+                    .keyboardShortcut(.defaultAction).buttonStyle(ActionStyle())
+                    .disabled(!WhiskRecord.validID(id)).accessibilityIdentifier("inspection.submit")
+            }
+        }
+        .frame(width: 500).foregroundStyle(Ink.text).background(Ink.canvas)
+        .onAppear { editing = true }
+    }
+}
+
+struct InterruptionSheet: View {
+    @Environment(Workspace.self) private var workspace
+    let review: InterruptionReview
+    @State private var confirmed = false
+
+    var body: some View {
+        let receipt = review.receipt
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Review interrupted transfer").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Job: \(review.record.id)").monospaced()
+                        Text("Destination: \(review.target.label.displayPath)")
+                        Text("Recovery: \(review.target.machine):\(review.record.recovery.displayPath)")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                }
+                .frame(height: 112)
+                Hairline()
+                Text("\(receipt.published) of \(receipt.planned) published · \(receipt.publishedBytes.exactFileSize) of \(receipt.bytes.exactFileSize)")
+                HStack {
+                    Text("\(receipt.staged) staged · \(receipt.uncertain) uncertain")
+                    SkippedItemsButton(paths: receipt.skipped, total: receipt.skippedCount, job: review.job)
+                }
+                if review.canAcknowledge {
+                    Text("Acknowledging lets new transfers use this recovery folder. The job stays incomplete. All private files and visible changes stay in place. Nothing will resume or roll back.")
+                    Toggle("I reviewed the destination and want to release this job’s lock.", isOn: $confirmed)
+                        .toggleStyle(.checkbox).controlFocus()
+                        .accessibilityIdentifier("interruption.confirm")
+                } else {
+                    Text(receipt.uncertain > 0
+                         ? "Some entries are uncertain. Preserve the recovery folder and check the destination. Acknowledgment is blocked."
+                         : "This job has no pending lock to release. Keep the recovery files.")
+                        .foregroundStyle(Ink.caution)
+                        .accessibilityIdentifier("interruption.blocked")
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .font(.system(size: 14))
+            .padding(26)
+            SheetFooter {
+                Spacer()
+                Button(review.canAcknowledge ? "Cancel" : "Close") { workspace.dismissSheet(id: review.id) }
+                    .keyboardShortcut(.defaultAction).buttonStyle(ActionStyle(.secondary))
+                    .accessibilityIdentifier("interruption.cancel")
+                if review.canAcknowledge {
+                    Button("Acknowledge Interruption") { workspace.acknowledge(review, confirmed: confirmed) }
+                        .buttonStyle(ActionStyle(.destructive)).disabled(!confirmed)
+                        .accessibilityIdentifier("interruption.acknowledge")
+                }
+            }
+        }
+        .frame(width: 600)
+        .foregroundStyle(Ink.text).background(Ink.canvas)
+        .onExitCommand { workspace.dismissSheet(id: review.id) }
     }
 }

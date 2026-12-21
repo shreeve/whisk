@@ -1,6 +1,92 @@
 import CWhisk
 import Foundation
 
+enum SyncMode: String, CaseIterable, Sendable {
+    case mirror = "Mirror"
+    case update = "Update"
+}
+
+enum SyncDirection: CaseIterable, Sendable {
+    case leftToRight, rightToLeft
+
+    var arrow: String { self == .leftToRight ? "→" : "←" }
+    var label: String { self == .leftToRight ? "Left to right" : "Right to left" }
+}
+
+struct SyncEndpoint: Equatable, Sendable {
+    let host: RemoteHost?
+    let dir: String
+
+    init(host: RemoteHost? = nil, dir: String) {
+        self.host = host
+        self.dir = dir
+    }
+
+    var machine: String { host?.name ?? "This Mac" }
+    var label: String { "\(machine):\(dir)" }
+    var isLocal: Bool { host?.isThisMac ?? true }
+    var enginePath: String { host?.master?.darwin == false ? dir : whiskRoot(dir) }
+}
+
+enum SyncScope: Equatable, Sendable, Encodable {
+    case folder
+    case selection([String])
+
+    func encode(to encoder: Encoder) throws {
+        var value = encoder.singleValueContainer()
+        switch self {
+        case .folder: try value.encode("all")
+        case .selection(let names): try value.encode(names)
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .folder: "Entire folder"
+        case .selection(let names): names.count == 1 ? "1 selected item" : "\(names.count.formatted()) selected items"
+        }
+    }
+}
+
+struct SyncPlan: Equatable, Sendable {
+    let source: SyncEndpoint
+    let destination: SyncEndpoint
+    let mode: SyncMode
+    let direction: SyncDirection
+    let scope: SyncScope
+    let checksum: Bool
+
+    init(from source: SyncEndpoint, to destination: SyncEndpoint, mode: SyncMode, scope: SyncScope,
+         direction: SyncDirection = .leftToRight, checksum: Bool = false) throws {
+        guard source.host == nil || destination.host == nil else {
+            throw UserError("PairSync can't copy between two remote hosts. Switch one pane to a local folder.")
+        }
+        guard source.dir.isAbsoluteFolder, destination.dir.isAbsoluteFolder else {
+            throw UserError("Choose two folders with absolute paths.")
+        }
+        switch scope {
+        case .folder:
+            if mode == .mirror && destination.dir == "/" {
+                throw UserError("Can't mirror an entire folder to the filesystem root.")
+            }
+        case .selection(let names):
+            guard !names.isEmpty, names.allSatisfy(\.isItemName), Set(names).count == names.count else {
+                throw UserError("The selection is invalid. Refresh the source and select the items again.")
+            }
+        }
+        self.source = source
+        self.destination = destination
+        self.mode = mode
+        self.direction = direction
+        self.scope = scope
+        self.checksum = checksum
+    }
+
+    var title: String { "Sync \(direction.arrow) \(scope.label)" }
+}
+
+// MARK: - Engine requests and responses
+
 /// Foundation presents macOS's two system aliases even after resolving
 /// symlinks. Whisk opens every component with O_NOFOLLOW. Do not resolve
 /// arbitrary links in a browsed path or any selected name.
@@ -14,7 +100,7 @@ func whiskRoot(_ path: String) -> String {
 /// The only input that crosses the bridge. Review rows never come back as instructions.
 struct WhiskRequest: Encodable, Sendable {
     let source, destination, mode: String
-    let scope: Scope
+    let scope: SyncScope
     let quick, verify: Bool
     let excluded: [String] = []
     let revisions: [UInt64]
@@ -46,18 +132,6 @@ struct WhiskRequest: Encodable, Sendable {
         }
     }
 
-    enum Scope: Encodable {
-        case all, selected([String])
-
-        func encode(to encoder: Encoder) throws {
-            var value = encoder.singleValueContainer()
-            switch self {
-            case .all: try value.encode("all")
-            case let .selected(names): try value.encode(names)
-            }
-        }
-    }
-
     init(_ plan: SyncPlan, intent: SyncIntent, verify: Bool, left: UUID, right: UUID,
          helper: String = WhiskJob.installed, thunderbolt: Bool = false) throws {
         if let host = plan.source.host ?? plan.destination.host {
@@ -65,14 +139,11 @@ struct WhiskRequest: Encodable, Sendable {
         } else {
             remote = nil
         }
-        source = plan.source.host?.master?.darwin == false ? plan.source.dir : whiskRoot(plan.source.dir)
-        destination = plan.destination.host?.master?.darwin == false ? plan.destination.dir : whiskRoot(plan.destination.dir)
+        source = plan.source.enginePath
+        destination = plan.destination.enginePath
         mode = intent == .copy ? "copy" : plan.mode == .mirror ? "mirror" : "update"
-        switch plan.scope {
-        case .folder where intent != .copy: scope = .all
-        case .selection(let names) where !names.isEmpty: scope = .selected(names)
-        default: throw UserError("Review the selection again.")
-        }
+        guard intent != .copy || plan.scope != .folder else { throw UserError("Review the selection again.") }
+        scope = plan.scope
         quick = !plan.checksum
         self.verify = verify
         // Workspace additionally compares both full UUIDs before each transition.
@@ -223,7 +294,7 @@ final class WhiskJob: @unchecked Sendable {
     private struct Failure: Decodable { let error: String; let cancelled: Bool }
     private struct Approval: Decodable { let id: String }
 
-    func run<T: Decodable & Sendable>(
+    private func run<T: Decodable & Sendable>(
         cancelJob: Bool = true,
         _ call: @escaping @Sendable (OpaquePointer) throws -> UnsafeMutablePointer<CChar>?
     ) async throws -> T {
@@ -274,15 +345,7 @@ final class WhiskJob: @unchecked Sendable {
     }
 
     func lookupStorage(_ target: SyncEndpoint, helper: String) async throws -> String {
-        guard let host = target.host, let master = host.master else { throw UserError("Reconnect to the destination.") }
-        let peer = try WhiskRequest.Peer(host, helper: helper, push: true, thunderbolt: false)
-        try await peer.verifyHelper()
-        try master.check()
-        let json = String(decoding: try JSONEncoder().encode(peer), as: UTF8.self)
-        let path = master.darwin ? whiskRoot(target.dir) : target.dir
-        let storage: String = try await run { whisk_remote_recovery($0, json, path) }
-        try master.check()
-        return storage
+        try await control(target, helper: helper) { whisk_remote_recovery($0, $1, $2) }
     }
 
     func execute(_ request: WhiskRequest, recovery: String) async throws -> WhiskReceipt {
@@ -294,22 +357,74 @@ final class WhiskJob: @unchecked Sendable {
     }
 
     func inspect(_ destination: SyncEndpoint, recovery: String, id: String, helper: String) async throws -> WhiskReceipt {
-        if let host = destination.host {
-            // Inspection needs only the receiver's control channel.
-            let peer = try WhiskRequest.Peer(host, helper: helper, push: true, thunderbolt: false)
-            try await peer.verifyHelper()
-            try host.master?.check()
-            let path = host.master?.darwin == true ? whiskRoot(destination.dir) : destination.dir
-            let json = String(decoding: try JSONEncoder().encode(peer), as: UTF8.self)
-            return try await run { whisk_inspect($0, json, path, recovery, id) }
+        guard destination.host != nil else {
+            return try await inspect(destination: destination.dir, recovery: recovery, id: id)
         }
-        return try await inspect(destination: destination.dir, recovery: recovery, id: id)
+        return try await control(destination, helper: helper) { whisk_inspect($0, $1, $2, recovery, id) }
+    }
+
+    // Browsing and recovery share the pinned SSH control channel.
+    fileprivate func control<T: Decodable & Sendable>(
+        _ target: SyncEndpoint, helper: String, push: Bool = true,
+        _ call: @escaping @Sendable (OpaquePointer, String, String) -> UnsafeMutablePointer<CChar>?
+    ) async throws -> T {
+        guard let host = target.host, let master = host.master, target.dir.isAbsoluteFolder else {
+            throw UserError("Reconnect and review the folder.")
+        }
+        let peer = try WhiskRequest.Peer(host, helper: helper, push: push, thunderbolt: false)
+        try await peer.verifyHelper()
+        try master.check()
+        let json = String(decoding: try JSONEncoder().encode(peer), as: UTF8.self)
+        let result: T = try await run { call($0, json, target.enginePath) }
+        try master.check()
+        return result
     }
 
     func acknowledge(id: String, confirmed: Bool) async throws {
         struct Result: Decodable { let acknowledged: Bool }
         let result: Result = try await run { whisk_acknowledge_interrupted_copy($0, id, confirmed ? 1 : 0) }
         guard result.acknowledged else { throw UserError("Inspect the interrupted job again.") }
+    }
+}
+
+extension RemoteHost {
+    struct ListingRow: Decodable, Sendable {
+        let name: String
+        let directory: Bool
+        let size, seconds, nanos: Int64
+        let version: String?
+    }
+
+    func list(_ dir: String) async throws -> [FileItem] {
+        let rows: [ListingRow] = try await WhiskJob().control(.init(host: self, dir: dir), helper: ssh.helper, push: false) {
+            whisk_list($0, $1, $2)
+        }
+        return try Self.items(rows, in: dir)
+    }
+
+    static func items(_ rows: [ListingRow], in dir: String) throws -> [FileItem] {
+        var seen = Set<String>()
+        return try rows.map { row in
+            try Task.checkCancellation()
+            guard row.name.isItemName, row.size >= 0, (0..<1_000_000_000).contains(row.nanos),
+                  !row.directory || row.version == nil, seen.insert(row.name).inserted else {
+                throw UserError("Invalid or ambiguous remote listing. Refresh the folder.")
+            }
+            let modified = TimeInterval(row.seconds) + TimeInterval(row.nanos) / 1_000_000_000
+            return FileItem(path: dir.withSlash + row.name, name: row.name, isDirectory: row.directory,
+                            isHidden: row.name.hasPrefix("."), size: row.size,
+                            modified: Date(timeIntervalSince1970: modified), remoteVersion: row.version)
+        }.sorted(by: FileItem.displayOrder)
+    }
+
+    func preview(_ item: FileItem, version: String, in dir: String, output: String, allowLarge: Bool) async throws {
+        struct Receipt: Decodable, Sendable { let bytes: Int64 }
+        guard item.name.isItemName, item.size >= 0, version == item.remoteVersion, !version.utf8.contains(0),
+              output.isAbsoluteFolder else { throw UserError("Refresh the folder and select a file.") }
+        let receipt: Receipt = try await WhiskJob().control(.init(host: self, dir: dir), helper: ssh.helper, push: false) {
+            whisk_preview($0, $1, $2, item.name, version, UInt64(item.size), allowLarge ? 1 : 0, whiskRoot(output))
+        }
+        guard receipt.bytes == item.size else { throw UserError("Incomplete preview download.") }
     }
 }
 

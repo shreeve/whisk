@@ -1,70 +1,6 @@
 import AppKit
 import Observation
 
-struct LogEntry: Identifiable {
-    let id = UUID()
-    let time: Date
-    let message: String
-    let isError: Bool
-}
-
-/// The live log is bounded independently of the complete, reviewable preview.
-@MainActor @Observable
-final class TransferLog {
-    private static let limit = 10_000
-    private(set) var entries: [LogEntry] = []
-    private(set) var omitted = 0
-    private(set) var skippedReport: (job: WhiskJob, receipt: WhiskReceipt)?
-    private let defaults: UserDefaults?
-    var isVisible: Bool {
-        didSet { defaults?.set(isVisible, forKey: "showLog") }
-    }
-
-    init(defaults: UserDefaults? = nil) {
-        self.defaults = defaults
-        isVisible = defaults?.bool(forKey: "showLog") ?? false
-    }
-
-    func append(_ message: String, isError: Bool = false) {
-        append([message], isError: isError)
-    }
-
-    func append(_ lines: [String], isError: Bool) {
-        let time = Date()
-        let tail = lines.suffix(Self.limit)
-        omitted += lines.count - tail.count
-        if entries.count + tail.count > Self.limit {
-            let excess = min(entries.count, max(entries.count + tail.count - Self.limit, Self.limit / 10))
-            entries.removeFirst(excess)
-            omitted += excess
-        }
-        entries.append(contentsOf: tail.map { LogEntry(time: time, message: $0, isError: isError) })
-    }
-
-    func reportSkippedItems(_ receipt: WhiskReceipt, job: WhiskJob) {
-        skippedReport = nil
-        guard receipt.skippedCount > 0 else { return }
-        let missing = receipt.skippedCount - receipt.skipped.count
-        if missing > 0 {
-            // An interrupted inspection owns its acknowledgment capability
-            // only while the consent sheet is open.
-            if receipt.complete { skippedReport = (job, receipt) }
-            omitted += missing
-            append("Showing the last \(receipt.skipped.count) skipped items • \(missing) omitted")
-        }
-        if receipt.sourceChanged {
-            append("Some source items changed or disappeared. Review the source before syncing again.", isError: true)
-        }
-        append(receipt.skipped.map { "Skipped " + $0.description }, isError: false)
-    }
-
-    func clear() {
-        entries.removeAll()
-        omitted = 0
-        skippedReport = nil
-    }
-}
-
 enum Activity: String {
     case idle = "Ready"
     case previewing = "Preparing preview…"
@@ -82,6 +18,8 @@ enum Activity: String {
 enum SyncIntent {
     case preview, copy, syncNow
 
+    static let quickHint = "Option-click skips review for additions. Changes to existing items require review on every connection."
+
     func actionTitle(count: Int, quick: Bool) -> String {
         if count == 0 { return quick ? "Sync Folder Now…" : "Sync Folder…" }
         let items = count == 1 ? "1 item" : "\(count.formatted()) items"
@@ -89,31 +27,14 @@ enum SyncIntent {
     }
 }
 
-struct CopyPrompt: Identifiable {
+struct SyncPrompt: Identifiable {
     let id = UUID()
     let plan: SyncPlan
+    let intent: SyncIntent
     let items: [FileItem]
     let leftRevision: UUID
     let rightRevision: UUID
 }
-
-/// Keep a compact receipt, never the full change list or the recovery lock.
-struct TransferResult {
-    let verified: Bool
-    let destination: SyncEndpoint
-    let detail: String
-    let bytes: Int64?
-    let elapsed: TimeInterval
-    let skippedItems: [SkippedItem]
-    let skippedCount: Int
-    let skippedJob: WhiskJob?
-    let leftRevision: UUID
-    let rightRevision: UUID
-
-    var title: String { verified ? "Sync completed" : "Check the destination" }
-}
-
-enum TransferEngine: String { case whisk = "Whisk" }
 
 struct InspectionPrompt: Identifiable {
     let id = UUID()
@@ -121,18 +42,25 @@ struct InspectionPrompt: Identifiable {
     let revision: UUID
 }
 
-struct FolderPrompt: Identifiable {
-    let id = UUID()
-    let plan: SyncPlan
-    let leftRevision: UUID
-    let rightRevision: UUID
-    var intent: SyncIntent = .preview
+enum WorkspaceSheet: Identifiable {
+    case prompt(SyncPrompt), review(WhiskReview), inspection(InspectionPrompt)
+    case interruption(InterruptionReview), preview(FilePreview), deletion(Deletion)
+
+    var id: UUID {
+        switch self {
+        case .prompt(let value): value.id
+        case .review(let value): value.id
+        case .inspection(let value): value.id
+        case .interruption(let value): value.id
+        case .preview(let value): value.id
+        case .deletion(let value): value.id
+        }
+    }
 }
 
 enum Side: String { case left = "Left", right = "Right" }
 
-/// Single-window command routing. Buttons and keyboard shortcuts call the same
-/// methods. A running operation owns the workspace through the last pipe read.
+/// Buttons and keyboard shortcuts share one workspace until Whisk returns a receipt.
 @MainActor @Observable
 final class Workspace {
     let left: FileBrowserViewModel
@@ -140,27 +68,30 @@ final class Workspace {
     let log: TransferLog
     @ObservationIgnored private(set) lazy var updates = AppUpdates(workspace: self)
     let recovery: RecoveryStore
-    private(set) var review: WhiskReview?
-    private(set) var interruption: InterruptionReview?
-    private(set) var inspectionPrompt: InspectionPrompt?
+    private(set) var sheet: WorkspaceSheet?
+
+    func dismissSheet(id: UUID) {
+        guard let sheet, sheet.id == id else { return }
+        switch sheet {
+        case .review(let review): review.job.cancel()
+        case .interruption(let review): review.job.cancel()
+        default: break
+        }
+        self.sheet = nil
+    }
+
     private(set) var outstandingJobs: [WhiskRecord] {
         didSet { defaults.set(outstandingJobs.map(\.saved), forKey: "outstandingWhiskJobs") }
     }
     private(set) var activity = Activity.idle
-    private(set) var folderPrompt: FolderPrompt?
-    private(set) var filePreview: FilePreview?
-    private(set) var deletion: Deletion?
-    private(set) var transferEngine: TransferEngine?
-    private(set) var transferBytes: Int64?
+    private(set) var transfer: WhiskReview?
+    var transferBytes: Int64? { transferProgress?.bytes ?? transfer?.summary.bytes }
     private(set) var transferProgress: WhiskProgress?
-    private(set) var updatingExisting = false
-    private(set) var transferTarget: SyncEndpoint?
     private var result: TransferResult?
     private(set) var statusNeedsAttention = false
     private(set) var started = Date()
     private(set) var status = "Ready"
     private(set) var direction = SyncDirection.leftToRight
-    private(set) var copyPrompt: CopyPrompt?
     var error: String?
     var showingSettings = false
 
@@ -194,9 +125,12 @@ final class Workspace {
         didSet { if oldValue != deleteExtras { invalidateReview() } }
     }
     private func invalidateReview() {
-        if review != nil {
-            dismissReview()
+        switch sheet {
+        case .prompt(let prompt): dismissSheet(id: prompt.id)
+        case .review(let review):
+            dismissSheet(id: review.id)
             status = "Settings changed • Preview again"
+        default: break
         }
         if activity == .previewing || activity == .planning { cancel() }
     }
@@ -206,16 +140,15 @@ final class Workspace {
     var keepSelection: Bool {
         didSet { defaults.set(keepSelection, forKey: "keepSelection") }
     }
-    var useWhisk: Bool {
+    var useThunderboltData: Bool {
         didSet {
-            defaults.set(useWhisk, forKey: "useWhisk")
-            if oldValue != useWhisk { invalidateReview() }
+            defaults.set(useThunderboltData, forKey: "useWhisk")
+            if oldValue != useThunderboltData { invalidateReview() }
         }
     }
     @ObservationIgnored private let defaults: UserDefaults
     private let whiskExecutable: String
     @ObservationIgnored private var job: Task<Void, Never>?
-    @ObservationIgnored private var transferStarted = false
 
     init(leftPath: String = NSHomeDirectory(), rightPath: String = NSHomeDirectory(),
          defaults: UserDefaults = .standard, recovery: RecoveryStore = RecoveryStore(),
@@ -233,7 +166,7 @@ final class Workspace {
         checksum = defaults.bool(forKey: "checksum")
         confirmNewCopies = defaults.object(forKey: "confirmNewCopies") as? Bool ?? true
         keepSelection = defaults.bool(forKey: "keepSelection")
-        useWhisk = defaults.object(forKey: "useWhisk") as? Bool ?? true
+        useThunderboltData = defaults.object(forKey: "useWhisk") as? Bool ?? true
         left = FileBrowserViewModel(path: leftPath, showHidden: showHidden)
         right = FileBrowserViewModel(path: rightPath, showHidden: showHidden)
     }
@@ -241,8 +174,7 @@ final class Workspace {
     var isWorking: Bool { activity != .idle }
     var locked: Bool {
         isWorking || updates.installing || left.editingConnection || right.editingConnection ||
-            copyPrompt != nil || folderPrompt != nil || filePreview != nil || review != nil ||
-            inspectionPrompt != nil || interruption != nil || deletion != nil || showingSettings || error != nil
+            sheet != nil || showingSettings || error != nil
     }
     var canPreview: Bool { !locked && left.isReady && right.isReady }
     var source: FileBrowserViewModel { direction == .leftToRight ? left : right }
@@ -263,6 +195,8 @@ final class Workspace {
         direction = value
     }
 
+    // MARK: - Selection and consent
+
     func preview(direction requested: SyncDirection? = nil) {
         start(direction: requested, intent: .preview)
     }
@@ -281,21 +215,6 @@ final class Workspace {
         start(direction: nil, intent: .copy, skippingConfirmation: skippingConfirmation)
     }
 
-    func dismissCopyPrompt() { copyPrompt = nil }
-
-    func confirmCopy(_ prompt: CopyPrompt, dontAskAgain: Bool) {
-        guard copyPrompt?.id == prompt.id else { return }
-        copyPrompt = nil
-        guard canPreview, prompt.leftRevision == left.revision, prompt.rightRevision == right.revision,
-              prompt.plan.checksum == checksum,
-              (try? source.scope()) == prompt.plan.scope else {
-            error = "The folders or settings changed. Review the copy again."
-            return
-        }
-        if dontAskAgain { confirmNewCopies = false }
-        prepareReview(prompt.plan, intent: .copy)
-    }
-
     func syncNow() {
         start(direction: nil, intent: .syncNow)
     }
@@ -307,14 +226,11 @@ final class Workspace {
         do {
             let items = source.selection.isEmpty ? [] : try source.checkedItems()
             let scope: SyncScope = items.isEmpty ? .folder : .selection(items.map(\.name))
-            let mirror = intent != .copy && deleteExtras
-            let mode: SyncMode = mirror ? .mirror : .update
-            let plan = try SyncPlan(from: source.endpoint, to: destination.endpoint, mode: mode,
-                                    scope: scope, direction: direction, checksum: checksum)
-            if scope == .folder {
-                folderPrompt = FolderPrompt(plan: plan, leftRevision: left.revision, rightRevision: right.revision, intent: intent)
-            } else if intent == .copy && confirmNewCopies && !skippingConfirmation {
-                copyPrompt = CopyPrompt(plan: plan, items: items, leftRevision: left.revision, rightRevision: right.revision)
+            let plan = try SyncPlan(from: source.endpoint, to: destination.endpoint,
+                                    mode: mode(for: intent), scope: scope, direction: direction, checksum: checksum)
+            if scope == .folder || (intent == .copy && confirmNewCopies && !skippingConfirmation) {
+                sheet = .prompt(SyncPrompt(plan: plan, intent: intent, items: items,
+                                           leftRevision: left.revision, rightRevision: right.revision))
             } else {
                 prepareReview(plan, intent: intent)
             }
@@ -323,17 +239,27 @@ final class Workspace {
         }
     }
 
-    func dismissFolderPrompt() { folderPrompt = nil }
+    private func mode(for intent: SyncIntent) -> SyncMode {
+        intent != .copy && deleteExtras ? .mirror : .update
+    }
 
-    func confirmFolder(_ prompt: FolderPrompt) {
-        guard folderPrompt?.id == prompt.id else { return }
-        folderPrompt = nil
-        guard canPreview, prompt.leftRevision == left.revision, prompt.rightRevision == right.revision,
-              source.selection.isEmpty, prompt.plan.checksum == checksum,
-              (prompt.plan.mode == .mirror) == deleteExtras else {
+    // Validate against the captured plan without rebuilding its selection index.
+    private func matches(_ plan: SyncPlan, intent: SyncIntent, leftID: UUID, rightID: UUID) -> Bool {
+        guard left.isReady, right.isReady, left.revision == leftID, right.revision == rightID,
+              source.endpoint == plan.source, destination.endpoint == plan.destination,
+              direction == plan.direction, checksum == plan.checksum, mode(for: intent) == plan.mode else { return false }
+        if source.selection.isEmpty { return plan.scope == .folder }
+        return (try? source.scope()) == plan.scope
+    }
+
+    func confirm(_ presented: SyncPrompt, dontAskAgain: Bool = false) {
+        guard case .prompt(let prompt) = sheet, prompt.id == presented.id else { return }
+        sheet = nil
+        guard !locked, matches(prompt.plan, intent: prompt.intent, leftID: prompt.leftRevision, rightID: prompt.rightRevision) else {
             error = "The folders or settings changed. Review the transfer again."
             return
         }
+        if prompt.intent == .copy && dontAskAgain { confirmNewCopies = false }
         prepareReview(prompt.plan, intent: prompt.intent)
     }
 
@@ -347,6 +273,8 @@ final class Workspace {
             try await self.compare(plan, intent: intent, verify: verify, leftID: leftID, rightID: rightID)
         }
     }
+
+    // MARK: - Recovery
 
     func showRecoveryFiles() {
         do {
@@ -368,14 +296,12 @@ final class Workspace {
 
     func requestInspection() {
         guard !locked, destination.isReady else { return }
-        inspectionPrompt = InspectionPrompt(target: destination.endpoint, revision: destination.revision)
+        sheet = .inspection(InspectionPrompt(target: destination.endpoint, revision: destination.revision))
     }
 
-    func dismissInspection() { inspectionPrompt = nil }
-
     func inspectJob(id: String, prompt: InspectionPrompt) {
-        guard let current = inspectionPrompt, current.id == prompt.id else { return }
-        inspectionPrompt = nil
+        guard case .inspection(let current) = sheet, current.id == prompt.id else { return }
+        sheet = nil
         guard destination.isReady, destination.revision == current.revision, destination.endpoint == current.target,
               WhiskRecord.validID(id) else {
             error = "Check the destination and enter the 32-digit hexadecimal job ID again."
@@ -435,20 +361,14 @@ final class Workspace {
                 return
             }
             if receipt.pending && !self.outstandingJobs.contains(record) { self.outstandingJobs.append(record) }
-            self.interruption = InterruptionReview(job: job, record: record, target: target,
-                                                   receipt: receipt)
+            self.sheet = .interruption(InterruptionReview(job: job, record: record, target: target, receipt: receipt))
         }
     }
 
-    func dismissInterruption() {
-        interruption?.job.cancel()
-        interruption = nil
-    }
-
     func acknowledge(_ review: InterruptionReview, confirmed: Bool) {
-        guard !isWorking, let current = interruption, current.id == review.id,
+        guard !isWorking, case .interruption(let current) = sheet, current.id == review.id,
               confirmed, current.canAcknowledge else { return }
-        interruption = nil
+        sheet = nil
         launch(.acknowledging) {
             let record = current.record
             guard self.outstandingJobs.contains(record), try self.receiver(record) == current.target else {
@@ -466,56 +386,47 @@ final class Workspace {
         }
     }
 
-    func dismissReview() {
-        review?.job.cancel()
-        review = nil
-    }
+    // MARK: - Whisk review and execution
 
     private func compare(_ plan: SyncPlan, intent: SyncIntent, verify: Bool,
                          leftID: UUID, rightID: UUID) async throws {
         let engine = try WhiskJob()
         let request = try WhiskRequest(plan, intent: intent, verify: verify, left: leftID, right: rightID,
-                                       helper: whiskExecutable, thunderbolt: useWhisk)
+                                       helper: whiskExecutable, thunderbolt: useThunderboltData)
         let summary = try await engine.compare(request)
-        let rows = try await engine.page(offset: 0, limit: WhiskReview.pageSize)
+        let display = intent == .preview || summary.requiresQuiet || summary.conflicts > 0 ||
+            (summary.changes == 0 && summary.skipped > 0)
+        let rows = display ? try await engine.page(offset: 0, limit: WhiskReview.pageSize) : []
         let review = WhiskReview(job: engine, plan: plan, intent: intent, verify: verify,
                                  leftRevision: leftID, rightRevision: rightID, summary: summary, firstPage: rows)
-        _ = try currentRequest(review)
         log.append("Whisk • \(summary.changes.formatted()) changes • \(summary.bytes.formattedFileSize) • \(summary.conflicts) conflicts")
-        if intent != .preview && summary.conflicts == 0 && !summary.requiresQuiet {
-            if summary.changes == 0 && summary.skipped == 0 {
-                status = "No changes needed"
-                log.append(status)
-                return
-            }
-            if summary.changes > 0 {
-                try await execute(review, consent: WhiskConsent())
-                return
-            }
+        if !display && summary.changes > 0 {
+            try await execute(review, consent: WhiskConsent())
+            return
         }
-        self.review = review
+        _ = try currentRequest(review)
+        guard display else {
+            status = "No changes needed"
+            log.append(status)
+            return
+        }
+        sheet = .review(review)
         status = intent == .preview ? "Preview complete • No changes made" : "Review required • No changes made"
     }
 
     private func currentRequest(_ review: WhiskReview) throws -> WhiskRequest {
         try Task.checkCancellation()
-        try requireCurrent(review.leftRevision, review.rightRevision)
-        let plan = review.plan
-        let liveScope = source.selection.isEmpty ? SyncScope.folder : try source.scope()
-        guard source.endpoint == plan.source, destination.endpoint == plan.destination,
-              direction == plan.direction, liveScope == plan.scope, checksum == plan.checksum,
-              verifyContents == review.verify, (review.intent != .copy && deleteExtras) == (plan.mode == .mirror) else {
+        guard verifyContents == review.verify,
+              matches(review.plan, intent: review.intent, leftID: review.leftRevision, rightID: review.rightRevision) else {
             throw UserError("The folders or settings changed. Review the transfer again.")
         }
-        let current = try SyncPlan(from: source.endpoint, to: destination.endpoint, mode: plan.mode,
-                                   scope: liveScope, direction: direction, checksum: checksum)
-        return try WhiskRequest(current, intent: review.intent, verify: verifyContents, left: left.revision,
-                                right: right.revision, helper: whiskExecutable, thunderbolt: useWhisk)
+        return try WhiskRequest(review.plan, intent: review.intent, verify: verifyContents, left: left.revision,
+                                right: right.revision, helper: whiskExecutable, thunderbolt: useThunderboltData)
     }
 
     func apply(_ approved: WhiskReview, consent: WhiskConsent = WhiskConsent()) {
-        guard !isWorking, let current = review, current.id == approved.id, current.permits(consent) else { return }
-        review = nil
+        guard !isWorking, case .review(let current) = sheet, current.id == approved.id, current.permits(consent) else { return }
+        sheet = nil
         launch(.planning) { try await self.execute(current, consent: consent) }
     }
 
@@ -524,14 +435,10 @@ final class Workspace {
         let plan = review.plan, engine = review.job
         let id = try await engine.approve(currentRequest(review), consent: consent)
         try Task.checkCancellation()
-        let storage: String
-        if plan.destination.host != nil {
-            storage = try await engine.prepareUploadStorage()
+        let storage = if plan.destination.host == nil {
+            try await recovery.prepare(plan)
         } else {
-            let store = try recovery.forDestination(plan.destination.dir)
-            try store.checkPlacement(plan)
-            storage = whiskRoot(try store.openFolder().path)
-            try store.checkPlacement(plan)
+            try await engine.prepareUploadStorage()
         }
         let request = try currentRequest(review)
         log.append("Whisk job \(id) • \(plan.destination.machine):\(storage.displayPath)")
@@ -539,18 +446,13 @@ final class Workspace {
         outstandingJobs.append(record)
         defaults.set(record.saved, forKey: "lastWhiskJob")
         activity = .transferring
-        transferEngine = .whisk
-        transferTarget = plan.destination
-        updatingExisting = review.summary.requiresQuiet
-        transferBytes = review.summary.bytes
-        transferStarted = true
+        transfer = review
         let updates = Task { @MainActor in
             while !Task.isCancelled {
                 try await Task.sleep(for: .milliseconds(125))
                 guard activity == .transferring else { return }
                 if let snapshot = engine.progress(), snapshot.phase != .preparing, snapshot != transferProgress {
                     transferProgress = snapshot
-                    transferBytes = snapshot.bytes
                 }
             }
         }
@@ -559,17 +461,10 @@ final class Workspace {
         defer {
             updates.cancel()
             transferProgress = nil
-            transferEngine = nil
             destination.refresh()
-            let complete = receipt?.complete == true
-            let skipped = receipt?.skipped ?? []
-            let detail = receipt.map {
-                "Whisk  ·  \(plan.destination.folderName)  ·  \($0.publishedBytes.formattedFileSize)  ·  \($0.published.formatted()) published  ·  \($0.uncertain) uncertain"
-            } ?? "Whisk stopped. Check the destination and job \(id) in the log."
-            result = TransferResult(verified: complete, destination: plan.destination, detail: detail,
-                                    bytes: receipt?.publishedBytes, elapsed: Date().timeIntervalSince(started),
-                                    skippedItems: skipped, skippedCount: receipt?.skippedCount ?? 0,
-                                    skippedJob: (receipt?.skippedCount ?? 0) > skipped.count ? receiptJob : nil,
+            result = TransferResult(destination: plan.destination, id: id, receipt: receipt,
+                                    elapsed: Date().timeIntervalSince(started),
+                                    skippedJob: receipt.flatMap { $0.skippedCount > $0.skipped.count ? receiptJob : nil },
                                     leftRevision: left.revision, rightRevision: right.revision)
             if let receipt { log.reportSkippedItems(receipt, job: receiptJob) }
         }
@@ -605,19 +500,13 @@ final class Workspace {
         log.append("✓ " + status)
     }
 
-    private func requireCurrent(_ leftID: UUID, _ rightID: UUID) throws {
-        guard left.isReady, right.isReady, left.revision == leftID, right.revision == rightID else {
-            throw UserError("A folder or selection changed. Review a new preview before syncing.")
-        }
-    }
+    // MARK: - Individual file actions
 
     func previewFile(_ item: FileItem, on side: Side) {
         let pane = browser(side)
         guard !locked, pane.isReady, !item.isDirectory, pane.visibleItems.contains(item) else { return }
-        filePreview = FilePreview(item: item, side: side, endpoint: pane.endpoint)
+        sheet = .preview(FilePreview(item: item, side: side, endpoint: pane.endpoint))
     }
-
-    func dismissFilePreview() { filePreview = nil }
 
     func requestDeletion(_ item: FileItem, on side: Side) {
         let pane = browser(side)
@@ -626,15 +515,13 @@ final class Workspace {
         launch(.inspecting) {
             let request = try await Deletion(item: item, on: side, endpoint: endpoint, revision: revision)
             guard pane.revision == revision else { throw UserError("The folder changed. Select the item again.") }
-            self.deletion = request
+            self.sheet = .deletion(request)
         }
     }
 
-    func dismissDeletion() { deletion = nil }
-
-    func remove(_ request: Deletion) {
-        guard !isWorking, deletion?.id == request.id else { return }
-        deletion = nil
+    func remove(_ presented: Deletion) {
+        guard !isWorking, case .deletion(let request) = sheet, request.id == presented.id else { return }
+        sheet = nil
         let pane = browser(request.side)
         launch(.deleting) {
             guard pane.isReady, pane.revision == request.revision, pane.endpoint == request.endpoint else {
@@ -646,17 +533,16 @@ final class Workspace {
         }
     }
 
+    // MARK: - Operation lifecycle
+
     private func launch(_ activity: Activity, operation: @escaping @MainActor () async throws -> Void) {
         self.activity = activity
         result = nil
         statusNeedsAttention = false
         started = Date()
-        transferStarted = false
         job = Task {
             defer {
-                self.transferBytes = nil
-                self.updatingExisting = false
-                self.transferTarget = nil
+                self.transfer = nil
                 self.activity = .idle
                 job = nil
             }
@@ -665,18 +551,17 @@ final class Workspace {
             } catch is CancellationError {
                 statusNeedsAttention = true
                 if activity == .previewing { status = "Preview cancelled" }
-                else if transferStarted { status = "Sync cancelled • Check for partial changes" }
+                else if transfer != nil { status = "Sync cancelled • Check for partial changes" }
                 else { status = "Cancelled before transfer • Destination unchanged" }
                 log.append(status, isError: true)
-                if transferStarted {
-                    log.append("Check the destination and the recovery path in the job log.", isError: true)
-                }
             } catch {
                 statusNeedsAttention = true
                 status = "Operation failed"
                 self.error = error.localizedDescription
                 log.append("✗ \(error.localizedDescription)", isError: true)
-                if transferStarted { log.append("Check the destination and the recovery path in the job log.", isError: true) }
+            }
+            if statusNeedsAttention && transfer != nil {
+                log.append("Check the destination and the recovery path in the job log.", isError: true)
             }
         }
     }
@@ -689,8 +574,7 @@ final class Workspace {
 
     func stop() {
         job?.cancel()
-        dismissReview()
-        dismissInterruption()
+        if let sheet { dismissSheet(id: sheet.id) }
         left.stop()
         right.stop()
     }

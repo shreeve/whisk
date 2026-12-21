@@ -10,11 +10,11 @@ final class ProgressTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let ws = Workspace(leftPath: plan.source.dir, rightPath: plan.destination.dir, defaults: defaults)
         defer { ws.stop() }
-        XCTAssertTrue(ws.useWhisk)
-        ws.useWhisk = false
+        XCTAssertTrue(ws.useThunderboltData)
+        ws.useThunderboltData = false
         let next = Workspace(leftPath: plan.source.dir, rightPath: plan.destination.dir, defaults: defaults)
         defer { next.stop() }
-        XCTAssertFalse(next.useWhisk)
+        XCTAssertFalse(next.useThunderboltData)
     }
 
     func testProgressUsesAdjustedTotalsAndWaitsForReceipt() async throws {

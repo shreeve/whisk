@@ -34,9 +34,20 @@ On 20,000 files, four staging workers took 3.072 and 3.118 s through inspection.
 
 **One million files with content rereads.** One trial reached the receipt at 198.614 s and inspection at 205.374 s. The separate receiver check passed in another 93.954 s. The controller slept during the next comparison and the connection failed. This trial supplies transfer measurements only.
 
+The complete rerun reached the receipt at **221.979 s** and inspection at **228.949 s**. The independent receiver check passed in 89.213 s. First, repeat, and edited comparisons took 24.342, 26.435, and 26.697 s with zero, zero, and four changes. Controller peak reached 50.28 MB. On the edited review, reading every row took 1.404 s. The first page and indexed filters returned the same four changes in 0.491 ms. The full test took 527.020 s.
+
 **Preview filters.** In three 20,000-file trials, the edited review had two replacements and two directory metadata updates. Scanning every Swift row took 28.238, 44.135, and 32.131 ms. Reading the first page and requesting the two actions from the same review took 0.476, 0.539, and 0.512 ms. Both methods returned exactly the expected paths. The filter ran second. Timings exclude discovery and display rendering.
 
-**Workspace readiness.** `PAIRSYNC_WORKSPACE_PROFILE=1` exercises the real workspace on a 2,048-file loopback transfer. Four runs observed four, three, three, and three progress snapshots. First progress took 202, 197, 202, and 197 ms, the receipt arrived at 592, 585, 520, and 498 ms, and destination refresh added 27, 30, 30, and 38 ms. Totals were 620, 615, 550, and 536 ms. The test checks every file independently and stops its timer at workspace readiness. A visible foreground frame requires separate measurement.
+**Workspace readiness.** `PAIRSYNC_WORKSPACE_PROFILE=1` exercises the real workspace on a 2,048-file loopback transfer. Each file contains 4,096 bytes. The timer starts at the Copy command and stops when the destination listing is ready. The test checks every file independently. A visible foreground frame requires separate measurement. Times are rounded independently.
+
+| Run | Progress samples | First progress (ms) | Receipt (ms) | Refresh (ms) | Total (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 4 | 202 | 592 | 27 | 620 |
+| 2 | 3 | 197 | 585 | 30 | 615 |
+| 3 | 3 | 202 | 520 | 30 | 550 |
+| 4 | 3 | 197 | 498 | 38 | 536 |
+| Unified prompts, 1 | 3 | 183 | 517 | 38 | 554 |
+| Unified prompts, 2 | 3 | 189 | 544 | 24 | 568 |
 
 ### Migration and directory tests
 

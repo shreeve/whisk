@@ -5,7 +5,8 @@ Dates use Mountain Time. Development builds use the date the version first appea
 ## Unreleased
 
 - PairSync links Whisk 0.4.0 for local, SSH, and verified Thunderbolt jobs. The app includes a private SSH peer. Copying one new folder with owner write permission and no hard-link groups publishes the checked selection in one step.
-- Quick Mode trusts matching sizes and precise modification times. Turn it off to detect same-size edits with restored timestamps. Delete Extras requires a reviewed deletion count. Both controls invalidate an open preview.
+- Preserve Hidden and No Dump while leaving document tracking and storage compression to macOS. Copy Desktop-style protected folders and verify short sparse gaps after APFS writeback.
+- Quick Mode trusts matching sizes and precise modification times. Turn it off to detect same-size edits with restored timestamps. Delete Extras requires a reviewed deletion count. Changing either setting, verification, or the data route dismisses pending transfer prompts and previews.
 - Filter a large preview by action without loading every row into the app. Applying the review still covers the full approved selection.
 - Show transfer phases, adjusted totals, and skipped paths and types. Inspect interrupted jobs by ID and confirm before releasing a recovery lock.
 - Synchronization requires neither rsync nor SFTP. New jobs have no Undo or automatic preimage archive. Existing archives remain available. Keep a separate backup before replacing or removing items.

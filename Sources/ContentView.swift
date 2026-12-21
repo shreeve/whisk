@@ -20,7 +20,6 @@ struct ContentView: View {
     @FocusState private var focus: WorkspaceFocus?
     @State private var returnFocus: WorkspaceFocus?
     @State private var checkAfterSettings = false
-    private var reviewID: UUID? { workspace.review?.id }
 
     @ViewBuilder private var mainWindow: some View {
         VStack(spacing: 0) {
@@ -50,12 +49,6 @@ struct ContentView: View {
         .frame(minWidth: 920, minHeight: 520)
         .ignoresSafeArea(.container, edges: .top)
         .focusedSceneValue(\.paneFocus, $focus)
-        .onChange(of: workspace.copyPrompt?.id) {
-            if workspace.copyPrompt != nil { returnFocus = .action }
-        }
-        .onChange(of: workspace.folderPrompt?.id) {
-            if workspace.folderPrompt != nil { returnFocus = .action }
-        }
         // Keep the former Mirror shortcuts as aliases for the same safe review.
         .onKeyPress(keys: ["f", "F"]) { press in
             guard workspace.canPreview else { return .ignored }
@@ -66,23 +59,17 @@ struct ContentView: View {
             }
             return .handled
         }
-        .onChange(of: workspace.filePreview?.id) {
-            if let preview = workspace.filePreview { returnFocus = .files(preview.side) }
-        }
-        .onChange(of: reviewID) {
-            if reviewID != nil { returnFocus = .action }
-        }
-        .onChange(of: workspace.interruption?.id) {
-            if workspace.interruption != nil { returnFocus = focus ?? .action }
-        }
-        .onChange(of: workspace.inspectionPrompt?.id) {
-            if workspace.inspectionPrompt != nil { returnFocus = focus ?? .action }
-        }
-        .onChange(of: workspace.deletion?.id) {
-            if let deletion = workspace.deletion { returnFocus = .files(deletion.side) }
+        .onChange(of: workspace.sheet?.id) {
+            guard let sheet = workspace.sheet else { return }
+            switch sheet {
+            case .preview(let file): returnFocus = .files(file.side)
+            case .deletion(let request): returnFocus = .files(request.side)
+            case .prompt, .review: returnFocus = .action
+            case .inspection, .interruption: returnFocus = focus ?? .action
+            }
         }
         .onChange(of: workspace.activity) {
-            if !workspace.isWorking && reviewID == nil && workspace.interruption == nil { returnFocus = nil }
+            if !workspace.isWorking && workspace.sheet == nil { returnFocus = nil }
             // Announce milestones once, never a stream of filenames.
             switch workspace.activity {
             case .idle where !workspace.locked: announce(workspace.status)
@@ -113,33 +100,15 @@ struct ContentView: View {
             }) {
                 SettingsSheet(onRequestCheck: { checkAfterSettings = true })
             }
-            .sheet(item: Binding(get: { workspace.filePreview }, set: { _ in workspace.dismissFilePreview() }),
-                   onDismiss: restoreFocus) { request in
-                FilePreviewSheet(request: request)
-            }
-            .sheet(item: Binding(get: { workspace.copyPrompt }, set: { _ in workspace.dismissCopyPrompt() }),
-                   onDismiss: restoreFocus) { prompt in
-                CopyPromptView(prompt: prompt)
-            }
-            .sheet(item: Binding(get: { workspace.folderPrompt }, set: { _ in workspace.dismissFolderPrompt() }),
-                   onDismiss: restoreFocus) { prompt in
-                FolderPromptView(prompt: prompt)
-            }
-            .sheet(item: Binding(get: { workspace.review }, set: { _ in workspace.dismissReview() }),
-                   onDismiss: restoreFocus) { review in
-                WhiskReviewSheet(review: review)
-            }
-            .sheet(item: Binding(get: { workspace.inspectionPrompt }, set: { _ in workspace.dismissInspection() }),
-                   onDismiss: restoreFocus) { prompt in
-                InspectionSheet(prompt: prompt)
-            }
-            .sheet(item: Binding(get: { workspace.interruption }, set: { _ in workspace.dismissInterruption() }),
-                   onDismiss: restoreFocus) { review in
-                InterruptionSheet(review: review)
-            }
-            .sheet(item: Binding(get: { workspace.deletion }, set: { _ in workspace.dismissDeletion() }),
-                   onDismiss: restoreFocus) { deletion in
-                DeleteSheet(request: deletion)
+            .sheet(item: activeSheet, onDismiss: restoreFocus) { sheet in
+                switch sheet {
+                case .preview(let file): FilePreviewSheet(request: file)
+                case .prompt(let prompt): SyncPromptView(prompt: prompt)
+                case .review(let review): WhiskReviewSheet(review: review)
+                case .inspection(let prompt): InspectionSheet(prompt: prompt)
+                case .interruption(let review): InterruptionSheet(review: review)
+                case .deletion(let request): DeleteSheet(request: request)
+                }
             }
             .alert("PairSync", isPresented: Binding(get: { workspace.error != nil }, set: { _ in workspace.error = nil })) {
                 Button("OK") {}
@@ -148,9 +117,16 @@ struct ContentView: View {
             }
     }
 
+    private var activeSheet: Binding<WorkspaceSheet?> {
+        let id = workspace.sheet?.id
+        return Binding(get: { workspace.sheet }, set: { value in
+            if value == nil, let id { workspace.dismissSheet(id: id) }
+        })
+    }
+
     private func restoreFocus() {
         // The folder prompt can lead directly to a review on the same button.
-        guard !workspace.isWorking, reviewID == nil else { return }
+        guard !workspace.isWorking, workspace.sheet == nil else { return }
         if !workspace.locked { focus = returnFocus }
         returnFocus = nil
     }
@@ -159,7 +135,7 @@ struct ContentView: View {
         HStack(spacing: 14) {
             if workspace.isWorking {
                 ProgressView().controlSize(.small).accessibilityHidden(true)
-                if let target = workspace.transferTarget {
+                if let target = workspace.transfer?.plan.destination {
                     Text("To \(target.folderName)")
                         .lineLimit(1).truncationMode(.middle).help(target.label.displayPath)
                         .accessibilityIdentifier("transfer.step")
@@ -223,5 +199,165 @@ struct ContentView: View {
         .frame(height: workspace.browserSize.statusHeight)
         .background { ChromeBar() }
         .overlay(alignment: .top) { Hairline() }
+    }
+}
+
+// MARK: - Toolbar
+
+struct WindowHeader: View {
+    @Environment(Workspace.self) private var workspace
+    @AppStorage("appTheme") private var theme: AppTheme = .system
+    let focus: WorkspaceFocusBinding
+
+    private var size: BrowserSize { workspace.browserSize }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable().interpolation(.high)
+                .frame(width: size.points(29, 32, 36), height: size.points(29, 32, 36))
+                .accessibilityHidden(true)
+            Text("PairSync")
+                .font(.system(size: size.points(15, 16, 17), weight: .semibold))
+                .foregroundStyle(Ink.text)
+            Spacer()
+            appearance
+            Button { workspace.showingSettings = true } label: {
+                Image(systemName: "gearshape").font(.system(size: 17, weight: .medium))
+            }
+            .buttonStyle(ToolStyle(height: 36, raised: true))
+            .accessibilityLabel("Settings")
+            .accessibilityIdentifier("settings")
+            .help("Settings (⌘,)")
+            .focused(focus, equals: .settings)
+        }
+        .padding(.leading, 98) // Leave the native traffic lights their own space.
+        .padding(.trailing, 24)
+        .frame(height: size.points(54, 62, 72))
+        .background { ChromeBar().gesture(WindowDragGesture()) }
+        .overlay(alignment: .bottom) { Hairline() }
+        .overlay { SyncControls(focus: focus) }
+        .disabled(workspace.locked)
+    }
+
+    private var appearance: some View {
+        HStack(spacing: 0) {
+            Button { workspace.showHidden.toggle() } label: {
+                Image(systemName: workspace.showHidden ? "eye" : "eye.slash")
+                    .font(.system(size: 15))
+            }
+            .buttonStyle(ToolStyle(tint: workspace.showHidden ? Ink.link : Ink.secondary, height: 32))
+            .accessibilityLabel("Show Hidden Files")
+            .accessibilityValue(workspace.showHidden ? "On" : "Off")
+            .accessibilityIdentifier("showHidden")
+            .help(workspace.showHidden ? "Hide hidden files (⇧⌘.)" : "Show hidden files (⇧⌘.)")
+            Menu {
+                Picker("Appearance", selection: $theme) {
+                    ForEach(AppTheme.allCases, id: \.self) { Text($0.rawValue) }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } label: {
+                Image(systemName: "chevron.down").font(.system(size: 10, weight: .medium))
+            }
+            .menuStyle(.button).menuIndicator(.hidden)
+            .buttonStyle(ToolStyle(height: 30))
+            .help("Appearance")
+            .accessibilityLabel("Appearance")
+            .accessibilityIdentifier("appearance")
+        }
+        .frame(width: 72, height: 36)
+        .raisedCapsule()
+    }
+}
+
+extension SyncDirection {
+    var symbol: String { self == .leftToRight ? "arrow.right" : "arrow.left" }
+
+    var shortcut: String { self == .leftToRight ? "⇧⌘S" : "⌥⌘S" }
+}
+
+struct SyncControls: View {
+    @Environment(Workspace.self) private var workspace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.appearsActive) private var active
+    @State private var optionDown = false
+    let focus: WorkspaceFocusBinding
+
+    private var size: BrowserSize { workspace.browserSize }
+    private var direction: SyncDirection { workspace.direction }
+    private var destination: FileBrowserViewModel { workspace.destination }
+    private var shortLoad: Bool {
+        [workspace.left, workspace.right].contains { $0.isLoading } &&
+        ![workspace.left, workspace.right].contains { $0.showsLoadingIndicator || $0.loadError != nil }
+    }
+
+    var body: some View {
+        if workspace.left.displayedEndpoint == workspace.right.displayedEndpoint, destination.remote == nil {
+            Button { destination.chooseFolder() } label: {
+                Label("Choose Destination…", systemImage: "folder")
+            }
+            .buttonStyle(ActionStyle(height: min(38, size.buttonHeight)))
+            .accessibilityIdentifier("chooseDestination")
+            .help("Both panes show the same folder. Choose another folder to start.")
+        } else {
+            let selection = workspace.selectionSummary
+            HStack(spacing: 10) {
+                arrow(.rightToLeft)
+                previewButton(intent: selection.intent, count: selection.count, quick: optionDown && workspace.canPreview)
+                arrow(.leftToRight)
+            }
+            .environment(\.layoutDirection, .leftToRight)
+            .onModifierKeysChanged(mask: .option) { _, modifiers in
+                optionDown = active && modifiers.contains(.option)
+            }
+            .onChange(of: active) { if !active { optionDown = false } }
+        }
+    }
+
+    private func arrow(_ choice: SyncDirection) -> some View {
+        let selected = choice == direction
+        let target = choice == .leftToRight ? workspace.right : workspace.left
+        return Button { workspace.chooseDirection(choice) } label: {
+            Image(systemName: choice.symbol)
+                .font(.system(size: 16, weight: selected ? .bold : .medium))
+                .frame(width: 36, height: 36)
+                .background(selected ? Ink.selection : Color.clear, in: Circle())
+        }
+        .buttonStyle(ToolStyle(tint: selected ? Ink.link : Ink.secondary, height: 36, raised: true))
+        .accessibilityIdentifier(choice.symbol)
+        .accessibilityLabel("\(choice.label). To \(target.displayedEndpoint.label.displayPath)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help("Set direction to \(target.displayedEndpoint.label.displayPath)")
+    }
+
+    private func previewButton(intent: SyncIntent, count: Int, quick: Bool) -> some View {
+        let copy = intent == .copy
+        let title = intent.actionTitle(count: count, quick: quick || (copy && !workspace.confirmNewCopies))
+        let route = "To \(destination.displayedEndpoint.label.displayPath)"
+        let hint = copy ? "Option-click skips confirmation. Existing items require review."
+            : "Preview Sync \(direction.arrow) (\(direction.shortcut))\n\(SyncIntent.quickHint)"
+        func perform(quick: Bool) {
+            if copy { workspace.copySelection(skippingConfirmation: quick) }
+            else if quick { workspace.syncNow() }
+            else { workspace.preview() }
+        }
+        return Button {
+            // A stale modifier must never turn a normal click into an overwrite.
+            let event = NSApp.currentEvent
+            let mouse = event?.type == .leftMouseDown || event?.type == .leftMouseUp
+            perform(quick: mouse && event?.modifierFlags.contains(.option) == true)
+        } label: {
+            Text(title).minimumScaleFactor(0.8).frame(width: 158)
+        }
+        .buttonStyle(ActionStyle(quick ? .quick : .primary, height: max(36, size.buttonHeight), preserveColorWhileLoading: shortLoad))
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.1), value: optionDown)
+        .accessibilityIdentifier("sync.preview")
+        .accessibilityLabel("\(title). \(direction.label). \(route).")
+        .accessibilityHint(hint)
+        .accessibilityAction(named: copy ? "Copy Now" : "Sync Now") { perform(quick: true) }
+        .help("\(route)\n\(hint)")
+        .focused(focus, equals: .action)
+        .disabled(!workspace.canPreview)
     }
 }

@@ -259,8 +259,51 @@ final class ViewTests: XCTestCase {
                     XCTAssertEqual(prompt.plan.mode, .update)
                     XCTAssertNil(ws.review)
                     XCTAssertFalse(ws.isWorking)
-                    ws.dismissFolderPrompt()
+                    ws.dismissSheet(id: prompt.id)
                 }
+            }
+        }
+    }
+
+    func testScopeSheetCancelsFolderAndCommitsCopyPreferenceOnlyOnApproval() async throws {
+        let ws = try await fixtures()
+        defer { ws.stop() }
+        ws.syncNow()
+        let folder = try XCTUnwrap(ws.folderPrompt)
+        let size = NSSize(width: 558, height: 520)
+        let content = SyncPromptView(prompt: folder).environment(ws).frame(height: size.height, alignment: .bottom)
+        try await withView(content, size: size) { view in
+            let window = try XCTUnwrap(view.window)
+            window.alphaValue = 0
+            window.ignoresMouseEvents = true
+            window.orderBack(nil)
+            defer { window.orderOut(nil) }
+            try await Task.sleep(for: .milliseconds(100))
+            try await click(window, at: NSPoint(x: 312, y: 37))
+            XCTAssertNil(ws.sheet)
+            XCTAssertTrue(ws.log.entries.isEmpty)
+            XCTAssertNil(try FileID.read(ws.recovery.root.path))
+        }
+        ws.left.toggle(try XCTUnwrap(ws.left.items.first { $0.name == "notes" }))
+        for approve in [false, true] {
+            ws.copySelection()
+            let prompt = try XCTUnwrap(ws.copyPrompt)
+            let sheet = SyncPromptView(prompt: prompt).environment(ws).frame(height: 420, alignment: .bottom)
+            try await withView(sheet, size: NSSize(width: 576, height: 420)) { view in
+                let window = try XCTUnwrap(view.window)
+                window.alphaValue = 0
+                window.ignoresMouseEvents = true
+                window.orderBack(nil)
+                defer { window.orderOut(nil) }
+                try await Task.sleep(for: .milliseconds(100))
+                try await click(window, at: NSPoint(x: 34, y: 37))
+                XCTAssertTrue(ws.confirmNewCopies)
+                try await click(window, at: NSPoint(x: approve ? 510 : 410, y: 37))
+                try await waitFor { !ws.isWorking && ws.right.isReady }
+                XCTAssertNil(ws.sheet)
+                XCTAssertEqual(ws.confirmNewCopies, !approve)
+                XCTAssertEqual(FileManager.default.fileExists(atPath: ws.right.path + "/notes"), approve)
+                XCTAssertEqual(ws.transferResult?.verified == true, approve)
             }
         }
     }
@@ -275,7 +318,7 @@ final class ViewTests: XCTestCase {
         try await waitFor { ws.canPreview }
         ws.deleteExtras = true
         ws.preview()
-        ws.confirmFolder(try XCTUnwrap(ws.folderPrompt))
+        ws.confirm(try XCTUnwrap(ws.folderPrompt))
         try await waitFor { !ws.isWorking }
         let review = try XCTUnwrap(ws.review, ws.error ?? "")
         XCTAssertEqual(review.summary.deletions, 1)
@@ -296,7 +339,7 @@ final class ViewTests: XCTestCase {
             XCTAssertFalse(review.permits(WhiskConsent(quiescent: true)))
             XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/old"))
         }
-        ws.dismissReview()
+        ws.dismissSheet(id: review.id)
     }
 
     func testInterruptionSheetRequiresSeparateConfirmation() async throws {
@@ -370,7 +413,7 @@ final class ViewTests: XCTestCase {
         XCTAssertNil(ws.error)
         XCTAssertEqual(ws.interruption?.record.id, id)
         XCTAssertTrue(try XCTUnwrap(ws.interruption).canAcknowledge)
-        ws.dismissInterruption()
+        ws.dismissSheet(id: try XCTUnwrap(ws.interruption).id)
         XCTAssertTrue(fm.fileExists(atPath: pending))
     }
 
@@ -392,17 +435,25 @@ final class ViewTests: XCTestCase {
             XCTAssertFalse(ws.isWorking)
             XCTAssertEqual(ws.review?.id, review.id)
         }
-        ws.dismissReview()
+        ws.dismissSheet(id: review.id)
     }
 
     func testNativeSheetShowsConflictsAndBlocksAllWrites() async throws {
+        for deleting in [false, true] {
+            try await checkConflictSheet(deleting: deleting)
+        }
+    }
+
+    private func checkConflictSheet(deleting: Bool) async throws {
         let ws = try await fixtures()
         defer { ws.stop() }
+        ws.deleteExtras = deleting
         ws.left.selectAll()
         ws.preview()
         try await waitFor { !ws.isWorking }
         let review = try XCTUnwrap(ws.review, ws.error ?? "")
         XCTAssertEqual(review.summary.conflicts, 1)
+        XCTAssertEqual(review.summary.deletions, 0, "Children of a conflicting directory must never become extras")
         XCTAssertEqual(review.firstPage.map(\.action), ["Add", "Conflict"])
         let visible = WhiskReviewSheet(review: review).environment(ws)
         try await withView(visible, size: NSSize(width: 820, height: 650)) { view in

@@ -40,7 +40,7 @@ final class WhiskJobTests: XCTestCase {
         try await waitFor { ws.canPreview }
         ws.deleteExtras = true
         ws.preview()
-        ws.confirmFolder(try XCTUnwrap(ws.folderPrompt))
+        ws.confirm(try XCTUnwrap(ws.folderPrompt))
         try await waitFor { !ws.isWorking }
         let review = try XCTUnwrap(ws.review, ws.error ?? "")
         XCTAssertTrue(review.summary.requiresEmptyConfirmation)
@@ -300,7 +300,7 @@ final class WhiskJobTests: XCTestCase {
             XCTAssertEqual(prompt.items.map(\.name), [name])
             let target = ws.destination.path
             XCTAssertFalse(FileManager.default.fileExists(atPath: target + "/" + name))
-            ws.confirmCopy(prompt, dontAskAgain: false)
+            ws.confirm(prompt, dontAskAgain: false)
             try await waitFor(seconds: 30) { !ws.isWorking && ws.destination.isReady }
             XCTAssertNil(ws.error)
             XCTAssertTrue(try XCTUnwrap(ws.transferResult, ws.error ?? ws.status).verified)
@@ -415,7 +415,7 @@ final class WhiskJobTests: XCTestCase {
                 XCTAssertTrue(fresh.outstandingJobs.contains(record))
                 XCTAssertEqual(fresh.outstandingJobs.map(\.id), [retry, record.id])
                 XCTAssertEqual(try FileID.read(pending + "/1"), slot)
-                fresh.dismissInterruption()
+                fresh.dismissSheet(id: try XCTUnwrap(fresh.interruption).id)
             }
             ws.inspectLastJob()
             try await waitFor { !ws.isWorking }
@@ -427,7 +427,7 @@ final class WhiskJobTests: XCTestCase {
             XCTAssertFalse(first.receipt.complete)
             ws.acknowledge(first, confirmed: false)
             XCTAssertEqual(ws.interruption?.id, first.id)
-            ws.dismissInterruption()
+            ws.dismissSheet(id: first.id)
             XCTAssertEqual(try FileID.read(pending + "/1"), slot)
             XCTAssertTrue(ws.outstandingJobs.contains(record))
 
@@ -440,7 +440,7 @@ final class WhiskJobTests: XCTestCase {
             ws.acknowledge(ambiguous, confirmed: true)
             XCTAssertEqual(ws.interruption?.id, ambiguous.id)
             XCTAssertEqual(try String(contentsOfFile: visible + "2", encoding: .utf8), "unrelated")
-            ws.dismissInterruption()
+            ws.dismissSheet(id: ambiguous.id)
             try fm.removeItem(atPath: visible + "2")
 
             ws.inspectLastJob()
@@ -466,7 +466,33 @@ final class WhiskJobTests: XCTestCase {
             let archived = try XCTUnwrap(ws.interruption, ws.error ?? ws.status)
             XCTAssertFalse(archived.canAcknowledge)
             XCTAssertFalse(archived.receipt.complete)
-            ws.dismissInterruption()
+            ws.dismissSheet(id: archived.id)
+        }
+    }
+
+    func testQuickSyncRequiresReviewBeforeOverwritingInEitherSSHDirection() async throws {
+        let (ws, defaults, _) = try await fixture()
+        defer { ws.stop() }
+        let local = ws.left.path + "/item", remote = ws.right.path + "/item"
+        try write(local, "local")
+        try write(remote, "remote")
+        ws.left.refresh()
+        ws.right.refresh()
+        try await waitFor { ws.canPreview }
+        for direction in SyncDirection.allCases {
+            ws.chooseDirection(direction)
+            ws.source.selectAll()
+            ws.syncNow()
+            try await waitFor { !ws.isWorking }
+            let review = try XCTUnwrap(ws.review, ws.error ?? ws.status)
+            XCTAssertEqual(review.firstPage.map(\.action), ["Replace"])
+            XCTAssertTrue(review.summary.requiresQuiet)
+            ws.apply(review)
+            XCTAssertEqual(ws.review?.id, review.id)
+            XCTAssertNil(defaults.dictionary(forKey: "lastWhiskJob"))
+            XCTAssertEqual(try String(contentsOfFile: local, encoding: .utf8), "local")
+            XCTAssertEqual(try String(contentsOfFile: remote, encoding: .utf8), "remote")
+            ws.dismissSheet(id: review.id)
         }
     }
 
@@ -479,7 +505,7 @@ final class WhiskJobTests: XCTestCase {
         try write(target + "/extra", "keep")
         for deleting in [false, true] {
             ws.preview()
-            ws.confirmFolder(try XCTUnwrap(ws.folderPrompt))
+            ws.confirm(try XCTUnwrap(ws.folderPrompt))
             try await waitFor { !ws.isWorking }
             let review = try XCTUnwrap(ws.review, ws.error ?? "")
             XCTAssertTrue(review.summary.requiresQuiet)

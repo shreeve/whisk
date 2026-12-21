@@ -173,7 +173,7 @@ struct SettingsSheet: View {
             card {
                 option("Use a verified Thunderbolt data connection",
                        "Whisk uses your SSH login for authentication and control. It can install a private helper in ~/.local/lib/pairsync on the other Mac.",
-                       $workspace.useWhisk, id: "useWhisk")
+                       $workspace.useThunderboltData, id: "useWhisk")
                 Hairline()
                 option("Keep source items selected after a successful sync",
                        "Checks normally clear after a successful transfer. Interrupted transfers always keep them.",
@@ -244,7 +244,7 @@ struct SettingsSheet: View {
                 shortcut("Filter preview", "", "⌘F")
                 shortcut("Cancel or dismiss", "", "Esc")
             }
-            Text("Option-click skips review for additions. Local changes to existing items require confirmation. SSH can overwrite matching files immediately.")
+            Text(SyncIntent.quickHint)
             Text("Shift-click or use ⇧↑ and ⇧↓ for a range. Hold ⌘ with Shift to add another range. ⌘A selects all visible items in the focused pane.")
         }
         .fixedSize(horizontal: false, vertical: true)

@@ -18,17 +18,20 @@ Read [AGENTS.md](AGENTS.md) for working rules, [README.md](README.md) for user-f
 
 | Task | Start in `Sources/` | Tests in `Tests/` |
 | --- | --- | --- |
-| Direction, prompts, and shortcuts | `SyncControls.swift`, `Sync.swift`, `Confirmations.swift`, `PairSyncApp.swift` | WorkspaceTests, ViewTests |
-| Navigation, selection, and focus | `FileBrowserViewModel.swift`, `FileList.swift`, `KeyboardFocus.swift` | ListingTests, ViewTests |
-| Requests, review, execution, and receipts | `WhiskJob.swift`, `WhiskReviewSheet.swift`, `Sync.swift`, `Recovery.swift` | WhiskJobTests, WorkspaceTests |
-| SSH login, routing, and browsing | `Remote.swift`, `SSHMaster.swift`, `Thunderbolt.swift`, `Command.swift` | RemoteTests, ThunderboltTests, WhiskJobTests |
+| Window, shortcuts, preferences, and updates | `PairSyncApp.swift`, `ContentView.swift`, `SettingsSheet.swift`, `Theme.swift` | WorkspaceTests, ViewTests |
+| Navigation, selection, and connections | `Browser.swift`, `FileBrowserPane.swift`, `FileList.swift`, `Remote.swift` | ListingTests, RemoteTests, ThunderboltTests |
+| Local listings, archive placement, Quick Look, and context-menu deletion | `Files.swift`, `FileActions.swift` | RecoveryTests, VolumeTests, WhiskBrowseTests, RemoteTests |
+| Review, consent, progress, and job history | `Workspace.swift`, `WhiskReviewSheet.swift`, `TransferBar.swift` | WorkspaceTests, ViewTests, ProgressTests |
+| Whisk requests, remote browsing, execution, and receipts | `WhiskJob.swift` | WhiskJobTests, WhiskPeerTests, WhiskBrowseTests |
+
+`WhiskJob.swift` is the only Swift source that imports `CWhisk`. Whisk owns recursive discovery, comparison, planning, writes, verification, and journal reconciliation. PairSync lists the current local folder for display, manages SSH login, collects consent, and presents engine results. The browser’s name index only chooses a button label and prompt.
 
 ## Follow a transfer
 
-1. The workspace binds each prompt to the pane revisions and selection. Whole-folder transfers require confirmation. Copy authorizes additions only. The optional Copy confirmation preference changes only on approval. Sparkle waits for the workspace lock before restarting the app.
+1. `WorkspaceSheet` binds one operation sheet at a time to a unique ID. Dismissing a stale sheet cannot cancel its successor. The workspace checks both pane revisions and the selected scope. Comparison, verification, data route, and deletion options invalidate pending transfer prompts and reviews. Whole-folder transfers require confirmation. Copy authorizes additions only. The optional Copy confirmation preference changes only on approval. Sparkle waits for the workspace lock before restarting the app.
 2. `WhiskRequest` passes literal paths, selection, options, and revisions through `CWhisk` to `whisk/src/ffi.rs`. `WhiskJob` retains the opaque handle on a serial worker queue. Cancellation can overlap a blocking call. Whisk owns the review, its spill storage, and the single-use approval. `whisk_action_page` seeks within one action. Offsets count matching rows before Swift applies localized path search. Approval covers every action across the immutable review. Never derive write instructions from displayed strings.
 3. Keep Quick Mode independent of post-transfer verification. Changes to comparison or deletion settings invalidate review. Require explicit no-writers consent for occupied mutations, the reviewed deletion count, and separate empty-source consent. A conflict blocks execution.
-4. For SSH, `SSHMaster` resolves the authenticated socket, checks owner and identity, and obtains the numeric server address from that connection. `Thunderbolt.swift` verifies a direct route before it is eligible for payloads. Control stays on SSH. A lost master requires reconnection. Compare the exact private protocol from the Rust library with the bundled helper before opening a remote job.
+4. In `Remote.swift`, `SSHMaster` resolves the authenticated socket, checks owner and identity, and obtains the numeric server address from that connection. `ThunderboltRoute` verifies a direct route before it is eligible for payloads. Control stays on SSH. A lost master requires reconnection. Compare the exact private protocol from the Rust library with the bundled helper before opening a remote job.
 5. The receiver owns private storage, the recovery lock, and the journal. `RecoveryStore.forDestination` selects local storage. `WhiskJob.prepareUploadStorage` asks the approved receiver to prepare `~/.pairsync-recovery` on its home volume or `.pairsync-recovery-<uid>` at a separate volume’s root. Save the path, approved ID, and destination before execution. `lookupStorage` resolves the peer location without creating it. Use the inspected receipt’s `pending` flag. Inspect on a lost acknowledgment. Never replay. Preserve selections on failure, refresh the destination after an execution attempt, and keep dated archives accessible in Finder.
 6. `lastWhiskJob` and `outstandingWhiskJobs` store job locations only. **Inspect Last Job** and **Inspect Unresolved Job** inspect on a fresh handle. The interruption sheet shows the receiver, job ID, recovery path, and totals. Only an explicit checkbox and button can acknowledge a pending job with zero uncertain entries. Rust retains the original `CopyOutcome`, SSH socket identity, and paths on that handle. The receiver reconciles again under lock and archives all private slots intact. A failed or lost acknowledgment requires fresh inspection. Neither automatic inspection nor dismissal releases the interlock.
 
@@ -62,6 +65,20 @@ PAIRSYNC_WORKSPACE_PROFILE=1 ./Scripts/test-remote.sh -c release --filter WhiskJ
 export PAIRSYNC_TEST_WHISK="$PWD/dist/PairSync.app/Contents/MacOS/whisk"
 PAIRSYNC_TEST_PEER=your-ssh-alias swift test --filter PeerTests.testRoundTrip
 ```
+
+### Directory round trips
+
+[DirectoryRoundTripTests.swift](Tests/DirectoryRoundTripTests.swift) runs the same 139-entry selection in both directions. Each leg checks Copy, a clean full comparison, Update with a same-size edit and restored timestamp, and Mirror with one reviewed deletion. It inspects each receipt and independently checks the receiver’s SHA-256 inventory, permissions, short sparse gaps by allocation, extended attribute, protected directory, literal symlink, empty directory, and excluded siblings. Each source includes a compressed file and a tracked document with Hidden and No Dump set. The separate-volume workspace test also compares exact hole boundaries.
+
+| Route | Test | Fixture |
+| --- | --- | --- |
+| Local folders | `testLocalDirectoryRoundTrip` | Two temporary folders and a fresh return folder |
+| Separate volume | `testSeparateVolumeDirectoryRoundTrip` | `./Scripts/test-volume.sh` mounts a disposable APFS image |
+| Physical external drive | `testPhysicalExternalDirectoryRoundTrip` | Explicit `PAIRSYNC_TEST_EXTERNAL_VOLUME` mount point on a dedicated expendable APFS drive |
+| SSH | `testSSHDirectoryRoundTrip` | Private loopback sshd or a trusted Mac, with Thunderbolt preference disabled |
+| Thunderbolt | `testThunderboltDirectoryRoundTrip` | Trusted Mac with a verified bridge and a matching pinned SSH address. The bridge’s transmitted and received byte counters must each cover the dense payload on the corresponding leg. |
+
+Run `./Scripts/test-remote.sh -c release --filter DirectoryRoundTrip` for local and loopback coverage. After building the app, run both physical routes with `PAIRSYNC_TEST_WHISK="$PWD/dist/PairSync.app/Contents/MacOS/whisk" PAIRSYNC_TEST_PEER=your-ssh-alias swift test -c release --filter 'PeerTests.test(SSH|Thunderbolt)DirectoryRoundTrip'`. The physical drive test creates a private UUID directory on the specified mount and keeps its recovery store inside that directory. Use only a dedicated test drive. An image run does not establish physical drive coverage.
 
 ## Test the packaged window
 

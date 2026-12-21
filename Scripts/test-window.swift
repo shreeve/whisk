@@ -466,6 +466,14 @@ struct Fixture {
                 try require(try ui.element("folder.from").help == to && ui.element("folder.to").help == from,
                             "The prompt swapped the reverse endpoints")
                 try ui.key(kVK_Escape, focus: "sync.preview")
+                for (modifiers, source, destination) in [(commandShift, from, to), (commandOption, to, from)] {
+                    try ui.key(kVK_ANSI_F, modifiers)
+                    _ = try ui.element("folder.title", containing: "Preview the entire folder")
+                    _ = try ui.element("folder.warning", containing: "Extra items stay")
+                    try require(try ui.element("folder.from").help == source && ui.element("folder.to").help == destination,
+                                "Unexpected endpoints for the directional preview shortcut")
+                    try ui.key(kVK_Escape, focus: "sync.preview")
+                }
                 try check(target, before)
             }
             try ui.measure("Preview action and guarded quick sync") {

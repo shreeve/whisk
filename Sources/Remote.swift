@@ -1,4 +1,3 @@
-import CWhisk
 import Foundation
 
 struct SSH: Equatable, Sendable {
@@ -142,56 +141,6 @@ struct RemoteHost: Equatable, Sendable {
         return String(output.dropLast())
     }
 
-    private func browsePeer(_ dir: String) async throws -> (String, String) {
-        guard dir.isAbsoluteFolder else { throw UserError("Choose a folder with an absolute path.") }
-        let peer = try WhiskRequest.Peer(self, helper: ssh.helper, push: false, thunderbolt: false)
-        try await peer.verifyHelper()
-        try master?.check()
-        let json = String(decoding: try JSONEncoder().encode(peer), as: UTF8.self)
-        return (json, master?.darwin == true ? whiskRoot(dir) : dir)
-    }
-
-    struct ListingRow: Decodable, Sendable {
-        let name: String
-        let directory: Bool
-        let size, seconds, nanos: Int64
-        let version: String?
-    }
-
-    func list(_ dir: String) async throws -> [FileItem] {
-        let (peer, path) = try await browsePeer(dir)
-        let rows: [ListingRow] = try await WhiskJob().run { whisk_list($0, peer, path) }
-        try master?.check()
-        return try Self.items(rows, in: dir)
-    }
-
-    static func items(_ rows: [ListingRow], in dir: String) throws -> [FileItem] {
-        var seen = Set<String>()
-        return try rows.map { row in
-            try Task.checkCancellation()
-            guard row.name.isItemName, row.size >= 0, (0..<1_000_000_000).contains(row.nanos),
-                  !row.directory || row.version == nil, seen.insert(row.name).inserted else {
-                throw UserError("Invalid or ambiguous remote listing. Refresh the folder.")
-            }
-            let modified = TimeInterval(row.seconds) + TimeInterval(row.nanos) / 1_000_000_000
-            return FileItem(path: dir.withSlash + row.name, name: row.name, isDirectory: row.directory,
-                            isHidden: row.name.hasPrefix("."), size: row.size,
-                            modified: Date(timeIntervalSince1970: modified), remoteVersion: row.version)
-        }.sorted(by: FileItem.displayOrder)
-    }
-
-    func preview(_ item: FileItem, version: String, in dir: String, output: String, allowLarge: Bool) async throws {
-        struct Receipt: Decodable, Sendable { let bytes: Int64 }
-        guard item.name.isItemName, item.size >= 0, version == item.remoteVersion, !version.utf8.contains(0),
-              output.isAbsoluteFolder else { throw UserError("Refresh the folder and select a file.") }
-        let (peer, path) = try await browsePeer(dir)
-        let receipt: Receipt = try await WhiskJob().run {
-            whisk_preview($0, peer, path, item.name, version, UInt64(item.size), allowLarge ? 1 : 0, whiskRoot(output))
-        }
-        try master?.check()
-        guard receipt.bytes == item.size else { throw UserError("Incomplete preview download.") }
-    }
-
     /// Compare both stamps and remove the item in a single SSH command, so
     /// a reconnect or a changed working directory can't redirect a deletion.
     func remove(_ item: String, in dir: String, matching versions: String) async throws {
@@ -209,5 +158,467 @@ struct RemoteHost: Equatable, Sendable {
         rm -rf -- \#(shellQuote("./" + item))
         """#
         _ = try await shell(script, input: ["./.", "./" + item].nulDelimited)
+    }
+}
+
+// MARK: - Pinned SSH connection
+
+/// Resolve OpenSSH's %C once at login. Even a stale connection must never
+/// open a new login or use a different route during approval or publication.
+struct SSHMaster: Equatable, Sendable {
+    let control: String
+    let identity: FileID
+    let address: String
+    let home: String
+    let darwin: Bool
+
+    private static let lost = UserError("The pinned SSH connection is unavailable. Reconnect and preview again.")
+
+    private static func run(_ script: String, control: String, host: String) async throws -> String {
+        let args = ["-F", "/dev/null", "-S", control, "-oControlMaster=no", "-oBatchMode=yes",
+                    "-oProxyCommand=/usr/bin/false", "--", host, "sh -c \(shellQuote(script))"]
+        return try await Command("/usr/bin/ssh", args).run().output()
+    }
+
+    static func pin(_ host: RemoteHost, home: String) async throws -> Self {
+        let config = try await Command("/usr/bin/ssh", host.ssh.options + ["-G", host.name]).run().output()
+        guard let dir = SSH.controlDirectory,
+              let option = config.split(separator: "\n").first(where: { $0.hasPrefix("controlpath ") }) else { throw lost }
+        let socket = String(option.dropFirst("controlpath ".count))
+        guard socket.hasPrefix(dir + "/"), String(socket.dropFirst(dir.utf8.count + 1)).isItemName,
+              !socket.contains("%"), let identity = try FileID.read(socket) else { throw lost }
+        if let bridge = host.ssh.thunderbolt, socket != dir + "/" + bridge.socket { throw lost }
+        let probe = try host.checkedDirectory(home) + "\n" + #"""
+        set -- $SSH_CONNECTION
+        [ "$#" = 4 ] || exit 1
+        printf '%s\0%s\0%s' "$3" "$HOME" "$(uname -s)"
+        """#
+        let fields = try await run(probe, control: socket, host: host.name).components(separatedBy: "\0")
+        guard fields.count == 3, fields[1].isAbsoluteFolder, numeric(fields[0]),
+              host.ssh.thunderbolt.map({ $0.peer == fields[0] }) ?? true else { throw lost }
+        let master = Self(control: socket, identity: identity, address: fields[0], home: fields[1], darwin: fields[2] == "Darwin")
+        try master.check()
+        return master
+    }
+
+    static func numeric(_ address: String) -> Bool {
+        var ipv4 = in_addr(), ipv6 = in6_addr()
+        if inet_pton(AF_INET, address, &ipv4) == 1 { return true }
+        let parts = address.split(separator: "%", omittingEmptySubsequences: false)
+        guard let ip = parts.first, inet_pton(AF_INET6, String(ip), &ipv6) == 1 else { return false }
+        if parts.count == 1 { return true }
+        return parts.count == 2 && (1..<Int(IF_NAMESIZE)).contains(parts[1].utf8.count) &&
+            parts[1].allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) } &&
+            withUnsafeBytes(of: ipv6) { $0[0] == 0xfe && $0[1] & 0xc0 == 0x80 }
+    }
+
+    func check() throws {
+        var info = stat()
+        guard let dir = SSH.controlDirectory, control.hasPrefix(dir + "/"),
+              lstat(control, &info) == 0, info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == getuid(),
+              FileID(device: info.st_dev, inode: info.st_ino) == identity else { throw Self.lost }
+    }
+
+}
+
+/// A route belongs to a single connection. Keep the original SSH name for
+/// config matching, host key verification, display and recovery receipts.
+struct ThunderboltRoute: Equatable, Sendable {
+    let local: String
+    let peer: String
+    let hostKey: String
+    let socket = "tb-" + UUID().uuidString
+
+    var options: [String] {
+        ["-o", "HostName=\(peer)", "-o", "HostKeyAlias=\(hostKey)",
+         "-o", "BindAddress=\(local)", "-o", "StrictHostKeyChecking=yes"]
+    }
+
+    struct Bridge: Equatable, Sendable {
+        let device: String
+        let address: String
+        private let ip: UInt32
+        private let mask: UInt32
+
+        init?(_ line: String) {
+            let fields = line.split(whereSeparator: \.isWhitespace).map(String.init)
+            guard fields.count == 3, fields[0].wholeMatch(of: /bridge[0-9]+/) != nil,
+                  let ip = Self.ipv4(fields[1]), ip >> 24 != 0, ip >> 24 != 127, ip >> 24 < 224,
+                  fields[2].hasPrefix("0x"), let mask = UInt32(fields[2].dropFirst(2), radix: 16),
+                  mask != 0, (~mask &+ 1) & ~mask == 0, ip & ~mask != ~mask else { return nil }
+            self.device = fields[0]
+            self.address = fields[1]
+            self.ip = ip
+            self.mask = mask
+        }
+
+        static func ipv4(_ address: String) -> UInt32? {
+            var value = in_addr()
+            guard !address.utf8.contains(0), inet_pton(AF_INET, address, &value) == 1 else { return nil }
+            return UInt32(bigEndian: value.s_addr)
+        }
+
+        func reaches(_ other: Bridge) -> Bool {
+            let difference = ip ^ other.ip
+            return difference != 0 && difference & (mask | other.mask) == 0
+        }
+    }
+
+    // Ask each Mac for the actual hardware port. A bridge number or a
+    // 169.254 address alone can also belong to unrelated network adapters.
+    static let discovery = #"""
+    export LC_ALL=C
+    device=$(/usr/sbin/networksetup -listallhardwareports 2>/dev/null | /usr/bin/awk '
+        $0 == "Hardware Port: Thunderbolt Bridge" { getline; if ($1 == "Device:") print $2; exit }
+    ')
+    [ -n "$device" ] || exit 1
+    /sbin/ifconfig "$device" 2>/dev/null | /usr/bin/awk -v name="$device" '
+        $1 == "inet" && $3 == "netmask" && !ip { ip=$2; mask=$4 }
+        $1 == "status:" && $2 == "active" { active=1 }
+        END { if (active && ip) print name, ip, mask; else exit 1 }
+    '
+    """#
+
+    /// Respect deliberate SSH routing. Derive the lookup name from OpenSSH's
+    /// effective configuration, including aliases that have a HostName entry.
+    static func lookupName(config: String) -> String? {
+        var values: [String: String] = [:]
+        for line in config.split(separator: "\n") {
+            let parts = line.split(separator: " ", maxSplits: 1)
+            if parts.count == 2 { values[String(parts[0])] = String(parts[1]) }
+        }
+        guard values["port"] == "22", ["any", "inet"].contains(values["addressfamily"]),
+              values["canonicalizehostname"] == "false",
+              ["proxyjump", "proxycommand", "bindaddress", "bindinterface", "remotecommand"].allSatisfy({ values[$0] == nil }),
+              let key = values["hostkeyalias"] ?? values["hostname"],
+              key.wholeMatch(of: /[a-zA-Z0-9._-]+/) != nil else { return nil }
+        return key
+    }
+
+    func confirms(_ answer: String, session: String, account: String, home: String) -> Bool {
+        let fields = answer.components(separatedBy: "\0")
+        guard fields.count == 4, fields[0] == session, fields[1] == account,
+              fields[2].utf8.elementsEqual(home.utf8) else { return false }
+        let endpoints = fields[3].split(separator: " ")
+        return endpoints.count == 4 && endpoints[0] == local && endpoints[2] == peer && endpoints[3] == "22"
+    }
+}
+
+extension RemoteHost {
+    /// The original, authenticated connection stays available until the new
+    /// route has passed every check. A slow or absent bridge is optional.
+    func preferredSSH(session: String, home: String) async throws -> SSH? {
+        guard !isThisMac, UUID(uuidString: session) != nil,
+              let host = name.split(separator: "@").last,
+              ThunderboltRoute.Bridge.ipv4(String(host)) == nil else { return nil }
+        do {
+            return try await withThrowingTaskGroup(of: SSH?.self) { group in
+                group.addTask { try await self.probeBridge(session: session, home: home) }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(4))
+                    return nil
+                }
+                defer { group.cancelAll() }
+                return try await group.next() ?? nil
+            }
+        } catch {
+            try Task.checkCancellation()
+            return nil
+        }
+    }
+
+    private func probeBridge(session: String, home: String) async throws -> SSH? {
+        let discover = ThunderboltRoute.discovery
+        let local = try await Command("/bin/sh", ["-c", discover]).run().output()
+        guard let bridge = ThunderboltRoute.Bridge(local) else { return nil }
+        let config = try await Command("/usr/bin/ssh", ssh.options + ["-G", name]).run().output()
+        guard let key = ThunderboltRoute.lookupName(config: config) else { return nil }
+
+        let metadata = try await shell(#"printf '%s\0' "$(/usr/bin/id -un)""# + "\n" + discover)
+            .components(separatedBy: "\0")
+        guard metadata.count == 2, !metadata[0].isEmpty,
+              let remote = ThunderboltRoute.Bridge(metadata[1]), bridge.reaches(remote) else { return nil }
+        // Ask about the interface we bind to. An unscoped lookup may select
+        // Wi-Fi when several interfaces have the same link-local subnet.
+        let route = try await Command("/sbin/route", ["-n", "get", "-ifscope", bridge.device, remote.address]).run().output()
+        guard route.split(separator: "\n").contains(where: {
+            $0.split(whereSeparator: \.isWhitespace).map(String.init) == ["interface:", bridge.device]
+        }) else { return nil }
+
+        // A fresh control socket prevents reuse of a master authenticated to
+        // another alias. Verify the return route and actual socket endpoints.
+        let candidate = ThunderboltRoute(local: bridge.address, peer: remote.address, hostKey: key)
+        var direct = ssh
+        direct.thunderbolt = candidate
+        let verify = #"""
+        device=$(/sbin/route -n get -ifscope \#(remote.device) \#(bridge.address) | /usr/bin/awk '$1 == "interface:" { print $2 }')
+        [ "$device" = "\#(remote.device)" ] || exit 1
+        printf '%s\0%s\0%s\0%s' "$(/usr/sbin/sysctl -n kern.bootsessionuuid)" "$(/usr/bin/id -un)" "$PWD" "$SSH_CONNECTION"
+        """#
+        let answer = try await Command("/usr/bin/ssh", direct.options + [name, "sh -c \(shellQuote(verify))"]).run().output()
+        return candidate.confirms(answer, session: session, account: metadata[0], home: home) ? direct : nil
+    }
+}
+
+// MARK: - Command execution and connection errors
+
+struct UserError: LocalizedError {
+    let errorDescription: String?
+    init(_ message: String) { errorDescription = message }
+}
+
+struct ToolResult: Sendable {
+    let status: Int32
+    let out: String
+    let err: String
+
+    var failure: String {
+        err.split(whereSeparator: \.isNewline)
+            .first { !$0.hasPrefix("Warning:") && $0 != "Connection closed" }
+            .map(String.init) ?? "Exit status \(status)"
+    }
+
+    func output() throws -> String {
+        guard status == 0 else { throw UserError(failure) }
+        return out
+    }
+}
+
+/// Run SSH control commands and helper checks off the main actor.
+/// Data supplied on stdin is never interpreted by a shell or added to argv.
+struct Command: Sendable {
+    let executable: String
+    let arguments: [String]
+    let input: Data?
+
+    init(_ executable: String, _ arguments: [String], input: Data? = nil) {
+        self.executable = executable
+        self.arguments = arguments
+        self.input = input
+    }
+
+    func run() async throws -> ToolResult {
+        try Task.checkCancellation()
+        // Foundation raises an Objective-C exception for oversized argument lists.
+        guard arguments.count < 4096, !arguments.contains(where: { $0.utf8.contains(0) }) else {
+            throw UserError("Invalid arguments for \(executable).")
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        // Finder doesn't provide a locale. Set it on the child only.
+        var environment = ProcessInfo.processInfo.environment
+        environment["LC_ALL"] = "en_US.UTF-8"
+        process.environment = environment
+        let out = Pipe(), err = Pipe()
+        process.standardInput = try input.map(Self.inputFile) ?? FileHandle.nullDevice
+        process.standardOutput = out
+        process.standardError = err
+
+        // Install the handler before launch so even an immediate exit is captured.
+        // Foundation's waitUntilExit can stall on a background thread's run loop.
+        let (statuses, exit) = AsyncStream<Int32>.makeStream()
+        process.terminationHandler = {
+            exit.yield($0.terminationStatus)
+            exit.finish()
+        }
+        try Task.checkCancellation()
+        try process.run()
+        let child = Child(process)
+        // The reaper must survive cancellation of the caller.
+        let status = Task { await statuses.first { _ in true } ?? -1 }
+        // Register after launch. If cancellation raced with run(), Swift immediately
+        // invokes the handler. Always reap the child and drain both pipes before return.
+        return try await withTaskCancellationHandler {
+            async let stdout = Self.drain(out)
+            async let stderr = Self.drain(err)
+            let result = await ToolResult(status: status.value, out: stdout, err: stderr)
+            try Task.checkCancellation()
+            return result
+        } onCancel: {
+            child.cancel()
+        }
+    }
+
+    /// A helper can outlive its parent while holding our pipe open. Only signal
+    /// a process group when the launched child was its leader. Never signal the
+    /// app's process group or a new process that has acquired the old PID.
+    private final class Child: Sendable {
+        let process: Process
+        let group: pid_t?
+
+        init(_ process: Process) {
+            self.process = process
+            let pid = process.processIdentifier
+            group = pid > 1 && getpgid(pid) == pid ? pid : nil
+        }
+
+        func cancel() {
+            signal(SIGTERM)
+            // Normal exits disarm escalation when the pipes are drained.
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) { [weak self] in
+                self?.signal(SIGKILL)
+            }
+        }
+
+        private func signal(_ value: Int32) {
+            if let group {
+                let current = getpgid(group)
+                if (current == group && process.isRunning) || (current < 0 && errno == ESRCH) {
+                    killpg(group, value)
+                    return
+                }
+            }
+            let pid = process.processIdentifier
+            if pid > 1, process.isRunning { kill(pid, value) }
+        }
+    }
+
+    private static func inputFile(_ bytes: Data) throws -> FileHandle {
+        var path = Array((NSTemporaryDirectory() + "/pairsync.XXXXXX").utf8CString)
+        let fd = mkstemp(&path)
+        guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        guard unlink(path) == 0 else {
+            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+        }
+        try file.write(contentsOf: bytes)
+        try file.seek(toOffset: 0)
+        return file
+    }
+
+    /// Drain both pipes concurrently off Swift's cooperative pool. Decode only
+    /// after EOF so a read boundary cannot split a multibyte character.
+    private static func drain(_ pipe: Pipe) async -> String {
+        await withCheckedContinuation { done in
+            DispatchQueue.global(qos: .utility).async {
+                let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
+                done.resume(returning: String(decoding: bytes, as: UTF8.self))
+            }
+        }
+    }
+}
+
+func shellQuote(_ word: String) -> String {
+    "'" + word.replacingOccurrences(of: "'", with: #"'\''"#) + "'"
+}
+
+extension Sequence where Element == String {
+    var nulDelimited: Data {
+        reduce(into: Data()) { data, name in
+            data.append(contentsOf: name.utf8)
+            data.append(0)
+        }
+    }
+}
+
+/// Explain transport failures separately from remote command or filesystem errors.
+/// Keep SSH's actual diagnostic available without putting a multiline banner in the pane.
+struct SSHConnectionIssue: LocalizedError, Equatable, Sendable {
+    enum Reason: Sendable {
+        case address, name, unknownKey, changedKey, login, refused, unreachable, disconnected, other
+    }
+
+    let reason: Reason
+    let host: String
+    let detail: String
+
+    init(reason: Reason, host: String = "", detail: String = "") {
+        self.reason = reason
+        self.host = host
+        self.detail = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    init?(host: String, diagnostic: String) {
+        let text = diagnostic.lowercased()
+        let reason: Reason
+        // A changed identity also ends with "Host key verification failed".
+        if text.contains("remote host identification has changed") || (text.contains("offending ") && text.contains("host key"))
+            || text.contains("revoked host key") || text.contains("possible dns spoofing") {
+            reason = .changedKey
+        } else if text.contains("could not resolve hostname") || text.contains("name or service not known")
+                    || text.contains("nodename nor servname provided") {
+            reason = .name
+        } else if text.contains("host key verification failed") || text.contains("host key is known for") {
+            reason = .unknownKey
+        } else if text.contains(/permission denied \([a-z]/) || text.contains("too many authentication failures")
+                    || text.contains("no supported authentication methods") {
+            reason = .login
+        } else if text.contains("connection refused") {
+            reason = .refused
+        } else if text.contains("timed out") || text.contains("no route to host") || text.contains("network is unreachable") {
+            reason = .unreachable
+        } else if text.contains("connection reset by") || text.contains("connection closed by")
+                    || text.contains("broken pipe") {
+            reason = .disconnected
+        } else {
+            return nil
+        }
+        self.init(reason: reason, host: host, detail: diagnostic)
+    }
+
+    /// Retry only a lookup of the host the user entered. An SSH alias can
+    /// point to another hostname, and a jump host can fail its own lookup.
+    var localRetryName: String? {
+        guard reason == .name, let label = host.split(separator: "@").last,
+              label.utf8.count <= 63, label.lowercased() != "localhost",
+              !label.allSatisfy(\.isNumber),
+              label.wholeMatch(of: /[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/) != nil,
+              !detail.contains(where: \.isNewline),
+              detail.lowercased().hasPrefix("ssh: could not resolve hostname \(label.lowercased()):") else {
+            return nil
+        }
+        return host + ".local"
+    }
+
+    var title: String {
+        switch reason {
+        case .address: "Check the SSH address"
+        case .name: "Can’t find \(host)"
+        case .unknownKey: "Verify the identity of \(host)"
+        case .changedKey: "The identity of \(host) may have changed"
+        case .login: "SSH login failed for \(host)"
+        case .refused: "\(host) refused the connection"
+        case .unreachable: "Can’t reach \(host)"
+        case .disconnected: "Lost the connection to \(host)"
+        case .other: "Couldn’t connect to \(host)"
+        }
+    }
+
+    var guidance: String {
+        switch reason {
+        case .address:
+            "Enter a hostname, user@host or SSH alias. Put custom ports in your SSH configuration."
+        case .name:
+            "Check the spelling and network. On the other Mac, find the local hostname in System Settings → General → Sharing."
+        case .unknownKey:
+            "Run ssh \(host) in Terminal. Verify the fingerprint with the host owner before trusting it, then retry."
+        case .changedKey:
+            "Stop and verify the new fingerprint with the host owner. A different computer may be answering."
+        case .login:
+            "Check the username and authorized SSH key. PairSync needs a login that works without a password prompt."
+        case .refused:
+            "On the other Mac, check System Settings → General → Sharing → Remote Login. Check the SSH port too."
+        case .unreachable:
+            "Make sure the other computer is awake and reachable on your network or VPN."
+        case .disconnected:
+            "Check the network and retry. If a transfer was running, review the destination before syncing again."
+        case .other:
+            "Check the SSH details and try the same host in Terminal."
+        }
+    }
+
+    var errorDescription: String? { "\(title). \(guidance)" }
+}
+
+extension ToolResult {
+    func sshOutput(for host: String, connecting: Bool = false) throws -> String {
+        if status != 0 {
+            if let issue = SSHConnectionIssue(host: host, diagnostic: err) { throw issue }
+            if connecting {
+                throw SSHConnectionIssue(reason: .other, host: host, detail: err.isEmpty ? failure : err)
+            }
+        }
+        return try output()
     }
 }

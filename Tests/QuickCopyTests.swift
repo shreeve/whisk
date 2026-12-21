@@ -162,7 +162,7 @@ final class QuickCopyTests: XCTestCase {
         let workspace = Workspace(leftPath: local, rightPath: back, defaults: try XCTUnwrap(UserDefaults(suiteName: key)),
                                   recovery: RecoveryStore(root: URL(fileURLWithPath: base + "/history")), whiskExecutable: binary)
         defer { workspace.stop() }
-        workspace.useWhisk = true
+        workspace.useThunderboltData = true
         try await waitFor { workspace.canPreview }
         workspace.right.hostInput = name
         workspace.right.connect(ssh: SSH(config: env["PAIRSYNC_TEST_SSH_CONFIG"], helper: binary))
@@ -183,7 +183,7 @@ final class QuickCopyTests: XCTestCase {
         let prompt = try XCTUnwrap(workspace.copyPrompt)
         XCTAssertEqual(Set(prompt.items.map(\.name)), ["Code", "file"])
         XCTAssertFalse(workspace.isWorking)
-        workspace.confirmCopy(prompt, dontAskAgain: true)
+        workspace.confirm(prompt, dontAskAgain: true)
         try await waitFor { !workspace.isWorking && workspace.right.isReady }
         XCTAssertNil(workspace.error)
         XCTAssertTrue(try XCTUnwrap(workspace.transferResult).detail.hasPrefix("Whisk  ·"))
@@ -198,7 +198,7 @@ final class QuickCopyTests: XCTestCase {
         try await waitFor { !workspace.isWorking }
         XCTAssertEqual(workspace.review?.summary.changes, 0)
         XCTAssertEqual(workspace.review?.summary.conflicts, 0)
-        workspace.dismissReview()
+        workspace.dismissSheet(id: try XCTUnwrap(workspace.review).id)
         workspace.chooseDirection(.rightToLeft)
         workspace.left.open(back)
         try await waitFor { workspace.canPreview }

@@ -11,7 +11,9 @@ final class SyncPlanTests: XCTestCase {
         XCTAssertEqual(request.mode, "mirror")
         XCTAssertTrue(request.quick)
         XCTAssertFalse(request.verify)
-        if case .selected = request.scope { XCTFail("Lost whole-folder scope") }
+        XCTAssertEqual(request.scope, .folder)
+        let encoded = try JSONSerialization.jsonObject(with: Data(request.json.utf8)) as? [String: Any]
+        XCTAssertEqual(encoded?["scope"] as? String, "all")
         XCTAssertThrowsError(try WhiskRequest(folder, intent: .copy, verify: true, left: UUID(), right: UUID()))
         let names = ["x", "y z", "new\nline", "#123", "a*?", "a\\#012"]
         let selection = try SyncPlan(from: .init(dir: "/src"), to: .init(dir: "/dst"), mode: .update,
