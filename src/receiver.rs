@@ -1,5 +1,5 @@
 //! Streaming decoder for the single-root tar/PAX stream emitted by the sender.
-use crate::{plan::Filters, stage::Ledger, ROOT};
+use crate::{plan::Filters, ROOT};
 use filetime::FileTime;
 use std::fs::{self, File, Permissions};
 use std::io::{self, Read, Write};
@@ -7,7 +7,6 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::sync::Arc;
 use std::thread;
 
 fn invalid(msg: &str) -> io::Error {
@@ -78,125 +77,38 @@ pub(crate) struct Prepared {
     pub skipped: Vec<crate::Skipped>,
     pub entries: u64,
     pub bytes: u64,
-    ledger: Option<Arc<Ledger>>,
-    directories: Vec<(PathBuf, Attributes, usize)>,
-    hard_links: Vec<(PathBuf, PathBuf, usize)>,
-    symlinks: Vec<(PathBuf, PathBuf, FileTime, usize)>,
+    directories: Vec<(PathBuf, Attributes)>,
+    hard_links: Vec<(PathBuf, PathBuf)>,
+    symlinks: Vec<(PathBuf, PathBuf, FileTime)>,
 }
 
 impl Prepared {
     // No symlinks may exist while resolving hard link sources. All writers
     // must finish first, including those holding the initial copy of an inode.
     fn link_files(&mut self) -> io::Result<()> {
-        let mut originals = std::collections::HashMap::<&Path, crate::stage::Linked>::new();
-        for (path, first, _) in &self.hard_links {
-            let meta = fs::symlink_metadata(first)?;
-            if !meta.is_file() {
+        for (path, first) in self.hard_links.drain(..) {
+            if !fs::symlink_metadata(&first)?.is_file() {
                 return Err(invalid("invalid hard link"));
-            }
-            if let Some(ledger) = &self.ledger {
-                use std::collections::hash_map::Entry;
-                match originals.entry(first.as_path()) {
-                    Entry::Vacant(v) => {
-                        v.insert(ledger.before_link(first, meta)?);
-                    }
-                    Entry::Occupied(mut v) => v.get_mut().links += 1,
-                }
             }
             fs::hard_link(first, path)?;
         }
-        if let Some(ledger) = &self.ledger {
-            ledger.relink(originals)?;
-            for (path, _, index) in &self.hard_links {
-                ledger.put(*index, path, &fs::symlink_metadata(path)?)?;
-            }
-        }
-        self.hard_links.clear();
-        for (path, target, time, index) in self.symlinks.drain(..) {
+        for (path, target, time) in self.symlinks.drain(..) {
             symlink(target, &path)?;
             filetime::set_symlink_file_times(&path, time, time)?;
-            if let Some(ledger) = &self.ledger {
-                ledger.put(index, &path, &fs::symlink_metadata(&path)?)?;
-            }
         }
         Ok(())
     }
 
     // Children and links change their parent timestamps. Finalize deepest first.
     pub fn finish_directories(&self) -> io::Result<()> {
-        let Some(ledger) = &self.ledger else {
-            for (path, attrs, _) in self.directories.iter().rev() {
-                attrs.apply(path)?;
-            }
-            return Ok(());
-        };
-        let root = ledger.open_root()?;
-        let apply = |i: usize| -> io::Result<()> {
-            let (path, attrs, index) = &self.directories[i];
-            let dir = ledger.open_folder(&root, path).map_err(|e| at(path, e))?;
-            filetime::set_file_handle_times(&dir, None, Some(attrs.modified))
-                .map_err(|e| at(path, e))?;
-            dir.set_permissions(Permissions::from_mode(attrs.mode))
-                .map_err(|e| at(path, e))?;
-            ledger.put(*index, path, &dir.metadata()?)
-        };
-        // A restrictive chmod must wait for every child. Files at the same
-        // depth have no ordering dependency. Keep receipt slots in wire order.
-        let mut levels = Vec::<Vec<usize>>::new();
-        for (i, (path, _, _)) in self.directories.iter().enumerate() {
-            let depth = path.components().count();
-            if depth >= levels.len() {
-                levels.resize_with(depth + 1, Vec::new);
-            }
-            levels[depth].push(i);
-        }
-        let workers = crate::stage::threads();
-        for level in levels.iter().rev() {
-            crate::check_cancelled()?;
-            if level.len() < 256 || workers == 1 {
-                for &i in level {
-                    apply(i)?;
-                }
-                continue;
-            }
-            thread::scope(|scope| -> io::Result<()> {
-                let mut jobs = Vec::new();
-                for chunk in level.chunks(level.len().div_ceil(workers)) {
-                    jobs.push(thread::Builder::new().spawn_scoped(
-                        scope,
-                        move || -> io::Result<()> {
-                            for &i in chunk {
-                                apply(i)?;
-                            }
-                            Ok(())
-                        },
-                    )?);
-                }
-                for job in jobs {
-                    job.join()
-                        .map_err(|_| io::Error::other("folder writer panicked"))??;
-                }
-                Ok(())
-            })?;
+        for (path, attrs) in self.directories.iter().rev() {
+            attrs.apply(path)?;
         }
         Ok(())
     }
 
-    pub fn stage_seal(&self, batch: &Path) -> io::Result<Option<String>> {
-        self.ledger
-            .as_ref()
-            .map(|ledger| {
-                ledger.finish(
-                    batch,
-                    self.entries - self.skipped.len() as u64,
-                    self.directories.iter().map(|d| d.0.as_path()),
-                )
-            })
-            .transpose()
-    }
-
     pub fn allow_cleanup(&self) {
-        for (path, _, _) in &self.directories {
+        for (path, _) in &self.directories {
             let _ = fs::set_permissions(path, Permissions::from_mode(0o700));
         }
     }
@@ -205,8 +117,6 @@ impl Prepared {
 const SMALL_FILE: u64 = 128 * 1024;
 
 struct Job {
-    index: usize,
-    ledger: Option<Arc<Ledger>>,
     path: PathBuf,
     attrs: Attributes,
     data: Vec<u8>,
@@ -231,9 +141,6 @@ impl Job {
         let mut file = create(&self.path).map_err(|e| at(&self.path, e))?;
         file.write_all(&self.data).map_err(|e| at(&self.path, e))?;
         finish(&mut file, &self.attrs).map_err(|e| at(&self.path, e))?;
-        if let Some(ledger) = self.ledger {
-            ledger.put(self.index, &self.path, &file.metadata()?)?;
-        }
         written.fetch_add(self.data.len() as u64, Relaxed);
         Ok(())
     }
@@ -329,10 +236,7 @@ fn decode(
     filters: &Filters,
     mut report: impl FnMut(),
 ) -> io::Result<Prepared> {
-    let mut result = Prepared {
-        ledger: filters.stage_receipt.then(|| Arc::new(Ledger::new(stage))),
-        ..Prepared::default()
-    };
+    let mut result = Prepared::default();
     let mut archive = tar::Archive::new(input);
     let mut roots = 0;
 
@@ -387,23 +291,16 @@ fn decode(
                 report();
             }
         }
-        let index = result.entries as usize - result.skipped.len();
         let attrs = Attributes::read(&mut entry)?;
         if kind.is_dir() {
             fs::create_dir(&path).map_err(|e| at(&name, e))?;
-            result.directories.push((path, attrs, index));
+            result.directories.push((path, attrs));
         } else if kind.is_file() {
             let size = entry.size();
             if pool.limit > 1 && size <= SMALL_FILE && name != Path::new(ROOT) {
                 let mut data = vec![0; size as usize];
                 entry.read_exact(&mut data)?;
-                pool.submit(Job {
-                    path,
-                    attrs,
-                    data,
-                    index,
-                    ledger: result.ledger.clone(),
-                })?;
+                pool.submit(Job { path, attrs, data })?;
                 report();
             } else {
                 let mut file = create(&path).map_err(|e| at(&name, e))?;
@@ -418,9 +315,6 @@ fn decode(
                     left -= n as u64;
                 }
                 finish(&mut file, &attrs).map_err(|e| at(&name, e))?;
-                if let Some(ledger) = &result.ledger {
-                    ledger.put(index, &path, &file.metadata()?)?;
-                }
             }
             result.bytes += size;
         } else if kind.is_hard_link() || kind.is_symlink() {
@@ -430,13 +324,13 @@ fn decode(
                 .into_owned();
             if kind.is_hard_link() {
                 let first = stage.join(member(&target)?);
-                result.hard_links.push((path, first, index));
+                result.hard_links.push((path, first));
             } else {
                 // No symlinks exist while writing files or resolving hard links.
                 if !path.parent().is_some_and(Path::is_dir) {
                     return Err(invalid("missing symlink parent"));
                 }
-                result.symlinks.push((path, target, attrs.modified, index));
+                result.symlinks.push((path, target, attrs.modified));
             }
         } else {
             return Err(invalid("unsupported archive entry"));
@@ -464,6 +358,71 @@ fn decode(
 mod tests {
     use super::*;
     use crate::sender::{Encoder, Source};
+
+    #[test]
+    fn nested_stream_order_and_link_counts_survive_parallel_copy() -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let src = tempfile::tempdir()?;
+        let tree = src.path();
+        for i in (0..300).rev() {
+            let dir = tree.join(format!("d{i:03}"));
+            fs::create_dir_all(dir.join("deep/empty"))?;
+            fs::write(dir.join("leaf"), b"data")?;
+        }
+        for alias in ["d101/alias", "d299/alias"] {
+            fs::hard_link(tree.join("d000/leaf"), tree.join(alias))?;
+        }
+        symlink("../missing//target", tree.join("d005/link"))?;
+        fs::write(tree.join("d009/é\n"), vec![7; 150_000])?;
+        let input = Source {
+            disk: tree,
+            member: Path::new(ROOT),
+            staging_name: None,
+            filters: None,
+        };
+        let mut serial = Vec::new();
+        Encoder {
+            jobs: 1,
+            batch: 1,
+            nanos: true,
+        }
+        .send(&input, &mut serial)?;
+        let mut bytes = Vec::new();
+        let sent = crate::ENCODER.send(&input, &mut bytes)?;
+        assert!(
+            bytes == serial,
+            "parallel archive differs from serial stream"
+        );
+        let names = tar::Archive::new(bytes.as_slice())
+            .entries()?
+            .map(|item| Ok(item?.path()?.into_owned()))
+            .collect::<io::Result<Vec<_>>>()?;
+        assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(sent.entries, 1 + 300 * 4 + 4);
+        assert_eq!(sent.entries as usize, names.len());
+        for writers in [1, 4, 8] {
+            let stage = tempfile::tempdir()?;
+            let result = receive(
+                bytes.as_slice(),
+                stage.path(),
+                writers,
+                &Filters::default(),
+                |_| {},
+            )?;
+            result.finish_directories()?;
+            assert_eq!(result.entries, sent.entries);
+            assert_eq!(result.bytes, 300 * 4 + 150_000);
+            let copy = stage.path().join(ROOT);
+            super::bench::verify(tree, &copy)?;
+            let first = copy.join("d000/leaf").metadata()?;
+            assert_eq!(first.nlink(), 3);
+            for alias in ["d101/alias", "d299/alias"] {
+                assert_eq!(copy.join(alias).metadata()?.ino(), first.ino());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn failed_worker_returns_the_filesystem_error_and_joins_all_writers() {

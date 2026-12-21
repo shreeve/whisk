@@ -43,7 +43,6 @@ fn run(structured: &mut bool) -> io::Result<()> {
     }
     let mut filters = Filters::default();
     let mut control = None;
-    let mut stage_receipt = false;
     let mut quiet = false;
     let mut verbose = false;
     let mut options = true;
@@ -69,10 +68,6 @@ fn run(structured: &mut bool) -> io::Result<()> {
                     continue;
                 }
                 // PairSync can pin a reviewed file and an authenticated SSH master.
-                Some("--stage-receipt") => {
-                    stage_receipt = true;
-                    continue;
-                }
                 Some("--ssh-control") => {
                     control = Some(std::path::PathBuf::from(
                         args.next()
@@ -132,12 +127,6 @@ fn run(structured: &mut bool) -> io::Result<()> {
     let dst = operands.pop().unwrap();
     let mut plan = Plan::from_sources(operands, dst, filters)?;
     plan.ssh_control = control;
-    if stage_receipt {
-        if !*structured {
-            return Err(io::Error::other("stage receipt requires JSON output"));
-        }
-        plan.request_stage_receipt()?;
-    }
     if verbose {
         eprintln!(
             "whisk: {:?}  {:?} -> {:?}",
@@ -213,13 +202,14 @@ fn run(structured: &mut bool) -> io::Result<()> {
         for item in &report.skipped {
             emit(json!({"event":"skipped","path":item.path.to_string_lossy(),"kind":item.kind}));
         }
-        let mut complete = json!({"event":"complete","entries":report.entries,"bytes":report.bytes,
-            "archive_bytes":report.stream_bytes,"target":report.target.to_string_lossy(),
-            "elapsed_ms":start.elapsed().as_millis()});
-        if let Some(seal) = report.stage_seal {
-            complete["stage_seal"] = json!(seal);
-        }
-        emit(complete);
+        emit(json!({
+            "event": "complete",
+            "entries": report.entries,
+            "bytes": report.bytes,
+            "archive_bytes": report.stream_bytes,
+            "target": report.target.to_string_lossy(),
+            "elapsed_ms": start.elapsed().as_millis()
+        }));
         return Ok(());
     }
     for item in &report.skipped {
@@ -245,8 +235,13 @@ fn run(structured: &mut bool) -> io::Result<()> {
             .map(|h| format!("{h}:"))
             .unwrap_or_default();
         let elapsed = start.elapsed().as_secs_f64().max(1e-9);
+        let skipped = if report.skipped.is_empty() {
+            String::new()
+        } else {
+            format!(", {} skipped", report.skipped.len())
+        };
         eprintln!(
-            "whisk: {} entries, {} bytes in {:.3}s ({:.1} MB/s) -> {host}{:?}",
+            "whisk: {} entries{skipped}, {} bytes in {:.3}s ({:.1} MB/s) -> {host}{:?}",
             report.entries,
             report.bytes,
             elapsed,

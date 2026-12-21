@@ -131,11 +131,20 @@ pub struct Login {
 }
 
 impl Login {
-    pub fn open(
+    pub fn open(host: &str, multi: bool, control: Option<&Path>) -> io::Result<(Self, Session)> {
+        let client = if control.is_some() {
+            concat!("pairsync/", env!("CARGO_PKG_VERSION"))
+        } else {
+            "standalone"
+        };
+        Self::start(host, multi, control, client)
+    }
+
+    pub(super) fn start(
         host: &str,
         multi: bool,
         control: Option<&Path>,
-        receipt: bool,
+        client: &'static str,
     ) -> io::Result<(Self, Session)> {
         use std::io::IsTerminal;
         // Keep both Unix socket paths under the macOS length limit.
@@ -154,19 +163,17 @@ impl Login {
         } else if let Some(tmp) = &dir {
             cmd.args(["-M", "-S"]).arg(tmp.path().join("master"));
         }
-        if !io::stdin().is_terminal() {
+        if client == engine::PROTOCOL {
+            cmd.args(["-oStrictHostKeyChecking=yes", "-oBatchMode=yes"]);
+            if control.is_none() {
+                cmd.args(["-oControlMaster=no", "-S", "none"]);
+            }
+        } else if !io::stdin().is_terminal() {
             cmd.arg("-oBatchMode=yes");
         }
         let script = include_str!("bootstrap.sh").replace('\'', "'\\''");
         // PairSync pins a verified master and always uses direct transport.
         // Give each bundled CLI its own peer, independent of standalone updates.
-        let client = if receipt {
-            crate::stage::PEER
-        } else if control.is_some() {
-            concat!("pairsync/", env!("CARGO_PKG_VERSION"))
-        } else {
-            "standalone"
-        };
         let command = format!("exec /bin/sh -c '{script}' whisk '{client}'");
         let session = Session::start(cmd.args(["--", host, &command]))?;
         Ok((

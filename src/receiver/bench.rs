@@ -38,7 +38,7 @@ fn fixture(src: &Path, kind: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn verify(src: &Path, dst: &Path) -> io::Result<()> {
+pub(super) fn verify(src: &Path, dst: &Path) -> io::Result<()> {
     let a = fs::symlink_metadata(src)?;
     let b = fs::symlink_metadata(dst)?;
     assert_eq!(a.mode(), b.mode(), "{src:?}");

@@ -1,11 +1,15 @@
 [package]
 name = "whisk"
-version = "0.3.0"
+default-run = "whisk"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.74"
 description = "Parallel tar generation and buffered streaming for fast directory transfers"
 repository = "https://github.com/shreeve/whisk"
 publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 libc = "0.2"
@@ -19,3 +23,4 @@ rcgen = { version = "0.13", default-features = false, features = ["crypto", "aws
 socket2 = { version = "0.6.5", features = ["all"] }
 serde_json = "1"
 signal-hook = { version = "0.3", default-features = false }
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }

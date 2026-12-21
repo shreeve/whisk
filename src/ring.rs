@@ -64,32 +64,48 @@ pub struct Reader {
 }
 
 pub fn pipe(slots: usize, size: usize) -> (Writer, Reader) {
-    assert!(slots > 0 && size > 0);
-    let (recycle, free) = sync_channel(slots);
-    let (publish, ready) = sync_channel(slots);
-    for _ in 0..slots {
-        recycle.send(vec![0; size].into_boxed_slice()).unwrap();
+    Pool::default().pipe(slots, size)
+}
+
+/// Buffers belong to a single transfer session. Reuse them between extents
+/// without retaining file data globally or changing stream boundaries.
+#[derive(Default)]
+pub(crate) struct Pool(Vec<Block>);
+
+impl Pool {
+    pub(crate) fn pipe(&mut self, slots: usize, size: usize) -> (Writer, Reader) {
+        assert!(slots > 0 && size > 0);
+        let (recycle, free) = sync_channel(slots);
+        let (publish, ready) = sync_channel(slots);
+        for _ in 0..slots {
+            let block = self
+                .0
+                .pop()
+                .filter(|b| b.len() == size)
+                .unwrap_or_else(|| vec![0; size].into_boxed_slice());
+            recycle.send(block).unwrap();
+        }
+        let queued = Arc::new(AtomicUsize::new(0));
+        (
+            Writer {
+                free,
+                ready: publish,
+                queued: queued.clone(),
+                pending: None,
+                wait: Wait::default(),
+                peak: 0,
+            },
+            Reader {
+                ready,
+                recycle,
+                queued,
+                current: None,
+                offset: 0,
+                wait: Wait::default(),
+                bytes: 0,
+            },
+        )
     }
-    let queued = Arc::new(AtomicUsize::new(0));
-    (
-        Writer {
-            free,
-            ready: publish,
-            queued: queued.clone(),
-            pending: None,
-            wait: Wait::default(),
-            peak: 0,
-        },
-        Reader {
-            ready,
-            recycle,
-            queued,
-            current: None,
-            offset: 0,
-            wait: Wait::default(),
-            bytes: 0,
-        },
-    )
 }
 
 fn closed() -> io::Error {
@@ -103,10 +119,27 @@ impl Writer {
     }
 
     // The relay can read directly into slots without an intermediate copy.
-    pub fn pump(mut self, mut input: impl Read) -> io::Result<(Wait, usize)> {
+    pub fn pump(self, input: impl Read) -> io::Result<(Wait, usize)> {
+        self.fill_slots(input, None)
+    }
+
+    // Only for a paired drain: drop the publishing end before collecting
+    // returned slots so the consumer sees EOF and releases its sender.
+    pub(crate) fn pump_reuse(self, input: impl Read, pool: &mut Pool) -> io::Result<(Wait, usize)> {
+        self.fill_slots(input, Some(pool))
+    }
+
+    fn fill_slots(
+        mut self,
+        mut input: impl Read,
+        mut pool: Option<&mut Pool>,
+    ) -> io::Result<(Wait, usize)> {
         while let Some(mut block) = self.wait.take(&self.free) {
             let used = fill(&mut input, &mut block)?;
             if used == 0 {
+                if let Some(p) = &mut pool {
+                    p.0.push(block);
+                }
                 break;
             }
             let last = used < block.len();
@@ -114,6 +147,10 @@ impl Writer {
             if last {
                 break;
             }
+        }
+        if let Some(p) = pool {
+            drop(self.ready);
+            p.0.extend(self.free);
         }
         Ok((self.wait, self.peak))
     }
@@ -195,6 +232,23 @@ impl Read for Reader {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn reuse_slots_across_unaligned_spans_without_replaying_prior_bytes() {
+        let mut pool = Pool::default();
+        for size in [2048, 0, 13, 256, 513] {
+            let input = vec![size as u8; size];
+            let mut out = Vec::new();
+            let (tx, rx) = pool.pipe(4, 128);
+            thread::scope(|scope| {
+                let task = scope.spawn(|| tx.pump_reuse(input.as_slice(), &mut pool));
+                rx.drain(&mut out, |_, _| {}).unwrap();
+                task.join().unwrap().unwrap();
+            });
+            assert_eq!(out, input);
+            assert_eq!(pool.0.len(), 4);
+        }
+    }
 
     #[test]
     fn byte_pipe_handles_partial_writes_and_wraparound() {

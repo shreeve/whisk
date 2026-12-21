@@ -2,6 +2,12 @@
 
 Whisk checks the sender and receiver results, archive structure, entry count, and stream byte count. A successful exit can include skipped entries. A standalone special file or a batch consisting entirely of special files produces no destination. Confirm the final counts and inspect any reported skips. It does not include a separate content comparison or a durable media flush. Keep the source until you verify the copy.
 
+The CLI lists each skipped path and type on stderr and includes the count in the normal summary. Quiet mode keeps individual warnings. JSON mode sends one `skipped` event per entry before `complete`. The [reviewed Rust writer](engine.md#reviewed-local-file-additions) also stores the list in its job outcome.
+
+For reviewed Copy, check the adjusted entry and byte totals after any `missing source` or `changed source` skips. A disappearance detected before publication leaves the target name untouched. Whisk validates all reviewed children before publishing a single new folder, then checks the selected root immediately before rename. A child can disappear between those checks. Losing the source after a verified publication leaves the copy in place. Use `inspect_copy` with the saved job ID to check the result after a lost acknowledgment. Neither the source nor destination is frozen during a job.
+
+For independent content checks in the Rust library, set `request.verify_content = true` before comparison. The writer compares staged bytes to the source and checks the published file against the digest from that read. For directories, verify the mode and modification time after the last child is installed. Check sparse extents on volumes that support hole reporting. Check that copied hard links share an inode on the destination and remain independent of the source. Unsupported metadata and unsafe alias changes block publication.
+
 For two directories, use checksum dry runs in both directions while the source is stable. Both commands must succeed with no itemized changes. Keep the trailing slashes and the `-n` dry-run option.
 
 ```sh
@@ -17,6 +23,8 @@ Ordinary errors discard staging. A crash or forced termination can leave a priva
 
 ## Verify SSH push and pull
 
+Use `python3 -B scripts/check-remote-sync.py` for the reviewed engine. In both directions check unlink, append, truncation, single and repeated edits during transfer, and changes to queued and sealed files. Check the adjusted progress and receipt, subsequent payloads, sparse ranges after close, skipped special files, multiple-page metadata comparisons, and interrupted publication. A second job must report the interrupted ID. Verify that inspected evidence still matches at acknowledgment and that neither inspection nor acknowledgment republishes data. Only an active journal reports `pending`. Inspect archived interruptions and completed jobs separately.
+
 Run `python3 -B scripts/check-ssh.py` after building the release binary. The [test server](../scripts/ssh_fixture.py) uses temporary host and client keys, a pinned host key, a high loopback port, and a forced command that confines helper installation and relative test paths to its temporary home. It requires no changes to the system SSH service.
 
 The [integration suite](../scripts/check-ssh.py) checks installation in both directions, helper reuse, isolated pinned PairSync helpers, upgrades, alias resolution, host-key rejection, file and directory contents, links, metadata, unusual names, conflict handling, invalid members and fallback under a session limit. Rust protocol tests inject short reads, truncated channels and count mismatches. The [benchmark matrix](benchmarks.md#ssh-performance) covers compression, latency, channel counts and a bandwidth limit.
@@ -29,7 +37,7 @@ If a push loses its final acknowledgment, inspect the requested target before re
 
 After a release build, run `python3 -B scripts/check-json.py` for JSON output, special-file skip events, pinned file identities, missing control sockets, cancellation and conflicts on disposable fixtures.
 
-With a trusted Mac connected by Thunderbolt and configured for SSH, run `python3 -B scripts/check-bridge.py HOSTNAME`. This sends and returns a 1 GiB test file five times. It checks SHA-256 and interface counters independently, and tests the small file threshold and forced SSH. Temporary paths are removed on exit. The standalone test can install or replace a private remote helper. Use a test account that permits this.
+With a trusted Mac connected by Thunderbolt and configured for SSH, run `python3 -B scripts/check-bridge.py HOSTNAME`. This sends and returns a 1.073741824 GB test file five times. It checks SHA-256 and interface counters independently, and tests the small file threshold and forced SSH. Temporary paths are removed on exit. The standalone test can install or replace a private remote helper. Use a test account that permits this.
 
 On macOS run `swift test --package-path macos -c release` to test the transfer model. Set `WHISK_TEST_PEER=HOSTNAME` for its additional push and pull test over the cable.
 

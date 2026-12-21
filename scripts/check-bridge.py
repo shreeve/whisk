@@ -62,7 +62,7 @@ def check(host):
                 copy(remote_file, back, expect, mode)
                 assert back.read_bytes() == small.read_bytes()
                 back.unlink()
-            print('PASS small-file SSH, forced SSH, automatic at 8 MiB', flush=True)
+            print('PASS small-file SSH, forced SSH, automatic at 8.388608 MB', flush=True)
             pushes, pulls = [], []
             for i in range(5):
                 path = f'{remote}/payload{i}'

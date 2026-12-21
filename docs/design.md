@@ -7,14 +7,14 @@
 ```text
 source tree → sorted walker → 8 readers → ordered tar/PAX encoder
                                                     │
-                                              16 MiB ring
+                                           16.777216 MB ring
                                                     │
 new target ← no-replace rename ← staged copy ← Rust receiver
 ```
 
 1. [Parse the operands](../src/plan.rs). Keep the raw destination slash. Check the source type, resolve the destination parent, reject conflicts, and compare filesystem identities along the parent chain to prevent copying a tree into itself.
 2. [Prepare a private staging directory](../src/lib.rs) beside the final target. The walker aborts if it encounters this staging name inside the source. The source name determines the external layout. The stream uses a fixed `root` member for a single source and a synthetic `root` directory for a batch. All hard-link references stay within this tree.
-3. [Read in parallel](../src/sender.rs) in batches of 32. Encode fractional modification times with PAX. Eight workers each have eight 1 MiB payload blocks. A single coordinator emits the ordered stream into a [recycling pipe](../src/ring.rs) with sixteen 1 MiB blocks. The sender flushes the last partial block explicitly. Payload capacity is bounded. Directory lists, metadata, and link maps use additional memory.
+3. [Read in parallel](../src/sender.rs) in batches of 32. Encode fractional modification times with PAX. Eight workers each have eight 1.048576 MB payload blocks. A single coordinator emits the ordered stream into a [recycling pipe](../src/ring.rs) with sixteen 1.048576 MB blocks. The sender flushes the last partial block explicitly. Payload capacity is bounded. Directory lists, metadata, and link maps use additional memory.
 4. [Decode in order](../src/receiver.rs) with the Rust `tar` crate. Dispatch independent small files to at most three background writers. The decoder is the fourth writer. It streams large files and handles overflow. Close the input on failure to unblock the sender.
 5. Validate the archive terminator, join the writers, and compare completed file bytes with declared sizes. Resolve hard links after their files exist. Create symlinks last, preserving their target text. Member paths and hard-link sources must stay inside staging. Protocol 8 sends zero-payload records for pipes, sockets, and character and block devices. The receiver records each skip without creating the object. Both endpoints count these records during stream verification and omit them from the copied entry count.
 6. Join the sender, require success at both ends, and compare entry and stream byte counts. Apply directory metadata from children to parents. Publish each target with an atomic no-replace rename. Any target created during the copy wins the race. Record elapsed time through publication and measure independent verification separately.
@@ -23,7 +23,7 @@ The `ptar` and `ring` Cargo examples exercise the same code. `ptar` accepts a us
 
 ### Parallel writes
 
-A copy of a single file runs directly on the decoder. Inside a directory, files up to 128 KiB go to lazily started workers in round-robin order. Each queue holds two jobs. If a queue is full, the decoder writes that file immediately. At four writers the three queues, their active jobs, and one decoder job hold at most 1.25 MiB of file data. Larger files stream through a reusable 1 MiB buffer.
+A copy of a single file runs directly on the decoder. Inside a directory, files up to 131,072 bytes go to lazily started workers in round-robin order. Each queue holds two jobs. If a queue is full, the decoder writes that file immediately. At four writers the three queues, their active jobs, and one decoder job hold at most 1.31072 MB of file data. Larger files stream through a reusable 1.048576 MB buffer.
 
 Each writer creates its file exclusively and uses the open descriptor to set its modification time and permissions. Progress counts completed small files and streamed chunks. A worker error prevents publication, including a failure reported after the decoder reaches the end of the archive. See the [receiver measurements](benchmarks.md) for the worker and buffer comparisons.
 
@@ -65,7 +65,7 @@ For multiple sources, the final operand names a directory. A trailing slash requ
 
 On push the controller sends the basenames for conflict checks. On pull it sends the source paths so the remote sender can open them. The receiver checks the top-level archive members against the request and excludes the synthetic directory from the reported entry count. In an existing directory, Whisk checks all names before receiving data and again before publication. It publishes one item at a time without replacement. An interruption or a late race during those renames can leave a subset published. A new directory is published as a unit.
 
-The `--files-from0` interface takes a single directory and a NUL-terminated selection of its immediate children. PairSync uses this form to avoid argument length limits and stage a complete selection in one transfer.
+The `--files-from0` interface takes a single directory and a NUL-terminated selection of its immediate children. This avoids argument length limits.
 
 | Command run on B | Source | Result |
 | --- | --- | --- |
@@ -76,20 +76,6 @@ The `--files-from0` interface takes a single directory and a NUL-terminated sele
 | `whisk A:photos A:docs/notes ./incoming/` | A | B creates `./incoming/photos` and `./incoming/notes`. |
 | `whisk A:photos C:/archive/` | A | Remote-to-remote transfers are planned. |
 
-### PairSync staging receipts
-
-PairSync uses the private `--stage-receipt` option with JSON, a pinned SSH master, a fresh directory and an exact selection. Both peers still speak `WHISK-8`. The pinned client and installer also check the `--whisk-stage-protocol` identifier. The staging peer lives at `~/.local/lib/pairsync/<version>/stage-v4/whisk`. Option bit 8 signals a live selection in either direction. On push the receiver appends the 64 ASCII hex characters of its metadata seal to DONE. On pull the local receiver produces the same seal. Only this mode adds `stage_seal` to the completion event.
-
-The sender can omit a descendant that disappears before its header starts. It subtracts those names from the stream counts. Explicitly selected names remain mandatory. Other read errors and changes during a file read fail the stream. A live copy reflects observations at different times. Run another sync to reconcile later edits.
-
-The receiver keeps a 32-byte SHA-256 metadata digest per delivered entry in archive order. Each record binds the raw relative path, type, size, device, inode, modification and change times, link count, permissions and ownership. Whisk records files through open descriptors after writing and updates link groups after creating aliases. It applies folder timestamps and permissions deepest first, processing independent directories at each depth in parallel. It refreshes the enclosing root after its rename.
-
-The receiver writes a private, exclusively created `<batch>.folders` file alongside the staged selection. It contains the 64 ASCII hex characters of the ordered metadata digest followed by raw relative directory paths in archive order, each terminated by NUL. The synthetic root is implicit. The completion seal is SHA-256 over this file. Only the 64-character seal crosses the control channel. The index is limited to 512 MiB and belongs to the same cleanup journal as the batch. It never moves into the destination.
-
-PairSync calls `--whisk-check-folders` with the expected seal, NUL and batch path on stdin. The helper checks the private index before using its names. It opens directories beneath a pinned root without following links. Up to eight readers fetch metadata across different depths with at most two outstanding jobs per worker. On macOS, `getattrlistbulk` supplies complete regular-file records. Links and incomplete attributes need separate non-following reads. Unsupported or very wide listings (over 16,384 entries) use a sorted name list and descriptor-relative metadata reads.
-
-A single consumer matches every live directory to its scheduled name in raw byte order. It reproduces the original tree digest and PairSync's existing Undo digest, checks hard-link containment and returns counts, unique bytes and logical bytes. An extra, missing or changed record prevents publication. This is still a fresh metadata check of every entry, with no content reread. It cannot freeze a live filesystem. PairSync verifies the selected names, authorizes exclusive moves and records the moved roots separately.
-
 Each endpoint resolves its own paths. Local relative paths start in the invoking directory. Remote relative paths start in the remote account's home, and absolute paths stay absolute. Let the controller's SSH client resolve aliases, usernames, and connection settings. An alias known to B may mean nothing to A or C.
 
 ## SSH authentication and setup
@@ -99,7 +85,7 @@ Each endpoint resolves its own paths. Local relative paths start in the invoking
 The [SSH controller](../src/ssh/mod.rs) invokes the system OpenSSH client. Use `~/.ssh/config` for usernames, ports, identity and certificate files, jump hosts, ciphers and compression. OpenSSH checks host keys and handles keys, the agent, passwords, passphrases and interactive challenges. Whisk has no password, key or certificate options and never reads or stores credentials. Interactive prompts stay on the terminal. When standard input is not a terminal, Whisk asks OpenSSH for `BatchMode=yes` so unattended copies fail if interaction is required.
 
 1. Start one authenticated connection. Reserve stdin and stdout for the protocol. Disable PTY allocation, forwarding of the agent, X11 and configured ports, and unrelated login commands. Keep diagnostics on stderr.
-2. Run a [fixed shell command](../src/ssh/bootstrap.sh) in the account's home directory. Reuse a compatible `~/.local/bin/whisk` by protocol version. PairSync uses a private, versioned peer in `~/.local/lib/pairsync/<version>/whisk` over its pinned SSH connection. Symlinks stay under their package manager’s control. A missing or incompatible Whisk triggers a platform query. Use the controller executable for matching macOS or Linux systems and CPUs. For another supported target, look beside it for `whisk-<os>-<arch>` with OS `linux` or `macos` and architecture `aarch64` or `x86_64`. The build must run with the remote system libraries. If unavailable, explain which build is needed. Whisk never downloads an executable from the network.
+2. Run a [fixed shell command](../src/ssh/bootstrap.sh) in the account's home directory. Reuse a compatible `~/.local/bin/whisk` by protocol version. PairSync uses a private, versioned peer at `~/.local/lib/<engine protocol>/whisk` over its pinned SSH connection. Symlinks stay under their package manager’s control. A missing or incompatible Whisk triggers a platform query. Use the controller executable for matching macOS or Linux systems and CPUs. For another supported target, look beside it for `whisk-<os>-<arch>` with OS `linux` or `macos` and architecture `aarch64` or `x86_64`. The build must run with the remote system libraries. If unavailable, explain which build is needed. Whisk never downloads an executable from the network.
 3. Send exactly the binary length over SSH into a private temporary file in the install directory. Check its length and run its protocol probe before renaming it into place. Keep an existing helper on installation failure and refuse to replace symlinks or unrelated commands. Leave a successful installation available for future transfers.
 4. Start that same executable by absolute path. Use length-prefixed path bytes on the control stream. Shell expansions, including a literal tilde in a remote path, are never performed. The source sends its basename and the receiver shares the staging name so traversal can stop if it encounters its own output.
 
@@ -107,21 +93,21 @@ The [SSH controller](../src/ssh/mod.rs) invokes the system OpenSSH client. Use `
 
 Whisk borrows Transfer's OpenSSH connection sharing and large-file striping. Transfer issues concurrent SFTP operations at file offsets. Whisk can spread **one** tar/PAX stream across channels while retaining its existing ordered decoder. Multiple channel windows can keep more data in flight on a high-latency path. They still share a TCP connection and SSH encryption.
 
-- Start with one channel. For a directory or a file of at least 8 MiB, try four when the first request and preparation reply take at least 8 ms. This timing includes filesystem work and scheduling. It is a heuristic and avoids a separate network probe or tree scan.
+- Start with one channel. For a directory or a file of at least 8.388608 MB, try four when the first request and preparation reply take at least 8 ms. This timing includes filesystem work and scheduling. It is a heuristic and avoids a separate network probe or tree scan.
 - For comparisons set `WHISK_SSH_CHANNELS` to `auto` or a count from 1 through 8. In verbose mode Whisk reports the actual width. See [SSH measurements](benchmarks.md#ssh-performance).
 - When multiple channels are possible, the first SSH process is the master for this transfer. [Additional sessions](../src/ssh/channels.rs) join its private control socket without prompting or making independent connections. On the far end, short-lived instances of the helper connect to a private Unix socket. Both socket directories have mode 0700. No additional network port is opened. If setup fails, fall back to one channel before sending file data.
-- The [wire format](../src/ssh/wire.rs) assigns successive frames of up to 256 KiB to channels in rotation. The decoder reads in the same order. A zero-length frame ends each channel. A truncated frame, missing end marker or count mismatch aborts the transfer. After payload begins there is no silent retry or channel change.
+- The [wire format](../src/ssh/wire.rs) assigns successive frames of up to 262,144 bytes to channels in rotation. The decoder reads in the same order. A zero-length frame ends each channel. A truncated frame, missing end marker or count mismatch aborts the transfer. After payload begins there is no silent retry or channel change.
 - OpenSSH handles optional transport compression according to the host's configuration. Whisk adds no compression of its own. Keep the default simple and measure before enabling compression for a particular link.
 
 ### Direct TLS data path
 
 The [direct transport](../src/ssh/direct.rs) uses SSH for startup, authentication, source and destination instructions, count verification, commit and acknowledgment. Only the ordered archive crosses a separate TCP connection. The SSH bootstrap requires `WHISK-8` for both data paths. This protocol supports multiple sources, pinned file identities, bridge negotiation, pull exclusions, and special-file skip records. To use the larger receive queue on a push, the remote helper must include that change. A failed receiver sends its diagnostic on the SSH control stream before staging cleanup. If the data socket closes first, the sender waits up to two seconds for this explanation.
 
-1. In `auto` mode, directories and regular files of at least 8 MiB qualify on verified Thunderbolt routes or IPv4 link-local SSH connections. An explicit SSH channel count selects the SSH data path in auto mode. Set `WHISK_TRANSPORT=ssh` to keep all data on SSH. Set `WHISK_TRANSPORT=direct` to require TLS and allow private or loopback IPv4 addresses as well.
+1. In `auto` mode, directories and regular files of at least 8.388608 MB qualify on verified Thunderbolt routes or IPv4 link-local SSH connections. An explicit SSH channel count selects the SSH data path in auto mode. Set `WHISK_TRANSPORT=ssh` to keep all data on SSH. Set `WHISK_TRANSPORT=direct` to require TLS and allow private or loopback IPv4 addresses as well.
 2. On macOS an eligible named host triggers [bridge discovery](../src/ssh/bridge.rs). Respect SSH proxy, binding, address family and nonstandard port configuration. Each Mac looks up the active Thunderbolt hardware port and checks the subnet and the route to the other bridge address scoped to that interface. This avoids selecting Wi-Fi when both interfaces have a link-local route. The client and listener bind to the checked interface index and address. The server checks the incoming peer IP. The authenticated SSH helper itself owns the ephemeral TLS key and validates the binding, so no second SSH login or host-key alias is needed. Without a bridge offer, the remote helper may bind one temporary listener on the server IP from `SSH_CONNECTION`. It sends the chosen port, address and a fresh self-signed certificate over SSH. For that ordinary offer the client checks the target address against the supplied hostname or literal IP. SSH-only aliases that cannot be independently resolved can still use the SSH data path.
 3. The client connects for both push and pull. Rustls uses TLS 1.3 with AES-128-GCM and the certificate supplied by SSH as its only trust anchor. The client sends its [TLS exporter channel binding](https://www.rfc-editor.org/rfc/rfc9266#section-2) through SSH. The server checks the same binding and acknowledges it over SSH before either side streams any data. An unexpected connection cannot authorize a transfer. The private key remains in memory.
 4. The listener closes after setup. Connection and handshake attempts have bounded timeouts. Auto mode can fall back to SSH during setup. Once data begins, any interruption aborts the copy. A stalled data socket has a 120-second I/O timeout.
-5. A network reader decrypts into a bounded queue while the receiver writes files. Verified Thunderbolt connections use 64 reusable 1 MiB blocks to absorb about 16 ms of disk stalls at 4 GB/s. Other direct connections use eight 256 KiB blocks. The receiver requires the tar terminator, authenticated TLS closure, and matching source counts over SSH. Publication follows the same rules for both paths.
+5. A network reader decrypts into a bounded queue while the receiver writes files. Verified Thunderbolt connections use 64 reusable 1.048576 MB blocks to absorb about 16 ms of disk stalls at 4 GB/s. Other direct connections use eight 262,144-byte blocks. The receiver requires the tar terminator, authenticated TLS closure, and matching source counts over SSH. Publication follows the same rules for both paths.
 
 The [hardware results](benchmarks.md#direct-tls-versus-ssh-over-thunderbolt) use the bridge address explicitly. The hostname trials verify discovery while SSH uses a separate network interface.
 
@@ -145,7 +131,7 @@ Require both a complete event and exit status zero. A progress count is never pr
 
 ### PairSync integration
 
-The protocol 8 PairSync build launches its bundled Whisk executable. PairSync owns the preview, destination policy, checksums, and Undo. It can stage a selection with `--files-from0` in one invocation. For an eligible new large file it can invoke Whisk for a single private staging path on the destination volume. The integration supplies the verified SSH control socket and bridge address, requires direct TLS and pins the source device, inode and length. It fails if the authenticated master is gone. PairSync checks the staged file, revalidates the preview and publishes exclusively. Only the staging step is eligible for fallback.
+PairSync links the [Rust engine](engine.md) and supplies the private peer executable. Its [C interface](../include/whisk.h) retains one job across comparison, review pages, authorization, and execution. The destination owns staging, publication, final checks, and the journal. Store the approved job ID before execution. A lost acknowledgment requires inspection of that ID; do not retry on another transport.
 
 ## Choose the data path separately
 
@@ -190,15 +176,15 @@ The source reports entry and archive byte counts after all frames. The receiver 
 
 ## Parallel reads, ordered output
 
-`ptar` walks directories depth first, sorting names by their bytes. The walker sends batches of 32 entries to workers in round-robin order. Each worker prepares ustar headers, adds pax records as needed, and reads file contents into eight reusable 1 MiB blocks. Workers read different files concurrently. A single large file flows through one worker.
+`ptar` walks directories depth first, sorting names by their bytes. The walker sends batches of 32 entries to workers in round-robin order. Each worker prepares ustar headers, adds pax records as needed, and reads file contents into eight reusable 1.048576 MB blocks. Workers read different files concurrently. A single large file flows through one worker.
 
 The coordinator drains each batch in traversal order. It writes the first occurrence of a hard-linked file and points later entries back to it. This keeps links valid even when separate workers encounter the same inode. After all workers and the walker finish successfully, the coordinator writes one end marker.
 
-Eight workers reserve 64 MiB for payloads, plus the output buffer, directory listings, queued paths, and hard-link map. A slow early batch can hold up later batches. Try a smaller `--batch` for uneven file sizes and compare the complete pipeline.
+Eight workers reserve 67.108864 MB for payloads, plus the output buffer, directory listings, queued paths, and hard-link map. A slow early batch can hold up later batches. Try a smaller `--batch` for uneven file sizes and compare the complete pipeline.
 
 ## Buffered writes
 
-`ring` fills reusable blocks across short reads. A writer drains those blocks in order and returns them to the reader. The final block contains exactly the remaining bytes. Use `-b` for block size, `-m` for total buffer capacity, and `-p` for periodic statistics. The defaults are 1 MiB blocks and 128 MiB of buffering.
+`ring` fills reusable blocks across short reads. A writer drains those blocks in order and returns them to the reader. The final block contains exactly the remaining bytes. Use `-b` for block size, `-m` for total buffer capacity, and `-p` for periodic statistics. The defaults are 1.048576 MB blocks and 134.217728 MB of buffering.
 
 | Counter | What to investigate |
 | --- | --- |

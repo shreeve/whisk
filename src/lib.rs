@@ -1,12 +1,14 @@
 //! Transfer controller for a staged copy. Only the endpoints handle payload bytes.
+mod ffi;
+pub mod job;
 pub mod plan;
 mod receiver;
 pub mod ring;
 pub mod sender;
 mod ssh;
-mod stage;
+pub mod sync;
 #[doc(hidden)]
-pub use ssh::helper;
+pub use ssh::{engine_helper, helper};
 
 use plan::{Filters, Placement, Plan};
 use rustix::fs::{renameat_with, RenameFlags, CWD};
@@ -56,20 +58,25 @@ pub enum Transport {
     Thunderbolt(std::net::IpAddr, std::net::IpAddr),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skipped {
     pub path: PathBuf,
     pub kind: &'static str,
 }
 
 impl Skipped {
+    const PIPE: &'static str = "named pipe";
+    const SOCKET: &'static str = "Unix socket";
+    const CHARACTER: &'static str = "character device";
+    const BLOCK: &'static str = "block device";
+    const OTHER: &'static str = "special file";
     // Metadata only. Whisk never opens or creates any of these objects.
     fn from_header(path: &Path, tag: u8) -> Option<Self> {
         let kind = match tag {
-            b'6' => "named pipe",
-            b'Q' => "Unix socket",
-            b'3' => "character device",
-            b'4' => "block device",
+            b'6' => Self::PIPE,
+            b'Q' => Self::SOCKET,
+            b'3' => Self::CHARACTER,
+            b'4' => Self::BLOCK,
             _ => return None,
         };
         Some(Self {
@@ -81,7 +88,6 @@ impl Skipped {
 
 #[derive(Debug)]
 pub struct Report {
-    pub stage_seal: Option<String>,
     pub skipped: Vec<Skipped>,
     pub target: PathBuf,
     pub entries: u64,
@@ -381,7 +387,6 @@ fn copy_local(
     }
     target.commit(stage.path(), &received)?;
     Ok(Report {
-        stage_seal: None,
         skipped: received.skipped,
         target: target.path,
         entries: sent.entries,

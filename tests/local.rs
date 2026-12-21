@@ -205,6 +205,7 @@ fn sockets_are_reported_and_never_created() {
     assert!(!p.join("out/socket").exists());
     let log = cli(p, &["src/socket", "skipped"], true);
     assert!(log.contains("skipped Unix socket") && log.contains("0 entries"));
+    assert!(log.contains("0 entries, 1 skipped, 0 bytes"));
     assert!(!p.join("skipped").exists());
 }
 

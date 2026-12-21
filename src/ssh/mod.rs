@@ -3,8 +3,9 @@
 mod bridge;
 mod channels;
 mod direct;
+pub(crate) mod engine;
 use direct::Mode;
-mod wire;
+pub(crate) mod wire;
 
 use super::*;
 use channels::{Listener, Login, Session, MAX_WIDTH};
@@ -12,11 +13,11 @@ use std::env;
 use std::io::{BufRead, Read, Write};
 use std::time::Instant;
 
-fn bootstrap(session: &mut Session) -> io::Result<()> {
+fn bootstrap(session: &mut Session, artifact: Option<&Path>) -> io::Result<()> {
     // Never read ahead across the switch from shell to binary protocol.
     fn line(session: &mut Session) -> io::Result<String> {
         let mut s = String::new();
-        io::BufReader::new(session.take(128)).read_line(&mut s)?;
+        io::BufReader::with_capacity(1, session.take(128)).read_line(&mut s)?;
         Ok(s)
     }
     let mut hello = line(session)?;
@@ -35,7 +36,10 @@ fn bootstrap(session: &mut Session) -> io::Result<()> {
             "x86_64" | "amd64" => "x86_64",
             _ => return Err(io::Error::other("unsupported remote CPU")),
         };
-        let mut binary = env::current_exe()?;
+        let mut binary = match artifact {
+            Some(path) => path.to_owned(),
+            None => env::current_exe()?,
+        };
         if (os, arch) != (env::consts::OS, env::consts::ARCH) {
             binary.set_file_name(format!("whisk-{os}-{arch}"));
         }
@@ -48,10 +52,15 @@ fn bootstrap(session: &mut Session) -> io::Result<()> {
         }
         hello = line(session)?;
     }
-    if hello != "WHISK-8\n" {
-        return Err(io::Error::other(
-            "SSH setup failed: expected WHISK-8 (check SSH access and remote shell output)",
-        ));
+    let protocol = if artifact.is_some() {
+        engine::PROTOCOL
+    } else {
+        "WHISK-8"
+    };
+    if hello != format!("{protocol}\n") {
+        return Err(io::Error::other(format!(
+            "SSH setup failed: expected {protocol} (check SSH access and remote shell output)"
+        )));
     }
     Ok(())
 }
@@ -68,10 +77,8 @@ fn report(
     bytes: u64,
     stream_bytes: u64,
     transport: Transport,
-    stage_seal: Option<String>,
 ) -> Report {
     Report {
-        stage_seal,
         skipped,
         target,
         entries,
@@ -96,6 +103,11 @@ pub(super) fn copy(
         &plan.destination
     };
     let host = endpoint.host.as_deref().unwrap();
+    transfer(plan, &ssh_host(host)?, route, progress)
+        .map_err(|e| io::Error::new(e.kind(), format!("{host}: {e}")))
+}
+
+fn ssh_host(host: &str) -> io::Result<String> {
     let (user, name) = host
         .rsplit_once('@')
         .map_or(("", host), |(u, h)| (&host[..u.len() + 1], h));
@@ -112,8 +124,7 @@ pub(super) fn copy(
     {
         return Err(io::Error::other("invalid SSH host or user"));
     }
-    transfer(plan, &format!("{user}{name}"), route, progress)
-        .map_err(|e| io::Error::new(e.kind(), format!("{host}: {e}")))
+    Ok(format!("{user}{name}"))
 }
 
 fn transfer(
@@ -156,17 +167,12 @@ fn transfer(
         mode = Mode::Direct;
     }
     let multi = multi && mode != Mode::Direct;
-    let (login, mut ssh) = Login::open(
-        host,
-        multi,
-        plan.ssh_control.as_deref(),
-        plan.filters.stage_receipt,
-    )?;
+    let (login, mut ssh) = Login::open(host, multi, plan.ssh_control.as_deref())?;
     let bridge = (mode != Mode::Ssh).then(|| {
         let host = host.to_owned();
         thread::spawn(move || bridge::Bridge::discover(Some(&host)))
     });
-    bootstrap(&mut ssh)?;
+    bootstrap(&mut ssh, None)?;
     let start = Instant::now();
     let batch = !plan.filters.roots.is_empty();
     ssh.write_all(&[
@@ -174,9 +180,7 @@ fn transfer(
         u8::from(multi),
         u8::from(requested.is_some()),
         mode as u8,
-        (u8::from(!push && plan.filters.expected_file.is_some()) << 1)
-            | (u8::from(batch) << 2)
-            | (u8::from(plan.filters.stage_receipt) << 3),
+        (u8::from(!push && plan.filters.expected_file.is_some()) << 1) | (u8::from(batch) << 2),
     ])?;
     if batch {
         // The receiver only needs basenames. Only a remote sender needs full paths.
@@ -280,14 +284,6 @@ fn transfer(
         if &reply != b"DONE" {
             return Err(unknown(io::Error::other("missing acknowledgment")));
         }
-        let seal = if plan.filters.stage_receipt {
-            Some(
-                String::from_utf8(wire::read::<64>(&mut ssh).map_err(unknown)?.to_vec())
-                    .map_err(io::Error::other)?,
-            )
-        } else {
-            None
-        };
         ssh.finish()?;
         let target = if !batch && plan.destination.trailing_slash {
             dst.join(src.file_name().unwrap_or_default())
@@ -301,7 +297,6 @@ fn transfer(
             bytes,
             sent.bytes,
             transport,
-            seal,
         ))
     } else {
         let target = Destination::new(dst, name.as_os_str(), &plan.filters)?;
@@ -316,7 +311,6 @@ fn transfer(
         }
         ssh.finish()?;
         target.commit(stage.path(), &received)?;
-        let seal = received.stage_seal(&target.path)?;
         Ok(report(
             received.skipped,
             target.path,
@@ -324,7 +318,6 @@ fn transfer(
             received.bytes,
             bytes,
             transport,
-            seal,
         ))
     }
 }
@@ -335,21 +328,20 @@ pub fn helper(mode: &OsStr) -> io::Result<()> {
             println!("WHISK-8");
             Ok(())
         }
-        Some("--whisk-stage-protocol") => {
-            println!("{}", stage::PEER);
-            Ok(())
-        }
-        Some("--whisk-check-folders") => {
-            let mut path = String::new();
-            io::stdin().read_to_string(&mut path)?;
-            let (seal, root) = path
-                .split_once('\0')
-                .ok_or_else(|| io::Error::other("missing index seal"))?;
-            println!("{}", stage::check_folders(Path::new(root), seal)?);
-            Ok(())
-        }
         Some("--whisk-peer") => peer(io::stdin().lock(), io::stdout().lock()),
         Some("--whisk-channel") => channels::relay(),
+        _ => engine_helper(mode),
+    }
+}
+
+/// Dispatch only the private peer modes shared by the app and CLI.
+pub fn engine_helper(mode: &OsStr) -> io::Result<()> {
+    match mode.to_str() {
+        Some("--whisk-engine-protocol") => {
+            println!("{}", engine::PROTOCOL);
+            Ok(())
+        }
+        Some("--whisk-engine") => crate::sync::remote::peer(),
         _ => Err(io::Error::other("unknown helper mode")),
     }
 }
@@ -385,17 +377,11 @@ fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
     out.write_all(b"WHISK-8\n")?;
     out.flush()?;
     let [push, multi, force, transport, options] = wire::read(&mut input)?;
-    if options & !14 != 0
-        || (options & 8 != 0 && options != 8)
-        || (options & 2 != 0 && (push == 1 || options & 4 != 0))
-    {
+    if !matches!(options, 0 | 4) && !(options == 2 && push == 0) {
         return Err(io::Error::other("invalid copy options"));
     }
-    let mut filters = Filters {
-        stage_receipt: options & 8 != 0,
-        ..Filters::default()
-    };
-    if options & 4 != 0 {
+    let mut filters = Filters::default();
+    if options == 4 {
         let mut remaining = 16 * MIB;
         loop {
             let path = wire::get_path(&mut input)?;
@@ -452,18 +438,11 @@ fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
             if let Err(e) = target.commit(stage.path(), &received) {
                 return wire::fail(&mut out, &e);
             }
-            let seal = match received.stage_seal(&target.path) {
-                Ok(seal) => seal,
-                Err(e) => return wire::fail(&mut out, &e),
-            };
             out.write_all(b"DONE")?;
-            if let Some(seal) = seal {
-                out.write_all(seal.as_bytes())?;
-            }
             out.flush()
         }
         0 => {
-            if options & 2 != 0 {
+            if options == 2 {
                 let mut expected = [0; 3];
                 for field in &mut expected {
                     *field = u64::from_be_bytes(wire::read(&mut input)?);
@@ -473,9 +452,6 @@ fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
             let size = u32::from_be_bytes(wire::read(&mut input)?) as usize;
             if size > 16 * 1024 * 1024 {
                 return Err(io::Error::other("selection too large"));
-            }
-            if size == 0 && filters.stage_receipt {
-                return Err(io::Error::other("missing live selection"));
             }
             if size > 0 {
                 let mut data = vec![0; size];
@@ -511,6 +487,16 @@ fn peer(mut input: impl Read, mut out: impl Write) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsupported_options_stop_before_path_or_payload() {
+        for (push, options) in [(0, 8), (1, 8), (1, 2), (0, 6), (1, 1), (0, 128)] {
+            let mut response = Vec::new();
+            let err = peer(&[push, 0, 0, 0, options][..], &mut response).unwrap_err();
+            assert_eq!(err.to_string(), "invalid copy options");
+            assert_eq!(response, b"WHISK-8\n");
+        }
+    }
 
     #[test]
     fn prepared_push_needs_explicit_commit_authorization() {

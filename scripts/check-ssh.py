@@ -190,6 +190,18 @@ def check(root):
     helper.write_text('standalone')
     version = sp.check_output([BIN, '--version'], text=True).split()[1]
     peer = home / '.local/lib/pairsync' / version / 'whisk'
+    engine_id = f'pairsync/{version}/engine-9'
+    assert sp.check_output([BIN, '--whisk-protocol'], text=True) == 'WHISK-8\n'
+    assert sp.check_output([BIN, '--whisk-engine-protocol'], text=True) == engine_id + '\n'
+    engine = home / '.local/lib' / engine_id / 'whisk'
+    # Pinned copies must leave other bundled clients and the engine isolated.
+    pinned = home / '.local/lib/pairsync/0.3.0'
+    protected = (pinned / 'whisk', pinned / 'private/whisk')
+    for path in protected:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('reserved for PairSync 0.15.3')
+    engine.parent.mkdir(parents=True)
+    engine.write_text('reserved for the reviewed engine')
     control = root / 'master'
     cmd = [root / 'ssh', '-S', control]
     sp.run([*cmd, '-M', '-Nf', '127.0.0.1'], check=True, timeout=10)
@@ -201,26 +213,39 @@ def check(root):
         run(root, '127.0.0.1:pinned', 'returned', transport='direct', options=options)
         assert filecmp.cmp(fixture / 'file', root / 'returned', shallow=False)
         assert peer.stat().st_ino == stamp and helper.read_text() == 'standalone'
-        # Selection receipts must work in both directions without modifying
-        # the standalone tool or the pinned helper used for ordinary files.
+        # Count the restored selection independently, including hard-link
+        # aliases in logical bytes but only once in the transferred bytes.
         env = dict(os.environ, PATH=f'{root}:' + os.environ['PATH'], WHISK_TRANSPORT='direct')
         for source, dest, batch in [('local', '127.0.0.1:staged', home / 'staged'),
                                     ('127.0.0.1:staged', 'pulled', root / 'pulled')]:
-            args = [BIN, '--json', *options, '--stage-receipt', '--files-from0', '--', source, dest]
+            args = [BIN, '--json', *options, '--files-from0', '--', source, dest]
             events = sp.check_output(args, input=b'sub\0file\0', cwd=root, env=env, timeout=30)
-            receipt = json.loads(events.splitlines()[-1])
-            result = sp.check_output([BIN, '--whisk-check-folders'], input=receipt['stage_seal'].encode()+b'\0'+os.fsencode(batch))
-            seal, entries, files, size, logical, undo = result.decode().splitlines()[-1].split(':')
-            assert seal == receipt['stage_seal'] and len(seal) == len(undo) == 64
+            events = [json.loads(line) for line in events.splitlines()]
+            assert events[0]['event'] == 'route' and events[0]['transport'] == 'direct'
+            complete = events[-1]
+            assert complete['event'] == 'complete'
+            paths = list(batch.rglob('*'))
+            files = [p for p in paths if not p.is_symlink() and p.is_file()]
+            sizes = {p.stat().st_ino: p.stat().st_size for p in files}
+            logical = sum(p.stat().st_size for p in files)
             extras = list((fixture / 'sub').glob('f*'))
             extra_bytes = sum(p.stat().st_size for p in extras)
-            assert int(entries) == receipt['entries'] == 6 + len(extras)
-            assert int(files) == 2 + len(extras)
-            assert int(size) == receipt['bytes'] == (fixture / 'file').stat().st_size + extra_bytes
-            assert int(logical) == int(size) + (fixture / 'file').stat().st_size
+            assert len(paths) + 1 == complete['entries'] == 6 + len(extras)
+            assert len(files) == 2 + len(extras)
+            assert sum(sizes.values()) == complete['bytes'] == (fixture / 'file').stat().st_size + extra_bytes
+            assert logical == complete['bytes'] + (fixture / 'file').stat().st_size
+            assert sorted(os.listdir(batch)) == ['file', 'sub']
+            assert (batch / 'sub/empty').is_dir()
+            assert os.readlink(batch / 'sub/link') == '../file'
+            for extra in extras:
+                assert filecmp.cmp(extra, batch / 'sub' / extra.name, shallow=False)
             assert (batch / 'file').samefile(batch / 'sub/hard')
             assert filecmp.cmp(fixture / 'file', batch / 'file', shallow=False)
+            assert filecmp.cmp(BIN, peer, shallow=False)
+            assert engine.read_text() == 'reserved for the reviewed engine'
         assert peer.stat().st_ino == stamp and helper.read_text() == 'standalone'
+        for path in protected:
+            assert path.read_text() == 'reserved for PairSync 0.15.3'
     finally:
         sp.run([*cmd, '-O', 'exit', '127.0.0.1'], check=True, timeout=10)
     print('PASS  pinned push and pull reuse an isolated PairSync helper', flush=True)

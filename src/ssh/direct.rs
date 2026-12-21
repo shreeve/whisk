@@ -285,6 +285,27 @@ pub fn client(
     host: &str,
     bridge: Option<&Bridge>,
 ) -> io::Result<Option<Pipe>> {
+    connect(ssh, mode, host, bridge, None)
+}
+
+// A reviewed job can pin the exact cable endpoint. Check it before dialing,
+// even when SSH was opened through a pre-existing multiplexed login.
+pub(super) fn pinned(
+    ssh: &mut (impl Read + Write),
+    bridge: &Bridge,
+    peer: Ipv4Addr,
+) -> io::Result<Pipe> {
+    connect(ssh, Mode::Direct, "", Some(bridge), Some(peer))?
+        .ok_or_else(|| io::Error::other("verified Thunderbolt connection unavailable"))
+}
+
+fn connect(
+    ssh: &mut (impl Read + Write),
+    mode: Mode,
+    host: &str,
+    bridge: Option<&Bridge>,
+    pinned: Option<Ipv4Addr>,
+) -> io::Result<Option<Pipe>> {
     if mode == Mode::Ssh {
         return Ok(None);
     }
@@ -300,13 +321,13 @@ pub fn client(
     // Do not let the remote helper redirect us to a different machine.
     let target = host.rsplit('@').next().unwrap();
     let allowed = match kind {
-        0 => {
+        0 if pinned.is_none() => {
             mode.eligible(ip)
                 && (target, port)
                     .to_socket_addrs()
                     .is_ok_and(|mut ips| ips.any(|a| a == addr))
         }
-        1 => bridge.is_some_and(|b| b.reaches(ip)),
+        1 => pinned.map_or(true, |peer| peer == ip) && bridge.is_some_and(|b| b.reaches(ip)),
         _ => false,
     };
     if port < 1024 || !allowed {
@@ -357,7 +378,7 @@ impl Pipe {
         // Decrypt the next blocks while the receiver writes the current one.
         // If the decoder stops first, wake a blocked network read before join.
         let cancel = self.socket.try_clone()?;
-        // At 4 GB/s a 2 MiB queue covers half a millisecond of disk stalls.
+        // At 4 GB/s a 2.10 MB queue covers half a millisecond of disk stalls.
         // Give a verified Thunderbolt receiver about 16 ms of headroom.
         let (tx, mut rx) = if self.bridge {
             ring::pipe(64, MIB)

@@ -38,7 +38,7 @@ Whisk rejects duplicate names and existing children before copying. It stages th
 
 [Whisk 0.3.0](https://github.com/shreeve/whisk/releases/tag/v0.3.0) preserves symbolic links as written, including absolute and broken links. A copied link can lead outside the destination. Remove `--unsafe-links` from scripts. Named pipes, Unix sockets, character devices, and block devices are skipped and reported.
 
-For standalone transfers, update managed Whisk installations on both Macs to protocol 8. Check `whisk --version` to see which copy your shell runs. PairSync 0.14.0 includes its own CLI and uses a separate helper on the peer.
+For standalone transfers, update managed Whisk installations on both Macs to protocol 8. Check `whisk --version` to see which copy your shell runs. PairSync uses a separate helper on the peer.
 
 ## Install on macOS
 
@@ -123,7 +123,7 @@ Whisk installs or reuses `~/.local/bin/whisk` on the remote host. The 0.3.0 CLI 
 
 ### Direct transfers over Thunderbolt
 
-Use the other Mac’s normal SSH name, such as `whisk -v photos studio.local:photos`. Whisk looks for an active Thunderbolt Bridge on both Macs, verifies the routes and binds the encrypted data connection to the cable. SSH keeps the original login. You can also specify a bridge IPv4 address. Whisk automatically tries direct TLS 1.3 for directories and files of at least 8 MiB on IPv4 link-local connections. SSH handles setup and confirms the result. Use `-v` to see which transport ran.
+Use the other Mac’s normal SSH name, such as `whisk -v photos studio.local:photos`. Whisk looks for an active Thunderbolt Bridge on both Macs, verifies the routes and binds the encrypted data connection to the cable. SSH keeps the original login. You can also specify a bridge IPv4 address. Whisk automatically tries direct TLS 1.3 for directories and files of at least 8.388608 MB on IPv4 link-local connections. SSH handles setup and confirms the result. Use `-v` to see which transport ran.
 
 ```sh
 whisk -v photos 169.254.10.20:backup/
@@ -136,6 +136,8 @@ If the Mac app reports SSH while the command uses Thunderbolt, check the transfe
 Remote-to-remote copies and ignore files are planned.
 
 ## Development
+
+The [Whisk 0.4 Rust library](docs/engine.md) compares and executes reviewed Copy, Update, and Mirror jobs on local storage, SSH, and verified Thunderbolt. PairSync links the library and supplies a [matching private helper](docs/engine.md#peer-and-packaging-boundary). The development CLI supports addition-only copy.
 
 Start with [HANDOFF.md](HANDOFF.md) for the source map, integration contracts, and test matrix. See the [macOS release guide](docs/releasing.md) for packaging, signing and updating the Homebrew cask.
 

@@ -79,7 +79,6 @@ impl FileProgress {
 
 #[derive(Debug, Default)]
 pub struct Filters {
-    pub(crate) stage_receipt: bool,
     pub(crate) sending: Option<Mutex<FileProgress>>,
     pub(crate) receiving: Option<Mutex<FileProgress>>,
     pub expected_file: Option<[u64; 3]>,
@@ -149,21 +148,6 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// Only a pinned, exact selection into a new private container can request this.
-    pub fn request_stage_receipt(&mut self) -> io::Result<()> {
-        if self.ssh_control.is_none()
-            || self.filters.selected.is_empty()
-            || self.destination.trailing_slash
-            || !matches!(self.placement(), Placement::Push | Placement::Pull)
-        {
-            return Err(io::Error::other(
-                "stage receipt requires a pinned remote selection",
-            ));
-        }
-        self.filters.stage_receipt = true;
-        Ok(())
-    }
-
     pub fn new(source: OsString, destination: OsString) -> io::Result<Self> {
         Ok(Self {
             source: Endpoint::parse(source)?,
