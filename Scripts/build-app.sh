@@ -79,8 +79,13 @@ cp Resources/AppIcon.icns "$app/Contents/Resources/"
 if [[ -e .git ]] && revision=$(git rev-parse --verify --short=7 HEAD 2>/dev/null); then
     changes=$(git status --porcelain)
     if [[ -n "$changes" ]]; then revision="$revision (modified)"; fi
-    printf '%s\n' "{\\rtf1\\ansi{\\fonttbl{\\f0 Helvetica;}}\\qc\\f0\\fs22 Git commit $revision}" \
-        > "$app/Contents/Resources/Credits.rtf"
+    # Match the version label: 10-point system font and adaptive control text.
+    cat > "$app/Contents/Resources/Credits.rtf" <<EOF
+{\rtf1\ansi\cocoartf2908{\fonttbl{\f0\fnil .AppleSystemUIFont;}}
+{\colortbl;\red0\green0\blue0;}
+{\*\expandedcolortbl;\cssrgb\c0\c0\c0\c84706\cname controlTextColor;}
+\qc\f0\fs20\cf1 Git commit $revision}
+EOF
 fi
 if ! $notarize; then
     # Sparkle sorts 16d1 before 16, but ignores a hyphenated suffix.
