@@ -2,6 +2,7 @@
 //! session. SSH supplies the trust anchor and verifies the TLS exporter.
 use super::bridge::Bridge;
 use super::*;
+use crate::job::Cancellation;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::{
     ClientConfig, ClientConnection, Connection, RootCertStore, ServerConfig, ServerConnection,
@@ -58,12 +59,12 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 
 pub struct Pipe {
     tls: Connection,
-    socket: TcpStream,
+    socket: Arc<TcpStream>,
     bridge: bool,
 }
 
 impl Pipe {
-    fn handshake(mut tls: Connection, mut socket: TcpStream) -> io::Result<(Self, [u8; 32])> {
+    fn handshake(mut tls: Connection, socket: Arc<TcpStream>) -> io::Result<(Self, [u8; 32])> {
         socket.set_nonblocking(false)?;
         socket.set_nodelay(true)?;
         let deadline = Instant::now() + SETUP;
@@ -73,13 +74,13 @@ impl Pipe {
                 .ok_or(io::ErrorKind::TimedOut)?;
             socket.set_read_timeout(Some(left))?;
             socket.set_write_timeout(Some(left))?;
-            flush_tls(&mut tls, &mut socket)?;
-            if tls.read_tls(&mut socket)? == 0 {
+            flush_tls(&mut tls, &socket)?;
+            if tls.read_tls(&mut socket.as_ref())? == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             tls.process_new_packets().map_err(io::Error::other)?;
         }
-        flush_tls(&mut tls, &mut socket)?;
+        flush_tls(&mut tls, &socket)?;
         let binding = tls
             .export_keying_material([0; 32], b"EXPORTER-Channel-Binding", Some(&[]))
             .map_err(io::Error::other)?;
@@ -110,6 +111,7 @@ impl Pipe {
         addr: SocketAddr,
         cert: Vec<u8>,
         bridge: Option<&Bridge>,
+        cancel: Option<&Cancellation>,
     ) -> io::Result<(Self, [u8; 32])> {
         let mut roots = RootCertStore::empty();
         roots
@@ -126,6 +128,10 @@ impl Pipe {
             Some(b) => b.connect(addr, SETUP)?,
             None => TcpStream::connect_timeout(&addr, SETUP)?,
         };
+        let socket = Arc::new(socket);
+        if let Some(cancel) = cancel {
+            cancel.watch(&socket)?;
+        }
         let (mut pipe, id) = Self::handshake(tls.into(), socket)?;
         pipe.bridge = bridge.is_some();
         Ok((pipe, id))
@@ -134,16 +140,17 @@ impl Pipe {
 
 impl Read for Pipe {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut socket = self.socket.as_ref();
         match &mut self.tls {
-            Connection::Server(c) => rustls::Stream::new(c, &mut self.socket).read(buf),
-            Connection::Client(c) => rustls::Stream::new(c, &mut self.socket).read(buf),
+            Connection::Server(c) => rustls::Stream::new(c, &mut socket).read(buf),
+            Connection::Client(c) => rustls::Stream::new(c, &mut socket).read(buf),
         }
     }
 }
 
-fn flush_tls(tls: &mut Connection, socket: &mut TcpStream) -> io::Result<()> {
+fn flush_tls(tls: &mut Connection, mut socket: &TcpStream) -> io::Result<()> {
     while tls.wants_write() {
-        if tls.write_tls(socket)? == 0 {
+        if tls.write_tls(&mut socket)? == 0 {
             return Err(io::ErrorKind::WriteZero.into());
         }
     }
@@ -157,7 +164,7 @@ impl Write for Pipe {
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
-        flush_tls(&mut self.tls, &mut self.socket)
+        flush_tls(&mut self.tls, &self.socket)
     }
 }
 
@@ -202,7 +209,7 @@ impl Offer {
                         return Err(io::Error::other("unexpected Thunderbolt peer"));
                     }
                     let tls = ServerConnection::new(self.config).map_err(io::Error::other)?;
-                    let (mut pipe, id) = Pipe::handshake(tls.into(), socket)?;
+                    let (mut pipe, id) = Pipe::handshake(tls.into(), Arc::new(socket))?;
                     pipe.bridge = self.expected.is_some();
                     return Ok((pipe, id));
                 }
@@ -294,8 +301,9 @@ pub(super) fn pinned(
     ssh: &mut (impl Read + Write),
     bridge: &Bridge,
     peer: Ipv4Addr,
+    cancel: &Cancellation,
 ) -> io::Result<Pipe> {
-    connect(ssh, Mode::Direct, "", Some(bridge), Some(peer))?
+    connect(ssh, Mode::Direct, "", Some(bridge), Some((peer, cancel)))?
         .ok_or_else(|| io::Error::other("verified Thunderbolt connection unavailable"))
 }
 
@@ -304,7 +312,7 @@ fn connect(
     mode: Mode,
     host: &str,
     bridge: Option<&Bridge>,
-    pinned: Option<Ipv4Addr>,
+    pinned: Option<(Ipv4Addr, &Cancellation)>,
 ) -> io::Result<Option<Pipe>> {
     if mode == Mode::Ssh {
         return Ok(None);
@@ -327,7 +335,7 @@ fn connect(
                     .to_socket_addrs()
                     .is_ok_and(|mut ips| ips.any(|a| a == addr))
         }
-        1 => pinned.map_or(true, |peer| peer == ip) && bridge.is_some_and(|b| b.reaches(ip)),
+        1 => pinned.map_or(true, |(peer, _)| peer == ip) && bridge.is_some_and(|b| b.reaches(ip)),
         _ => false,
     };
     if port < 1024 || !allowed {
@@ -335,7 +343,12 @@ fn connect(
         return Ok(None);
     }
     ssh.write_all(&[1])?;
-    let result = Pipe::connect(addr, cert, bridge.filter(|_| kind == 1));
+    let result = Pipe::connect(
+        addr,
+        cert,
+        bridge.filter(|_| kind == 1),
+        pinned.map(|(_, cancel)| cancel),
+    );
     ssh.write_all(&[u8::from(result.is_ok())])?;
     if let Ok((_, binding)) = &result {
         ssh.write_all(binding)?;
@@ -476,12 +489,46 @@ mod tests {
             let mut cert = vec![0; u16::from_be_bytes(wire::read(&mut ssh).unwrap()) as usize];
             ssh.read_exact(&mut cert).unwrap();
             ssh.write_all(&[1]).unwrap();
-            let (_pipe, mut binding) = Pipe::connect((ip, port).into(), cert, None).unwrap();
+            let (_pipe, mut binding) = Pipe::connect((ip, port).into(), cert, None, None).unwrap();
             binding[0] ^= 1;
             ssh.write_all(&[1]).unwrap();
             ssh.write_all(&binding).unwrap();
             assert_eq!(wire::read::<1>(&mut ssh).unwrap(), [0]);
         }));
+    }
+
+    #[test]
+    fn cancel_stalled_tls_reads_and_writes() -> io::Result<()> {
+        for write in [false, true] {
+            let cancel = Cancellation::default();
+            let offer = Offer::new(Ipv4Addr::LOCALHOST)?;
+            let addr = offer.listener.local_addr()?;
+            let cert = offer.cert.to_vec();
+            let server = thread::spawn(move || offer.accept());
+            let (mut client, _) = Pipe::connect(addr, cert, None, Some(&cancel))?;
+            let (_server, _) = server.join().unwrap()?;
+            // Keep the peer idle and bound the test if cancellation regresses.
+            socket2::SockRef::from(client.socket.as_ref()).set_send_buffer_size(8192)?;
+            client.socket.set_read_timeout(Some(SETUP))?;
+            client.socket.set_write_timeout(Some(SETUP))?;
+            let buf = vec![0; 8 * MIB];
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(100));
+                    cancel.cancel();
+                });
+                let start = Instant::now();
+                let result = if write {
+                    client.write_all(&buf)
+                } else {
+                    client.read_exact(&mut [0])
+                };
+                assert!(cancel.check().is_err());
+                assert!(start.elapsed() < Duration::from_secs(1));
+                assert_ne!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            });
+        }
+        Ok(())
     }
 
     #[test]
@@ -493,7 +540,7 @@ mod tests {
             let cert = offer.cert.to_vec();
             thread::scope(|scope| {
                 let reader = scope.spawn(move || offer.accept().unwrap());
-                let (_client, id) = Pipe::connect(addr, cert, None).unwrap();
+                let (_client, id) = Pipe::connect(addr, cert, None, None).unwrap();
                 let (server, peer) = reader.join().unwrap();
                 assert_eq!(id, peer);
                 assert_eq!(server.bridge, expected.is_some());
@@ -511,7 +558,7 @@ mod tests {
         let cert = offer.cert.to_vec();
         thread::scope(|scope| {
             let reader = scope.spawn(move || offer.accept().unwrap());
-            let (mut client, id) = Pipe::connect(addr, cert, None).unwrap();
+            let (mut client, id) = Pipe::connect(addr, cert, None, None).unwrap();
             let (server, peer) = reader.join().unwrap();
             assert_eq!(id, peer);
             let source = Source {

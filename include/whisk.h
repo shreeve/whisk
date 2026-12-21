@@ -11,12 +11,15 @@ extern "C" {
 /* One job per review. Blocking calls run on a worker. Only cancel and progress
  * may overlap another call. Keep the job alive until all calls return.
  * Release each non-null returned UTF-8 JSON string once with whisk_free.
- * NULL or {"error":string,"cancelled":bool} indicates failure. Never retry
- * execution; inspect the saved job ID after an interruption. */
+ * NULL or {"error":string,"cancelled":bool,"unpublished":bool} indicates failure.
+ * Only unpublished=true from execute confirms that nothing was published
+ * and no private job remains. Otherwise retain the ID for inspection.
+ * Never retry execution. */
 typedef struct WhiskJob WhiskJob;
 WhiskJob *whisk_job_new_v1(void);
 /* Snapshot: {phase:Preparing|Staging|Publishing|Verifying,entries,bytes,
- * processed,published}. Logical staging bytes can adjust on retry or skip.
+ * processed,published}. Preparing entries count comparison rows, then rows
+ * checked for execution. Logical staging bytes can adjust on retry or skip.
  * A snapshot never confirms completion. */
 char *whisk_job_progress(const WhiskJob *job);
 void whisk_job_cancel(const WhiskJob *job);
@@ -24,7 +27,7 @@ void whisk_job_free(WhiskJob *job);
 void whisk_free(char *json);
 
 /* One fresh job per call. remote is the pinned pull endpoint JSON described
- * below with route "ssh". List returns [{name,directory,size,seconds,nanos,
+ * below with route "ssh". List returns [{name,directory,symlink,size,seconds,nanos,
  * version}]; version is an opaque string for regular files and null otherwise.
  * Preview requires the exact listed name, size, and version. allow_large must
  * be 0 or 1; 1 requires consent above 25,000,000 bytes. Pass a private 0700

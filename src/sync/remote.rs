@@ -123,13 +123,18 @@ pub struct RemoteApproved {
 }
 
 impl Endpoint {
-    fn connect(&self) -> io::Result<Connection> {
+    fn connect(&self, cancel: &Cancellation) -> io::Result<Connection> {
         Connection::open(
             &self.host,
             self.control.as_deref(),
             &self.helper,
             self.route,
+            cancel,
         )
+        .or_else(|e| {
+            cancel.check()?;
+            Err(e)
+        })
     }
 
     pub fn compare(&self, request: &Request, cancel: &Cancellation) -> io::Result<RemoteReview> {
@@ -139,7 +144,7 @@ impl Endpoint {
         if !request.source.is_absolute() || !request.destination.is_absolute() {
             return Err(io::Error::other("remote sync requires absolute roots"));
         }
-        let mut io = self.connect()?;
+        let mut io = self.connect(cancel)?;
         let transport = io.transport()?;
         cancel.check()?;
         put_request(&mut io, self.direction, request)?;
@@ -185,13 +190,17 @@ impl Endpoint {
         })
     }
 
-    pub(crate) fn recovery_path(&self, destination: &Path) -> io::Result<PathBuf> {
+    pub(crate) fn recovery_path(
+        &self,
+        destination: &Path,
+        cancel: &Cancellation,
+    ) -> io::Result<PathBuf> {
         if self.direction != Direction::Push || !destination.is_absolute() {
             return Err(invalid());
         }
         let mut data = Vec::new();
         put_path(&mut data, destination)?;
-        let mut io = self.connect()?;
+        let mut io = self.connect(cancel)?;
         send(&mut io, b"HOME", &data)?;
         expect(&mut io, b"PATH")?;
         let storage = path(&mut io)?;
@@ -205,6 +214,7 @@ impl Endpoint {
         destination: &Path,
         recovery: &Path,
         id: &str,
+        cancel: &Cancellation,
     ) -> io::Result<Connection> {
         if !destination.is_absolute() || !recovery.is_absolute() {
             return Err(io::Error::other("remote recovery requires absolute paths"));
@@ -213,7 +223,7 @@ impl Endpoint {
         put_path(&mut data, destination)?;
         put_path(&mut data, recovery)?;
         put_path(&mut data, Path::new(id))?;
-        let mut io = self.connect()?;
+        let mut io = self.connect(cancel)?;
         send(&mut io, command, &data)?;
         Ok(io)
     }
@@ -225,10 +235,21 @@ impl Endpoint {
         recovery: &Path,
         id: &str,
     ) -> io::Result<CopyOutcome> {
+        self.inspect_copy_with_cancel(destination, recovery, id, &Cancellation::default())
+    }
+
+    pub fn inspect_copy_with_cancel(
+        &self,
+        destination: &Path,
+        recovery: &Path,
+        id: &str,
+        cancel: &Cancellation,
+    ) -> io::Result<CopyOutcome> {
+        cancel.check()?;
         if self.direction == Direction::Pull {
             return super::inspect_copy(destination, recovery, id);
         }
-        let mut io = self.journal_request(b"INFO", destination, recovery, id)?;
+        let mut io = self.journal_request(b"INFO", destination, recovery, id, cancel)?;
         expect(&mut io, b"DONE")?;
         let result = codec::outcome(&mut io)?;
         io.finish()?;
@@ -244,10 +265,28 @@ impl Endpoint {
         id: &str,
         inspected: &CopyOutcome,
     ) -> io::Result<()> {
+        self.acknowledge_interrupted_copy_with_cancel(
+            destination,
+            recovery,
+            id,
+            inspected,
+            &Cancellation::default(),
+        )
+    }
+
+    pub fn acknowledge_interrupted_copy_with_cancel(
+        &self,
+        destination: &Path,
+        recovery: &Path,
+        id: &str,
+        inspected: &CopyOutcome,
+        cancel: &Cancellation,
+    ) -> io::Result<()> {
+        cancel.check()?;
         if self.direction == Direction::Pull {
             return super::acknowledge_interrupted_copy(destination, recovery, id, inspected);
         }
-        let mut io = self.journal_request(b"ACK!", destination, recovery, id)?;
+        let mut io = self.journal_request(b"ACK!", destination, recovery, id, cancel)?;
         put_outcome(&mut io, inspected)?;
         expect(&mut io, b"OKAY")?;
         io.finish()
@@ -375,17 +414,19 @@ impl RemoteApproved {
     }
 
     pub fn execute(self, current: &Request, recovery: &Path) -> io::Result<CopyOutcome> {
-        self.job.current(current)?;
+        self.job.current(current).map_err(unpublished)?;
         if !recovery.is_absolute() {
-            return Err(io::Error::other("expected absolute recovery directory"));
+            return Err(unpublished(io::Error::other(
+                "expected absolute recovery directory",
+            )));
         }
         #[cfg(target_os = "macos")]
-        let _policy = scan::inhibit_hydration()?;
+        let _policy = scan::inhibit_hydration().map_err(unpublished)?;
         let channel = self.job.channel;
         let cancel = &self.job.cancel;
         let outcome = match self.approval {
             Approval::Pull(approved) => {
-                channel.check(b"EXEC", &[])?;
+                channel.check(b"EXEC", &[]).map_err(unpublished)?;
                 let result = approved.execute(current, recovery)?;
                 channel.check(b"STOP", &[])?;
                 result
@@ -418,10 +459,11 @@ impl RemoteApproved {
                     }
                     Err(invalid())
                 };
-                if &reader.serve(io, current, cancel, Some(&mut authorize))? != b"DONE" {
-                    return Err(invalid());
+                match &reader.serve(io, current, cancel, Some(&mut authorize))? {
+                    b"DONE" => codec::outcome(io),
+                    b"NONE" => Err(unpublished_reply(io, &self.id)?),
+                    _ => Err(invalid()),
                 }
-                codec::outcome(io)
             })?,
         };
         channel.finish()?;
@@ -430,6 +472,36 @@ impl RemoteApproved {
         }
         Ok(outcome)
     }
+}
+
+// Only a complete reply for this EXEC can retire the controller's locator.
+fn unpublished_reply(io: &mut impl io::Read, id: &str) -> io::Result<io::Error> {
+    if wire::read::<32>(io)? != id.as_bytes() {
+        return Err(invalid());
+    }
+    let cancelled = flag(io)?;
+    let detail = wire::failure(io)?;
+    Ok(unpublished(if cancelled {
+        io::Error::new(io::ErrorKind::Interrupted, detail)
+    } else {
+        detail
+    }))
+}
+
+#[test]
+fn a_clean_stop_requires_the_complete_matching_reply() {
+    let id = "a".repeat(32);
+    let mut reply = id.as_bytes().to_vec();
+    reply.push(1);
+    wire::path(&mut reply, OsStr::new("job cancelled")).unwrap();
+    for n in 0..reply.len() {
+        assert!(unpublished_reply(&mut &reply[..n], &id).is_err());
+    }
+    assert!(unpublished_reply(&mut &reply[..], &"b".repeat(32)).is_err());
+    let e = unpublished_reply(&mut &reply[..], &id).unwrap();
+    assert!(is_unpublished(&e));
+    assert_eq!(e.kind(), io::ErrorKind::Interrupted);
+    assert!(e.to_string().contains("job cancelled"));
 }
 
 fn receiver(channel: &Channel, req: &Request, cancel: &Cancellation) -> io::Result<()> {
@@ -488,8 +560,17 @@ fn receiver(channel: &Channel, req: &Request, cancel: &Cancellation) -> io::Resu
         }
         Ok(storage)
     })?;
-    let outcome = approved.execute(req, &recovery)?;
-    channel.with(|io| put_outcome(io, &outcome))
+    let id = approved.id().to_owned();
+    match approved.execute(req, &recovery) {
+        Ok(outcome) => channel.with(|io| put_outcome(io, &outcome)),
+        Err(e) if is_unpublished(&e) => channel.with(|io| {
+            let mut data = id.into_bytes();
+            data.push(u8::from(e.kind() == io::ErrorKind::Interrupted));
+            wire::path(&mut data, OsStr::new(&e.to_string()))?;
+            send(io, b"NONE", &data)
+        }),
+        Err(e) => Err(e),
+    }
 }
 
 fn send_path(io: &mut Connection, storage: &Path) -> io::Result<()> {

@@ -12,6 +12,7 @@ const CHUNK: usize = 256 * 1024;
 pub struct BrowseItem {
     pub name: OsString,
     pub directory: bool,
+    pub symlink: bool,
     pub size: u64,
     pub mtime: (i64, i64),
     /// Only a regular file can be requested for preview.
@@ -79,7 +80,7 @@ impl Endpoint {
                 "browsing requires a pinned SSH connection",
             ));
         }
-        self.connect()
+        self.connect(cancel)
     }
 
     /// List one folder. Links are literal entries even when their target is a directory.
@@ -115,6 +116,7 @@ impl Endpoint {
                         items.push(BrowseItem {
                             name,
                             directory: stamp.kind == Kind::Dir,
+                            symlink: stamp.kind == Kind::Link,
                             size: stamp.size,
                             mtime: stamp.mtime,
                             version: (stamp.kind == Kind::File).then(|| version(&root, &stamp)),
@@ -314,6 +316,49 @@ fn transmit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_stalled_browse_bootstrap() -> io::Result<()> {
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        // Accept the mux client but withhold the master's greeting.
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let control = tmp.path().join("master");
+        let listener = UnixListener::bind(&control)?;
+        listener.set_nonblocking(true)?;
+        let endpoint = Endpoint {
+            direction: Direction::Pull,
+            host: "127.0.0.1".into(),
+            control: Some(control),
+            route: Route::Ssh,
+            helper: "/unused".into(),
+        };
+        let cancel = Cancellation::default();
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| tx.send(endpoint.list(Path::new("/"), &cancel)).unwrap());
+            let start = Instant::now();
+            let _master = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(start.elapsed() < Duration::from_secs(3));
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            cancel.cancel();
+            let error = rx
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            Ok(())
+        })
+    }
 
     #[test]
     fn rejects_unpinned_traversal_and_unconfirmed_downloads() {

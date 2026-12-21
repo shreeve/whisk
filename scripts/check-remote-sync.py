@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory() as tmp:
             if control.exists():
                 subprocess.run([*cmd, '-O', 'exit', '127.0.0.1'], timeout=10)
         assert not (root / 'remote/.local/bin/whisk').exists()
-        peers = list((root / 'remote/.local/lib/pairsync').glob('*/engine-10/whisk'))
+        peers = list((root / 'remote/.local/lib/pairsync').glob('*/engine-11/whisk'))
         assert len(peers) == 1
         peer = peers[0]
         protocol = subprocess.check_output([peer, '--whisk-engine-protocol'], text=True).strip()

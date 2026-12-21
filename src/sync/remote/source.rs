@@ -398,11 +398,12 @@ impl Reader {
             cancel.check()?;
             self.root.check_identity()?;
             match &command {
-                b"PROG" if authorize.is_some() && io.is_client() => {
+                b"PROG" if io.is_client() => {
                     let phase = match wire::read::<1>(io)?[0] {
-                        1 => Phase::Staging,
-                        2 => Phase::Publishing,
-                        3 => Phase::Verifying,
+                        0 => Phase::Preparing,
+                        1 if authorize.is_some() => Phase::Staging,
+                        2 if authorize.is_some() => Phase::Publishing,
+                        3 if authorize.is_some() => Phase::Verifying,
                         _ => return Err(invalid()),
                     };
                     let p = Progress {
@@ -412,7 +413,10 @@ impl Reader {
                         processed: number(io)?,
                         published: number(io)? as usize,
                     };
-                    if p.published > p.entries || p.processed > p.bytes {
+                    if p.published > p.entries
+                        || p.processed > p.bytes
+                        || (phase == Phase::Preparing && (p.published != 0 || p.processed != 0))
+                    {
                         return Err(invalid());
                     }
                     cancel.report(p);

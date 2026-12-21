@@ -481,6 +481,9 @@ fn round_trip(base: &Path, endpoint: Endpoint) -> io::Result<()> {
     fs::write(src.join("z-last"), b"kept")?;
     req.scope = Scope::Selected(vec!["volatile".into(), "z-last".into()]);
     let approved = endpoint.compare(&req, &token)?.approve_copy(&req)?;
+    let comparison = token.progress();
+    assert_eq!(comparison.phase, whisk::job::Phase::Preparing);
+    assert_eq!((comparison.entries, comparison.published), (2, 0));
     let first = recovery.join(format!(".whisk-preparing-{}/0", approved.id()));
     let result = std::thread::scope(|scope| -> io::Result<_> {
         let watcher = scope.spawn(|| -> io::Result<()> {
@@ -821,6 +824,8 @@ fn pinned_browse(base: &Path, ep: &Endpoint) -> io::Result<()> {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].name, name);
     assert_eq!(rows[0].size, 25_000_004);
+    assert!(!rows[0].symlink);
+    assert!(rows[1].symlink && !rows[1].directory);
     assert!(rows[1].version.is_none());
     let request = |allow_large| PreviewRequest {
         name,

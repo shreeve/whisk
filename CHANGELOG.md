@@ -4,7 +4,8 @@ Dates use Mountain Time.
 
 ## Unreleased
 
-- Whisk 0.4.0 provides [reviewed Copy, Update, and Mirror](docs/engine.md) through Rust and a C interface for PairSync. One destination writer handles local storage, authenticated SSH, and verified Thunderbolt TLS. Standalone addition-only copy uses `WHISK-8`. The private `pairsync/0.4.0/engine-10` peer requires matching support for selected hard links, single-root journals, wide listings, live edits, extent framing, browsing, progress, destination-volume storage, and pending journal state. Match the static library and helper at build time.
+- Whisk 0.4.0 provides [reviewed Copy, Update, and Mirror](docs/engine.md) through Rust and a C interface for PairSync. One destination writer handles local storage, authenticated SSH, and verified Thunderbolt TLS. Standalone addition-only copy uses `WHISK-8`. The private `pairsync/0.4.0/engine-11` peer requires matching support for comparison and preparation progress and a job-specific response confirming a clean stop before publication. Match the static library and helper at build time.
+- Check private hard-link names created ahead of their review batch during cancellation. Preserve uncertain objects. Interrupt stalled SSH and Thunderbolt transfers on cancellation.
 
 - Publish a single new owner-writable directory by exclusive root rename, including linked files, across Copy, Update, and Mirror. Compare selected source aliases against the destination group and require every destination name for changes. Check all private names and directory inventories, restore directory metadata, and seal late source withdrawals before activation. PairSync packages only the private `whisk-engine` entry point.
 

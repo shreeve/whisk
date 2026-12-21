@@ -4,6 +4,7 @@ use super::scan::{self, Entries, Kind, Listing, Root, Siblings, Stamp};
 use super::{
     store::Store, Action, Cancellation, Mode, Reason, Record, Request, Review, Row, Scope,
 };
+use crate::job::Progress;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -71,6 +72,7 @@ impl Reader {
 struct Planner<'a> {
     request: &'a Request,
     cancel: &'a Cancellation,
+    last_report: std::time::Instant,
     selected: Option<BTreeSet<&'a OsStr>>,
     excluded: HashSet<&'a OsStr>,
     comparator: Comparator,
@@ -240,6 +242,7 @@ pub(super) fn build_from(
         }
         Ok(())
     })?;
+    planner.report(&source)?;
     for group in planner.link_changes.into_values() {
         if group.rows.len() as u64 != group.links {
             for (row, bytes) in group.rows {
@@ -257,6 +260,15 @@ pub(super) fn build_from(
 }
 
 impl<'a> Planner<'a> {
+    fn report(&self, source: &Source) -> io::Result<()> {
+        let snapshot = Progress {
+            entries: self.review.len(),
+            ..Progress::default()
+        };
+        self.cancel.report(snapshot);
+        source.report(snapshot)
+    }
+
     fn new(
         request: &'a Request,
         cancel: &'a Cancellation,
@@ -290,6 +302,7 @@ impl<'a> Planner<'a> {
         Ok(Self {
             request,
             cancel,
+            last_report: std::time::Instant::now(),
             selected,
             excluded,
             comparator: Comparator::default(),
@@ -510,6 +523,10 @@ impl<'a> Planner<'a> {
                 },
                 scratch,
             )?;
+            if self.review.len() % 128 == 0 && self.last_report.elapsed().as_millis() >= 100 {
+                self.report(source)?;
+                self.last_report = std::time::Instant::now();
+            }
         }
         if !self.comparisons.is_empty() {
             return Err(io::Error::other("unconsumed comparisons"));

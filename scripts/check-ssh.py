@@ -190,7 +190,7 @@ def check(root):
     helper.write_text('standalone')
     version = sp.check_output([BIN, '--version'], text=True).split()[1]
     peer = home / '.local/lib/pairsync' / version / 'whisk'
-    engine_id = f'pairsync/{version}/engine-10'
+    engine_id = f'pairsync/{version}/engine-11'
     assert sp.check_output([BIN, '--whisk-protocol'], text=True) == 'WHISK-8\n'
     assert sp.check_output([BIN, '--whisk-engine-protocol'], text=True) == engine_id + '\n'
     engine = home / '.local/lib' / engine_id / 'whisk'

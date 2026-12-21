@@ -28,7 +28,7 @@ unsafe extern "C" fn whisk_list(
                     .to_str()
                     .ok_or_else(|| io::Error::other("non-UTF-8 filename in listing"))?;
                 rows.push(json!({
-                    "name": name, "directory": item.directory, "size": item.size,
+                    "name": name, "directory": item.directory, "symlink": item.symlink, "size": item.size,
                     "seconds": item.mtime.0, "nanos": item.mtime.1, "version": item.version
                 }));
             }

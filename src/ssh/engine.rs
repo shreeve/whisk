@@ -1,12 +1,13 @@
 //! One authenticated session per review. Control, version checks, and final
 //! acknowledgment always use SSH. Only data extents can use the cable.
 use super::{bootstrap, bridge::Bridge, direct, ssh_host, wire, Login, Mode, Session};
+use crate::job::Cancellation;
 use crate::Transport;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
-pub(super) const PROTOCOL: &str = concat!("pairsync/", env!("CARGO_PKG_VERSION"), "/engine-10");
+pub(super) const PROTOCOL: &str = concat!("pairsync/", env!("CARGO_PKG_VERSION"), "/engine-11");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Route {
@@ -66,7 +67,9 @@ impl Connection {
         control: Option<&Path>,
         artifact: &Path,
         route: Route,
+        cancel: &Cancellation,
     ) -> io::Result<Self> {
+        cancel.check()?;
         let host = ssh_host(host)?;
         if !artifact.is_absolute() {
             return Err(io::Error::other("expected an absolute Whisk helper path"));
@@ -89,7 +92,9 @@ impl Connection {
                     .ok_or_else(|| io::Error::other("no verified Thunderbolt route"))?,
             ),
         };
+        cancel.check()?;
         let (_, mut ssh) = Login::start(&host, false, control, PROTOCOL)?;
+        ssh.cancellable(cancel)?;
         bootstrap(&mut ssh, Some(artifact))?;
         let address = wire::get_path(&mut ssh)?;
         let address = address
@@ -108,7 +113,7 @@ impl Connection {
                 let bridge = bridge.unwrap();
                 ssh.write_all(&[Mode::Direct as u8])?;
                 ssh.write_all(&bridge.ip.octets())?;
-                Some(direct::pinned(&mut ssh, &bridge, peer)?)
+                Some(direct::pinned(&mut ssh, &bridge, peer, cancel)?)
             }
         };
         wire::expect(&mut ssh, b"RDY!")?;

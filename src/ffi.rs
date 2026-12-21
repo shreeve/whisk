@@ -188,7 +188,11 @@ unsafe extern "C" fn whisk_free(json: *mut c_char) {
 fn reply(run: impl FnOnce() -> io::Result<Value>) -> *mut c_char {
     catch_unwind(AssertUnwindSafe(|| {
         let value = run().unwrap_or_else(|e| {
-            json!({"error": e.to_string(), "cancelled": e.kind() == io::ErrorKind::Interrupted})
+            json!({
+                "error": e.to_string(),
+                "cancelled": e.kind() == io::ErrorKind::Interrupted,
+                "unpublished": crate::sync::is_unpublished(&e)
+            })
         });
         CString::new(value.to_string()).map_or(ptr::null_mut(), CString::into_raw)
     }))
@@ -288,8 +292,30 @@ unsafe fn with_job(
         // SAFETY: caller retains the opaque handle throughout this call.
         let job = unsafe { job.as_ref() }.ok_or_else(invalid)?;
         let mut state = job.state.lock().map_err(|_| invalid())?;
-        job.cancel.check()?;
-        let result = run(&mut state, &job.cancel);
+        if let Err(e) = job.cancel.check() {
+            // An unused approval cannot have reached EXEC. Never make this
+            // inference for a consumed handle or an interrupted inspection.
+            return Err(if matches!(*state, State::Approved(_)) {
+                *state = State::Spent;
+                crate::sync::unpublished(e)
+            } else {
+                e
+            });
+        }
+        let result = run(&mut state, &job.cancel).map_err(|error| {
+            // Transport reads must not use Interrupted inside read_exact:
+            // std would retry. Classify cancellation at the job boundary.
+            if job.cancel.check().is_ok() || error.kind() == io::ErrorKind::Interrupted {
+                return error;
+            }
+            let clean = crate::sync::is_unpublished(&error);
+            let stopped = io::Error::new(io::ErrorKind::Interrupted, error);
+            if clean {
+                crate::sync::unpublished(stopped)
+            } else {
+                stopped
+            }
+        });
         if result.is_err() {
             *state = State::Spent;
         }
@@ -505,17 +531,19 @@ unsafe extern "C" fn whisk_execute(
             let State::Approved(approved) = std::mem::replace(state, State::Spent) else {
                 return Err(invalid());
             };
-            let (current, endpoint) = request(text(input)?)?;
-            let path = Path::new(text(recovery)?);
+            let (current, endpoint) = text(input)
+                .and_then(request)
+                .map_err(crate::sync::unpublished)?;
+            let path = Path::new(text(recovery).map_err(crate::sync::unpublished)?);
             if !path.is_absolute() {
-                return Err(invalid());
+                return Err(crate::sync::unpublished(invalid()));
             }
             match (approved, endpoint) {
                 (Approval::Local(a), None) => a.execute(&current, path),
                 (Approval::Remote(expected, a), Some(live)) if expected == live => {
                     a.execute(&current, path)
                 }
-                _ => Err(invalid()),
+                _ => Err(crate::sync::unpublished(invalid())),
             }
             .map(|outcome| {
                 let result = receipt(&outcome);
@@ -543,7 +571,7 @@ unsafe extern "C" fn whisk_remote_recovery(
                 State::New if !remote.is_null() && !destination.is_null() => {
                     let peer = endpoint(&serde_json::from_str(text(remote)?)?)?;
                     let socket = pinned_socket(Some(&peer))?;
-                    let storage = peer.recovery_path(Path::new(text(destination)?))?;
+                    let storage = peer.recovery_path(Path::new(text(destination)?), cancel)?;
                     if socket != pinned_socket(Some(&peer))? {
                         return Err(invalid());
                     }
@@ -590,7 +618,7 @@ unsafe extern "C" fn whisk_inspect(
             }
             let socket = pinned_socket(peer.as_ref())?;
             let outcome = match &peer {
-                Some(p) => p.inspect_copy(destination, recovery, id)?,
+                Some(p) => p.inspect_copy_with_cancel(destination, recovery, id, cancel)?,
                 None => inspect_copy(destination, recovery, id)?,
             };
             cancel.check()?;
@@ -639,9 +667,13 @@ unsafe extern "C" fn whisk_acknowledge_interrupted_copy(
             }
             cancel.check()?;
             match peer {
-                Some(p) => {
-                    p.acknowledge_interrupted_copy(&destination, &recovery, &expected, &outcome)?
-                }
+                Some(p) => p.acknowledge_interrupted_copy_with_cancel(
+                    &destination,
+                    &recovery,
+                    &expected,
+                    &outcome,
+                    cancel,
+                )?,
                 None => crate::sync::acknowledge_interrupted_copy(
                     &destination,
                     &recovery,
@@ -923,6 +955,58 @@ mod tests {
             let mut bad = value.clone();
             bad["remote"][key] = json!(invalid);
             assert!(request(&bad.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn transport_cancellation_keeps_the_receiver_diagnostic_and_outcome() {
+        for clean in [false, true] {
+            let job = Job(whisk_job_new_v1());
+            let response = unsafe {
+                read(with_job(job.0, |_, cancel| {
+                    cancel.cancel();
+                    let error =
+                        io::Error::new(io::ErrorKind::ConnectionAborted, "receiver stopped");
+                    Err(if clean {
+                        crate::sync::unpublished(error)
+                    } else {
+                        error
+                    })
+                }))
+            };
+            assert_eq!(response["cancelled"], true);
+            assert_eq!(response["unpublished"], clean);
+            assert_eq!(response["error"], "receiver stopped");
+        }
+    }
+
+    #[test]
+    fn cancellation_before_execution_is_distinct_from_a_missing_journal() {
+        let (temp, request, recovery) = fixture();
+        let input = CString::new(request.to_string()).unwrap();
+        unsafe {
+            let job = Job(whisk_job_new_v1());
+            assert_eq!(read(whisk_compare(job.0, input.as_ptr()))["rows"], 1);
+            let approval = read(whisk_approve(job.0, input.as_ptr(), 0, 0, 0));
+            let id = CString::new(approval["id"].as_str().unwrap()).unwrap();
+            whisk_job_cancel(job.0);
+            let result = read(whisk_execute(job.0, input.as_ptr(), recovery.as_ptr()));
+            assert_eq!(result["cancelled"], true);
+            assert_eq!(result["unpublished"], true, "{result}");
+            let inspector = Job(whisk_job_new_v1());
+            let dst = CString::new(request["destination"].as_str().unwrap()).unwrap();
+            let missing = read(whisk_inspect(
+                inspector.0,
+                ptr::null(),
+                dst.as_ptr(),
+                recovery.as_ptr(),
+                id.as_ptr(),
+            ));
+            assert!(missing["error"].is_string());
+            assert_eq!(missing["unpublished"], false);
+        }
+        for dir in ["private", "out"] {
+            assert_eq!(fs::read_dir(temp.path().join(dir)).unwrap().count(), 0);
         }
     }
 

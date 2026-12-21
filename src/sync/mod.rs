@@ -38,6 +38,27 @@ use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 
+// Only the receiver can attest that execution stopped before publication
+// and left no private job behind. Neither errno nor a missing receipt proves it.
+#[derive(Debug)]
+struct Unpublished(io::Error);
+
+impl std::fmt::Display for Unpublished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for Unpublished {}
+
+pub(crate) fn unpublished(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), Unpublished(error))
+}
+
+pub(crate) fn is_unpublished(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<Unpublished>())
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Mode {
     /// Every selected top-level name must be absent at the destination.

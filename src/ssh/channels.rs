@@ -1,6 +1,8 @@
 //! Short-lived, private OpenSSH master. Extra sessions may only join this
 //! login. They relay bytes to the peer over a private Unix socket.
 use super::*;
+use crate::job::Cancellation;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use tempfile::TempDir;
@@ -35,6 +37,7 @@ pub struct Session {
     child: Child,
     tx: Option<ChildStdin>,
     rx: ChildStdout,
+    cancel: Option<Cancellation>,
 }
 
 impl Session {
@@ -46,7 +49,19 @@ impl Session {
             tx: child.stdin.take(),
             rx: child.stdout.take().unwrap(),
             child,
+            cancel: None,
         })
+    }
+
+    // A mux master can retain both of the child's pipe ends. Killing the
+    // passenger alone won't release a blocked read or a full-pipe write.
+    pub(super) fn cancellable(&mut self, cancel: &Cancellation) -> io::Result<()> {
+        use rustix::fs::{fcntl_setfl, OFlags};
+        self.cancel = Some(cancel.clone());
+        cancel.check()?;
+        fcntl_setfl(&self.rx, OFlags::NONBLOCK)?;
+        fcntl_setfl(self.tx.as_ref().unwrap(), OFlags::NONBLOCK)?;
+        Ok(())
     }
 
     // On a failed push, SSH can still carry the receiver's explanation.
@@ -84,10 +99,20 @@ impl Session {
 
     pub fn finish(mut self) -> io::Result<()> {
         self.tx.take();
-        if self.rx.read(&mut [0])? != 0 {
+        if self.read(&mut [0])? != 0 {
             return Err(io::Error::other("unexpected trailing SSH output"));
         }
-        let status = self.child.wait()?;
+        let status = if let Some(cancel) = &self.cancel {
+            loop {
+                cancel.check()?;
+                if let Some(status) = self.child.try_wait()? {
+                    break status;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        } else {
+            self.child.wait()?
+        };
         if !status.success() {
             return Err(io::Error::other(format!("ssh exited with {status}")));
         }
@@ -101,24 +126,67 @@ impl Drop for Session {
         // A failed data socket can close before ssh delivers the remote
         // diagnostic on stderr. Give it a bounded chance to drain on error.
         let deadline = Instant::now() + Duration::from_millis(250);
-        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        while matches!(self.child.try_wait(), Ok(None))
+            && Instant::now() < deadline
+            && !self.cancel.as_ref().is_some_and(|c| c.check().is_err())
+        {
             thread::sleep(Duration::from_millis(5));
         }
-        if self.child.try_wait().ok().flatten().is_none() {
+        if matches!(self.child.try_wait(), Ok(None)) {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
     }
 }
 
+fn pipe_io<T: AsRawFd>(
+    pipe: &mut T,
+    cancel: Option<&Cancellation>,
+    events: libc::c_short,
+    mut transfer: impl FnMut(&mut T) -> io::Result<usize>,
+) -> io::Result<usize> {
+    let Some(cancel) = cancel else {
+        return transfer(pipe);
+    };
+    loop {
+        // read_exact, write_all, and read_line retry Interrupted indefinitely.
+        cancel
+            .check()
+            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?;
+        match transfer(pipe) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            result => return result,
+        }
+        let mut fd = libc::pollfd {
+            fd: pipe.as_raw_fd(),
+            events,
+            revents: 0,
+        };
+        // SAFETY: one live descriptor, borrowed until poll returns.
+        if unsafe { libc::poll(&mut fd, 1, 50) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+}
+
 impl Read for Session {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.rx.read(buf)
+        pipe_io(&mut self.rx, self.cancel.as_ref(), libc::POLLIN, |rx| {
+            rx.read(buf)
+        })
     }
 }
 impl Write for Session {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.tx.as_mut().unwrap().write(buf)
+        pipe_io(
+            self.tx.as_mut().unwrap(),
+            self.cancel.as_ref(),
+            libc::POLLOUT,
+            |tx| tx.write(buf),
+        )
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -267,4 +335,67 @@ pub fn relay() -> io::Result<()> {
         output.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stalled(script: &str, cancel: &Cancellation) -> io::Result<Session> {
+        let mut ssh = Session::start(
+            Command::new("/bin/sh")
+                .args(["-c", script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped()),
+        )?;
+        ssh.cancellable(cancel)?;
+        Ok(ssh)
+    }
+
+    fn cancel_during(cancel: &Cancellation, run: impl FnOnce() -> io::Result<()>) -> io::Error {
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(50));
+                cancel.cancel();
+            });
+            let start = Instant::now();
+            let result = run();
+            assert!(start.elapsed() < Duration::from_secs(1));
+            result.unwrap_err()
+        })
+    }
+
+    #[test]
+    fn cancel_stalled_ssh_pipes_held_by_master() -> io::Result<()> {
+        for write in [false, true] {
+            let cancel = Cancellation::default();
+            let mut ssh = stalled("exec sleep 3", &cancel)?;
+            // Give the passenger pipes held by an independent, live process.
+            let mut master = stalled("exit 0", &Cancellation::default())?;
+            std::mem::swap(&mut ssh.child, &mut master.child);
+            ssh.child.wait()?;
+            let error = cancel_during(&cancel, move || {
+                if write {
+                    ssh.write_all(&vec![0; 4 * MIB])
+                } else {
+                    ssh.read_exact(&mut [0])
+                }
+            });
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+            assert!(master.child.try_wait()?.is_none());
+            master.child.kill()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_stalled_ssh_finish_after_eof() -> io::Result<()> {
+        let cancel = Cancellation::default();
+        let mut ssh = stalled("exec >&-; exec sleep 3", &cancel)?;
+        assert_eq!(ssh.read(&mut [0])?, 0);
+        assert!(ssh.child.try_wait()?.is_none());
+        let error = cancel_during(&cancel, || ssh.finish());
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        Ok(())
+    }
 }

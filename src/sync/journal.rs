@@ -249,26 +249,48 @@ impl Transaction {
         review: &super::Review,
         anchors: usize,
     ) -> io::Result<Self> {
+        // Never dismiss evidence for the same ID, even if another job
+        // interlocks this store before we can create a preparation.
+        let name = format!(".whisk-preparing-{id}");
+        absent(&root.fd, OsStr::new(&receipt(id)?))?;
+        absent(&root.fd, OsStr::new(&name))?;
+        absent(&root.fd, OsStr::new(&format!(".whisk-interrupted-{id}")))?;
+        let mut outstanding = false;
         for entry in fs::Dir::read_from(&root.fd)? {
             let entry = entry?;
-            let name = entry.file_name().to_bytes();
-            if name == PENDING.as_bytes() {
-                let id = pending_id(root, dest)?;
-                return Err(io::Error::other(format!(
-                    "Inspect interrupted job {id} before copying."
-                )));
-            }
-            if name.starts_with(b".stage-") {
-                return Err(io::Error::other(
-                    "inspect outstanding recovery work before copying",
+            let bytes = entry.file_name().to_bytes();
+            if bytes == PENDING.as_bytes() {
+                let (job, same_destination) = pending_id(root, dest)?;
+                let location = if same_destination {
+                    ""
+                } else {
+                    " in its original destination"
+                };
+                let error = io::Error::other(format!(
+                    "Inspect interrupted job {job}{location} before copying."
                 ));
+                return Err(if job != id && root.revalidate().is_ok() {
+                    super::unpublished(error)
+                } else {
+                    error
+                });
             }
+            outstanding |= bytes.starts_with(b".stage-");
         }
-        absent(&root.fd, OsStr::new(&receipt(id)?))?;
+        root.revalidate()?;
+        if outstanding {
+            return Err(super::unpublished(io::Error::other(
+                "inspect outstanding recovery work before copying",
+            )));
+        }
         // A preparatory stage cannot have published anything. Only the
         // transition to PENDING interlocks subsequent writers after a crash.
-        let name = format!(".whisk-preparing-{id}");
-        fs::mkdirat(&root.fd, name.as_str(), Mode::from_raw_mode(0o700))?;
+        if let Err(error) = fs::mkdirat(&root.fd, name.as_str(), Mode::from_raw_mode(0o700)) {
+            if root.revalidate().is_ok() && absent(&root.fd, OsStr::new(&name)).is_ok() {
+                return Err(super::unpublished(error.into()));
+            }
+            return Err(error.into());
+        }
         let dir = openat(&root.fd, name.as_str(), DIRECTORY, Mode::empty())?.into();
         private(&dir, true)?;
         let mut intent = create(&dir, "intent", id)?;
@@ -430,6 +452,13 @@ impl Transaction {
                 self.intent.file.get_ref(),
                 stamp,
             )?;
+        } else {
+            // A cancelled batch can precede the seal. The name must still
+            // refer to our open journal before discard may unlink it.
+            let intent = self.intent.file.get_ref();
+            private(intent, false)?;
+            let stamp = scan::metadata(fs::fstat(intent)?)?;
+            scan::check_regular(&self.dir, OsStr::new("intent"), intent, &stamp)?;
         }
         let name = OsStr::new("installed");
         let stamp = scan::lookup(&self.dir, name)?;
@@ -525,40 +554,9 @@ impl Transaction {
 
     /// Only before activation. Any unaccounted slot keeps the preparation
     /// directory for inspection; never remove a directory recursively.
-    pub(super) fn discard(
-        &self,
-        root: &Root,
-        staged: &Store,
-        batch: impl Iterator<Item = Record>,
-    ) -> io::Result<()> {
+    pub(super) fn discard(&self, root: &Root) -> io::Result<()> {
         if self.name == PENDING {
             return Err(invalid());
-        }
-        self.check_location(root)?;
-        let mut groups = std::collections::HashMap::new();
-        for (i, record) in super::records(staged).chain(batch.map(Ok)).enumerate() {
-            let item = record?;
-            if mutation::private_slot(&item) {
-                if let Some(mut stamp) = item.destination {
-                    let slot = i.to_string();
-                    let name = OsStr::new(&slot);
-                    if stamp.kind == Kind::File && stamp.links > 1 {
-                        let removed = groups.entry((stamp.dev, stamp.ino)).or_insert(0u64);
-                        let actual = scan::lookup(&self.dir, name)?;
-                        if *removed > 0 {
-                            stamp.ctime = actual.ctime;
-                        }
-                        stamp.links = stamp.links.checked_sub(*removed).ok_or_else(invalid)?;
-                        if actual != stamp {
-                            return Err(invalid());
-                        }
-                        fs::unlinkat(&self.dir, name, fs::AtFlags::empty())?;
-                        *removed += 1;
-                    } else {
-                        super::stage::remove_new_slot(&self.dir, name, &stamp)?;
-                    }
-                }
-            }
         }
         check_count(&self.dir, 0)?;
         self.check_location(root)?;
@@ -699,7 +697,7 @@ type Header = (String, u64, u64, usize, usize, usize);
 
 // A client without a saved locator can discover the ID for this destination.
 // This is only a hint: inspection still has to reconcile the full journal.
-fn pending_id(root: &Root, dest: &Root) -> io::Result<String> {
+fn pending_id(root: &Root, dest: &Root) -> io::Result<(String, bool)> {
     let dir = openat(&root.fd, PENDING, DIRECTORY, Mode::empty())?.into();
     private(&dir, true)?;
     let mut intent = reader(&dir, "intent")?;
@@ -710,12 +708,7 @@ fn pending_id(root: &Root, dest: &Root) -> io::Result<String> {
     if xxh3_64_with_seed(&buf, xxh3_64(job.as_bytes())) != stored {
         return Err(invalid());
     }
-    if (dev, ino) != (dest.initial.dev, dest.initial.ino) {
-        return Err(io::Error::other(format!(
-            "Inspect interrupted job {job} in its original destination before copying."
-        )));
-    }
-    Ok(job)
+    Ok((job, (dev, ino) == (dest.initial.dev, dest.initial.ino)))
 }
 
 fn read_record(input: &mut BufReader<File>, buf: &mut Vec<u8>) -> io::Result<u64> {

@@ -347,9 +347,10 @@ impl Group {
     // Link creation can run ahead of the journal. Remove only the exact
     // private names created so far, checking the pinned inode after each
     // unlink. A partial source withdrawal cannot change a sealed link count.
-    fn remove_tree_links(
+    fn remove_links(
         &self,
-        tree: &tree::Branch,
+        dir: &std::fs::File,
+        branch: Option<&tree::Branch>,
         missing: Option<&HashSet<PathBuf>>,
         withdrawn: &mut HashSet<PathBuf>,
     ) -> io::Result<()> {
@@ -357,7 +358,7 @@ impl Group {
             return Ok(());
         };
         let paths = &self.slots[..expected.links as usize];
-        let first = &paths[0].1;
+        let (index, first) = &paths[0];
         if withdrawn.contains(first) {
             return Ok(());
         }
@@ -371,13 +372,12 @@ impl Group {
             }
             require(count == paths.len(), "partial hard-link withdrawal")?;
         }
-        let parent = tree.parent(first)?;
-        let file = scan::open_regular(&parent, first.file_name().unwrap(), &expected)?;
-        for (_, path) in paths.iter().rev() {
-            let dir = tree.parent(path)?;
-            let name = path.file_name().unwrap();
-            scan::check_regular(&dir, name, &file, &expected)?;
-            rustix::fs::unlinkat(&*dir, name, rustix::fs::AtFlags::empty())?;
+        let (parent, name) = tree::slot(dir, branch, first, *index)?;
+        let file = scan::open_regular(&parent, &name, &expected)?;
+        for (index, path) in paths.iter().rev() {
+            let (parent, name) = tree::slot(dir, branch, path, *index)?;
+            scan::check_regular(&parent, &name, &file, &expected)?;
+            rustix::fs::unlinkat(&*parent, &*name, rustix::fs::AtFlags::empty())?;
             withdrawn.insert(path.clone());
             expected.links -= 1;
             if expected.links > 0 {
@@ -728,16 +728,20 @@ impl ApprovedCopy {
         mut observe: impl FnMut(usize, &Transaction) -> io::Result<()>,
         before_tree_rename: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<CopyOutcome> {
-        self.review.current(current)?;
+        self.review.current(current).map_err(super::unpublished)?;
         #[cfg(target_os = "macos")]
-        let _policy = scan::inhibit_hydration()?;
+        let _policy = scan::inhibit_hydration().map_err(super::unpublished)?;
         let source = &self.review.source;
         let destination = &self.review.destination;
-        source.check_identity()?;
-        destination.check_identity()?;
-        source.check_pair(destination)?;
-        let private = journal::lock(recovery, destination)?;
-        source.check_pair(&private)?;
+        let private = (|| {
+            source.check_identity()?;
+            destination.check_identity()?;
+            source.check_pair(destination)?;
+            let private = journal::lock(recovery, destination)?;
+            source.check_pair(&private)?;
+            Ok(private)
+        })()
+        .map_err(super::unpublished)?;
         let totals = CopyTotals {
             entries: self.count,
             bytes: self.review.summary.bytes_to_copy,
@@ -808,7 +812,6 @@ impl ApprovedCopy {
                 }
             }
         };
-        check_nonempty()?;
         let mut targets = Targets::default();
         let mut groups: HashMap<(u64, u64), Group> = HashMap::new();
         let mut metadata_names: HashMap<(u64, u64), Vec<PathBuf>> = HashMap::new();
@@ -816,65 +819,78 @@ impl ApprovedCopy {
         let mut writable_root = false;
         let mut deferred = Store::new();
         let mut removals = Store::new();
-        for item in checked_rows(&self.review.records, source, cancel, false) {
-            cancel.check()?;
-            let (item, present) = item?;
-            let present = present.map(Version::strict).transpose()?;
-            targets.remember(&item)?;
-            if let Some(s) = item.source.as_ref().filter(|s| s.kind == Kind::Dir) {
-                work.directories.remember(&item.row.path, s)?;
-                // Moving a directory across parents can require write access
-                // to that directory. Never relax its final mode for a rename.
-                if item.row.path.parent() == Some(Path::new("")) {
-                    writable_root = item.row.action == Action::Add && s.mode & 0o200 != 0;
-                }
-            }
-            if item.row.action == Action::Delete {
-                targets.check_extra(source, &work.directories, &item.row.path)?;
-                targets.check(destination, &item)?;
-                removals.push(item, || source.scratch(destination))?;
-            } else if mutation::private_slot(&item) || mutation::in_place(&item) {
-                if let Some(s) = item
-                    .source
-                    .as_ref()
-                    .filter(|s| s.kind == Kind::File && mutation::private_slot(&item))
-                {
-                    if s.links > 1 {
-                        groups
-                            .entry((s.dev, s.ino))
-                            .or_default()
-                            .slots
-                            .push((file_index, item.row.path.clone()));
+        let mut preflight = || -> io::Result<()> {
+            let mut checked = CopyTotals {
+                entries: 0,
+                bytes: work.totals.bytes,
+            };
+            progress(Phase::Preparing, checked, 0, 0)?;
+            check_nonempty()?;
+            for item in checked_rows(&self.review.records, source, cancel, false) {
+                cancel.check()?;
+                let (item, present) = item?;
+                let present = present.map(Version::strict).transpose()?;
+                targets.remember(&item)?;
+                if let Some(s) = item.source.as_ref().filter(|s| s.kind == Kind::Dir) {
+                    work.directories.remember(&item.row.path, s)?;
+                    // Moving a directory across parents can require write access
+                    // to that directory. Never relax its final mode for a rename.
+                    if item.row.path.parent() == Some(Path::new("")) {
+                        writable_root = item.row.action == Action::Add && s.mode & 0o200 != 0;
                     }
-                    file_index += 1;
                 }
-                if present == Some(false) || work.inputs(source).skipped(&item) {
-                    work.skip(&item);
-                } else if present.is_some() || work.present(source, &item)? {
+                if item.row.action == Action::Delete {
+                    targets.check_extra(source, &work.directories, &item.row.path)?;
                     targets.check(destination, &item)?;
-                }
-                if mutation::in_place(&item) {
-                    let old = item.destination.as_ref().unwrap();
-                    if old.kind == Kind::File && old.links > 1 {
-                        metadata_names
-                            .entry((old.dev, old.ino))
-                            .or_default()
-                            .push(item.row.path.clone());
+                    removals.push(item, || source.scratch(destination))?;
+                } else if mutation::private_slot(&item) || mutation::in_place(&item) {
+                    if let Some(s) = item
+                        .source
+                        .as_ref()
+                        .filter(|s| s.kind == Kind::File && mutation::private_slot(&item))
+                    {
+                        if s.links > 1 {
+                            groups
+                                .entry((s.dev, s.ino))
+                                .or_default()
+                                .slots
+                                .push((file_index, item.row.path.clone()));
+                        }
+                        file_index += 1;
                     }
-                    deferred.push(item, || source.scratch(destination))?;
+                    if present == Some(false) || work.inputs(source).skipped(&item) {
+                        work.skip(&item);
+                    } else if present.is_some() || work.present(source, &item)? {
+                        targets.check(destination, &item)?;
+                    }
+                    if mutation::in_place(&item) {
+                        let old = item.destination.as_ref().unwrap();
+                        if old.kind == Kind::File && old.links > 1 {
+                            metadata_names
+                                .entry((old.dev, old.ino))
+                                .or_default()
+                                .push(item.row.path.clone());
+                        }
+                        deferred.push(item, || source.scratch(destination))?;
+                    }
+                } else if present.is_none()
+                    && item.row.reason == super::Reason::Special
+                    && item.source.is_some()
+                {
+                    work.check(source, &item)?;
                 }
-            } else if present.is_none()
-                && item.row.reason == super::Reason::Special
-                && item.source.is_some()
-            {
-                work.check(source, &item)?;
+                checked.entries += 1;
+                if checked.entries % 128 == 0 {
+                    progress(Phase::Preparing, checked, 0, 0)?;
+                }
             }
-        }
-        deferred.finish()?;
-        removals.finish()?;
-        source.check_identity()?;
-        destination.check_identity()?;
-        cancel.check()?;
+            deferred.finish()?;
+            removals.finish()?;
+            source.check_identity()?;
+            destination.check_identity()?;
+            cancel.check()
+        };
+        preflight().map_err(super::unpublished)?;
         let mut tx = Transaction::begin(
             &private,
             destination,
@@ -1100,7 +1116,12 @@ impl ApprovedCopy {
                 // and restore its metadata from the leaves up.
                 if !work.missing.is_empty() {
                     for group in groups.values() {
-                        group.remove_tree_links(tree, Some(&work.missing), &mut withdrawn)?;
+                        group.remove_links(
+                            &tx.dir,
+                            Some(tree),
+                            Some(&work.missing),
+                            &mut withdrawn,
+                        )?;
                     }
                     for item in reverse(&staged) {
                         cancel.check()?;
@@ -1149,27 +1170,32 @@ impl ApprovedCopy {
             // Workers have joined. Only remove names whose exact versions we
             // recorded, even when a worker failed partway through its batch.
             let cleanup = (|| {
-                let rest = tasks.into_iter().map(|t| t.item);
+                tx.check_location(&private)?;
                 if let Some(tree) = &branch {
-                    tx.check_location(&private)?;
                     tree.unseal(&readonly)?;
-                    for group in groups.values() {
-                        group.remove_tree_links(tree, None, &mut withdrawn)?;
+                }
+                for group in groups.values() {
+                    group.remove_links(&tx.dir, branch.as_ref(), None, &mut withdrawn)?;
+                }
+                let indices = (0..staged.len() + tasks.len()).rev();
+                let rest = tasks.into_iter().rev().map(|t| Ok(t.item));
+                for (index, item) in indices.zip(rest.chain(reverse(&staged))) {
+                    let item = item?;
+                    if !mutation::private_slot(&item) || withdrawn.contains(&item.row.path) {
+                        continue;
                     }
-                    for item in rest.rev().map(Ok).chain(reverse(&staged)) {
-                        let item = item?;
-                        if let Some(s) = item
-                            .destination
-                            .filter(|_| !withdrawn.contains(&item.row.path))
-                        {
+                    if let Some(s) = item.destination {
+                        if let Some(tree) = &branch {
                             tree.remove(&item.row.path, &s)?;
+                        } else {
+                            stage::remove_new_slot(&tx.dir, OsStr::new(&index.to_string()), &s)?;
                         }
                     }
-                    tree.remove_empty(&tx.dir)?;
-                    tx.discard(&private, &Store::new(), std::iter::empty())
-                } else {
-                    tx.discard(&private, &staged, rest)
                 }
+                if let Some(tree) = &branch {
+                    tree.remove_empty(&tx.dir)?;
+                }
+                tx.discard(&private)
             })();
             if let Err(cleanup) = cleanup {
                 return Err(io::Error::new(
@@ -1180,7 +1206,7 @@ impl ApprovedCopy {
                     ),
                 ));
             }
-            return Err(stop);
+            return Err(super::unpublished(stop));
         }
         tx.activate(&private)?;
         if let Some(mut tree) = branch {
@@ -1230,7 +1256,7 @@ impl ApprovedCopy {
                     tx.withdraw_tree(&private, &self.id)?;
                     tree.unseal(&readonly)?;
                     for group in groups.values() {
-                        group.remove_tree_links(&tree, None, &mut withdrawn)?;
+                        group.remove_links(&tx.dir, Some(&tree), None, &mut withdrawn)?;
                     }
                     for item in reverse(&staged) {
                         let item = item?;
@@ -1532,7 +1558,7 @@ impl ApprovedCopy {
 mod tests {
     use super::*;
     use crate::job::Cancellation;
-    use crate::sync::{inspect_copy, Scope};
+    use crate::sync::{inspect_copy, is_unpublished, Scope};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -1699,6 +1725,86 @@ mod tests {
                     assert_eq!(acl(&src)?, acl(&dst)?);
                     assert_eq!(fs::read(dst.join("sub/99"))?, b"99");
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multi_root_cancel_before_next_hard_link_batch() -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        for substitute in [None, Some("alias"), Some("intent")] {
+            let temp = tempfile::tempdir()?;
+            let (mut req, recovery) = fixture(&temp.path().canonicalize()?)?;
+            req.scope = Scope::Selected(vec!["left".into(), "right".into()]);
+            let left = req.source.join("left");
+            fs::create_dir(&left)?;
+            fs::create_dir(req.source.join("right"))?;
+            for i in 0..126 {
+                fs::write(left.join(i.to_string()), b"data")?;
+            }
+            fs::hard_link(left.join("0"), req.source.join("right/alias"))?;
+            for name in ["a", "b"] {
+                fs::rename(req.source.join(name), left.join(name))?;
+            }
+            let cancel = Cancellation::default();
+            let job = req.compare(&cancel)?.approve_copy(&req)?;
+            let count = job.count;
+            let dir = recovery.join(format!(".whisk-preparing-{}", job.id()));
+            let alias = dir.join((count - 1).to_string());
+            let replacement = substitute.map(|name| {
+                if name == "alias" {
+                    alias.clone()
+                } else {
+                    dir.join(name)
+                }
+            });
+            // Missing b triggers a totals callback after a passed preflight.
+            // Missing a then triggers one inside the first 128-file batch,
+            // with right/alias already linked but its row still unread.
+            fs::remove_file(left.join("b"))?;
+            let error = job
+                .execute_with_totals(&req, &recovery, |totals| match count - totals.entries {
+                    1 => {
+                        let p = cancel.progress();
+                        assert_eq!(p.phase, Phase::Preparing);
+                        assert_eq!((p.entries, p.published), (128, 0));
+                        fs::remove_file(left.join("a")).unwrap();
+                    }
+                    2 => {
+                        assert_eq!(cancel.progress().phase, Phase::Staging);
+                        assert_eq!(fs::metadata(&alias).unwrap().nlink(), 2);
+                        if let Some(path) = &replacement {
+                            fs::remove_file(path).unwrap();
+                            fs::write(path, b"preserve").unwrap();
+                        }
+                        cancel.cancel();
+                    }
+                    _ => {}
+                })
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert_eq!(fs::read_dir(&req.destination)?.count(), 0);
+            if let Some(path) = &replacement {
+                assert_eq!(fs::read(path)?, b"preserve");
+                assert!(dir.join("intent").is_file());
+                assert!(dir.join("installed").is_file());
+            } else {
+                assert_eq!(fs::read_dir(&recovery)?.count(), 0, "{error}");
+            }
+            assert_eq!(is_unpublished(&error), replacement.is_none());
+            let retry = req.compare(&Cancellation::default())?.approve_copy(&req)?;
+            assert!(retry.execute(&req, &recovery)?.complete());
+            let leader = fs::metadata(req.destination.join("left/0"))?;
+            let other = req.destination.join("right/alias");
+            assert_eq!(fs::read(&other)?, b"data");
+            assert_eq!(
+                (leader.ino(), leader.nlink()),
+                (fs::metadata(other)?.ino(), 2)
+            );
+            assert_ne!(leader.ino(), fs::metadata(left.join("0"))?.ino());
+            if let Some(path) = replacement {
+                assert_eq!(fs::read(path)?, b"preserve");
             }
         }
         Ok(())
@@ -2566,6 +2672,50 @@ mod tests {
     }
 
     #[test]
+    fn unpublished_requires_a_clean_stop_before_activation() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let (req, recovery) = fixture(&root.path().canonicalize()?)?;
+        let cancel = Cancellation::default();
+        let job = req.compare(&cancel)?.approve_copy(&req)?;
+        cancel.cancel();
+        let error = job.execute(&req, &recovery).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(is_unpublished(&error));
+        assert_eq!(fs::read_dir(&recovery)?.count(), 0);
+
+        let cancel = Cancellation::default();
+        let job = req.compare(&cancel)?.approve_copy(&req)?;
+        let error = job
+            .execute_with_totals(&req, &recovery, |_| cancel.cancel())
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(is_unpublished(&error));
+        assert_eq!(fs::read_dir(&recovery)?.count(), 0);
+
+        let approve = || req.compare(&Cancellation::default())?.approve_copy(&req);
+        let job = approve()?;
+        let dir = recovery.join(format!(".whisk-preparing-{}", job.id()));
+        fs::create_dir(&dir)?;
+        assert!(!is_unpublished(&job.execute(&req, &recovery).unwrap_err()));
+        assert!(dir.is_dir());
+
+        let job = approve()?;
+        let id = job.id().to_owned();
+        let error = job
+            .run(&req, &recovery, |at, _| {
+                assert_eq!(at, 0);
+                fs::create_dir(recovery.join(".whisk-transaction"))
+            })
+            .unwrap_err();
+        assert!(!is_unpublished(&error));
+        assert!(recovery
+            .join(format!(".whisk-preparing-{id}/intent"))
+            .is_file());
+        assert_eq!(fs::read_dir(&req.destination)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn cancelled_private_stage_does_not_block_the_next_review() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let (request, recovery) = fixture(&root.path().canonicalize()?)?;
@@ -2575,7 +2725,9 @@ mod tests {
             cancel.cancel();
             Ok(())
         });
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(is_unpublished(&error));
         assert_eq!(fs::read_dir(&request.destination)?.count(), 0);
         assert_eq!(fs::read_dir(&recovery)?.count(), 0);
         let next = request
@@ -2682,7 +2834,9 @@ mod tests {
             }
             Ok(())
         });
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!is_unpublished(&error));
         assert_eq!(fs::read(request.destination.join("b"))?, b"unexpected");
         let state = inspect_copy(&request.destination, &recovery, &id)?;
         assert_eq!((state.published, state.uncertain), (1, 1));
@@ -2693,7 +2847,10 @@ mod tests {
         let next = other
             .compare(&Cancellation::default())?
             .approve_copy(&other)?;
-        assert!(next.execute(&other, &recovery).is_err());
+        let blocked = next.execute(&other, &recovery).unwrap_err();
+        assert!(is_unpublished(&blocked));
+        assert!(blocked.to_string().contains(&id));
+        assert_eq!(inspect_copy(&request.destination, &recovery, &id)?, state);
         assert!(!other.destination.join("c").exists());
         Ok(())
     }
