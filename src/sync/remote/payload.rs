@@ -1,9 +1,9 @@
 //! Stream data extents straight into the receiver's exclusive transaction
 //! slot. A successful send ends with a fresh source version check on SSH.
 use super::*;
-use rustix::fs::{self, Mode, OFlags, SeekFrom};
+use rustix::fs::{self, Mode, OFlags};
 use std::ops::Range;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::FileExt;
 use xxhash_rust::xxh3::Xxh3Default;
 
 fn unsupported() -> io::Error {
@@ -80,8 +80,7 @@ pub(super) fn extents(
     if size == 0 {
         return Ok(());
     }
-    let mut allocated = file.metadata()?.blocks().saturating_mul(512);
-    let mut hole = stage::first_hole(fs::seek(file, SeekFrom::Hole(0)), size, allocated)?;
+    let (mut hole, mut allocated) = stage::layout(file, size, &file.metadata()?)?;
     if hole > 0 {
         allocated -= hole;
         visit(0..hole)?;
@@ -376,7 +375,7 @@ fn change(tag: &[u8; 4]) -> io::Result<Change> {
 
 pub(super) struct Frame {
     end: u64,
-    sparse: bool,
+    holes: stage::Holes,
     spans: Xxh3Default,
     digest: Option<u128>,
     pub(super) attrs: attrs::Incoming,
@@ -397,7 +396,7 @@ fn receive_body(
     let mut write = write;
     let result = (|| -> io::Result<_> {
         let mut end = 0;
-        let mut sparse = false;
+        let mut holes = stage::Holes::default();
         let mut spans = Xxh3Default::new();
         let digest = loop {
             cancel.check()?;
@@ -408,7 +407,7 @@ fn receive_body(
                         return Err(invalid());
                     }
                     layout(&mut spans, &range);
-                    sparse |= range.start > end;
+                    holes.record(end, range.start)?;
                     end = range.end;
                     let start = range.start;
                     let received = transfer(
@@ -441,10 +440,11 @@ fn receive_body(
                 other => return Ok(Err(change(other)?)),
             }
         };
-        Ok(Ok((end, sparse, spans, digest)))
+        holes.record(end, stamp.size)?;
+        Ok(Ok((end, holes, spans, digest)))
     })();
     io.pool = pool;
-    let (end, sparse, spans, digest) = match result? {
+    let (end, holes, spans, digest) = match result? {
         Ok(value) => value,
         Err(why) => return Ok(Err(why)),
     };
@@ -460,7 +460,7 @@ fn receive_body(
     }
     Ok(Ok(Frame {
         end,
-        sparse,
+        holes,
         spans,
         digest,
         attrs,
@@ -480,7 +480,7 @@ fn regular(
     let result = stage::with_private_file(dir, slot, output.into(), |file| {
         let Frame {
             end,
-            sparse,
+            holes,
             spans,
             digest,
             attrs,
@@ -497,10 +497,7 @@ fn regular(
         if end != stamp.size {
             file.set_len(stamp.size)?;
         }
-        if sparse || end != stamp.size {
-            // As in local staging, force allocation before walking the
-            // extents. The journal owns the same-volume device barriers.
-            fs::fsync(file)?;
+        if holes.finish(file, cancel)? {
             let mut check = Xxh3Default::new();
             extents(file, stamp.size, |span| {
                 cancel.check()?;

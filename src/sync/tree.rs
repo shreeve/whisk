@@ -227,7 +227,7 @@ impl Branch {
         if (live.kind, live.dev, live.ino) != (expected.kind, expected.dev, expected.ino) {
             return Err(io::Error::other("private directory changed"));
         }
-        stage::remove_slot(&parent, name, &live)
+        stage::remove_new_slot(&parent, name, &live)
     }
 }
 

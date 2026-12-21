@@ -58,8 +58,7 @@ impl Record {
         let (names, mut record) = {
             use std::os::macos::fs::MetadataExt;
             let mut names = names;
-            let flags = _stat.st_flags();
-            darwin::check_flags(flags)?;
+            let flags = darwin::portable_flags(file, _stat.st_flags())?;
             let record = Self {
                 flags,
                 acl: Acl::read(file)?
@@ -371,7 +370,9 @@ impl Incoming {
             if wanted.fork == 0 && current.fork != 0 {
                 fs::fremovexattr(file, darwin::FORK)?;
             }
-            darwin::set_flags(file, wanted.flags)?;
+            if wanted.flags != current.flags {
+                darwin::set_flags(file, wanted.flags)?;
+            }
             if wanted.acl != current.acl {
                 Acl::install(acl.as_ref(), file)?;
             }
@@ -400,6 +401,39 @@ mod tests {
         let mut bytes = Vec::new();
         send(&mut bytes, file)?;
         Ok(bytes)
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn document_tracking_never_crosses_the_wire() -> io::Result<()> {
+        use std::os::macos::fs::MetadataExt;
+        let source = NamedTempFile::new()?;
+        let dest = NamedTempFile::new()?;
+        for file in [&source, &dest] {
+            assert!(std::process::Command::new("/usr/bin/chflags")
+                .arg(format!("{:o}", libc::UF_TRACKED))
+                .arg(file.path())
+                .status()?
+                .success());
+            assert_eq!(file.as_file().metadata()?.st_flags(), libc::UF_TRACKED);
+        }
+        darwin::set_flags(source.as_file(), libc::UF_HIDDEN)?;
+        let mut bytes = encoded(source.as_file())?;
+        assert_eq!(bytes[8..12], libc::UF_HIDDEN.to_be_bytes());
+        receive(&mut bytes.as_slice(), dest.as_file())?;
+        let expected = libc::UF_TRACKED | libc::UF_HIDDEN;
+        assert_eq!(dest.as_file().metadata()?.st_flags(), expected);
+        for flag in [
+            libc::UF_TRACKED,
+            libc::UF_COMPRESSED,
+            libc::UF_IMMUTABLE,
+            libc::UF_APPEND,
+        ] {
+            bytes[8..12].copy_from_slice(&flag.to_be_bytes());
+            assert!(receive(&mut bytes.as_slice(), dest.as_file()).is_err());
+            assert_eq!(dest.as_file().metadata()?.st_flags(), expected);
+        }
+        Ok(())
     }
 
     #[test]

@@ -270,6 +270,34 @@ fn interrupted_copy(base: &Path, mut endpoint: Endpoint) -> io::Result<()> {
     Ok(())
 }
 
+// Force a short APFS hole that survives closing the fixture. Ordinary
+// positional writes alone can leave a fully allocated test file.
+#[cfg(target_os = "macos")]
+fn short_hole(file: &fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let hole = libc::fpunchhole_t {
+        fp_flags: 0,
+        reserved: 0,
+        fp_offset: 4096,
+        fp_length: 4096,
+    };
+    file.sync_data()?;
+    // SAFETY: file and range remain live for the call.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &hole) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    file.sync_data()?;
+    assert_short_hole(file)
+}
+
+#[cfg(target_os = "macos")]
+fn assert_short_hole(file: &fs::File) -> io::Result<()> {
+    use rustix::fs::{seek, SeekFrom};
+    assert_eq!(seek(file, SeekFrom::Hole(0))?, 4096);
+    assert_eq!(seek(file, SeekFrom::Data(4096))?, 8192);
+    Ok(())
+}
+
 fn round_trip(base: &Path, endpoint: Endpoint) -> io::Result<()> {
     let (src, dst, recovery) = (
         base.join("source"),
@@ -296,6 +324,11 @@ fn round_trip(base: &Path, endpoint: Endpoint) -> io::Result<()> {
     sparse.write_all_at(b"first", 0)?;
     sparse.write_all_at(b"second", 2 * 1024 * 1024)?;
     sparse.sync_all()?;
+    #[cfg(target_os = "macos")]
+    {
+        sparse.write_all_at(b"third", 8192)?;
+        short_hole(&sparse)?;
+    }
     // Short gaps can be filled during APFS writeback. Exercise a real
     // leading, interior, and trailing hole and check them after close.
     const GAP: u64 = 40 << 20;
@@ -328,6 +361,8 @@ fn round_trip(base: &Path, endpoint: Endpoint) -> io::Result<()> {
         assert_eq!(fs::read(dst.join(name))?, format!("payload {i}").as_bytes());
     }
     assert_eq!(fs::read(dst.join("sparse"))?, fs::read(src.join("sparse"))?);
+    #[cfg(target_os = "macos")]
+    assert_short_hole(&fs::File::open(dst.join("sparse"))?)?;
     let copied = fs::metadata(dst.join("sparse"))?;
     if sparse.metadata()?.blocks() * 512 < copied.len() {
         assert!(copied.blocks() * 512 < copied.len());
@@ -385,6 +420,10 @@ fn round_trip(base: &Path, endpoint: Endpoint) -> io::Result<()> {
         if i == 50 {
             fs::File::create(&name)?.set_len(65536)?;
         }
+        #[cfg(target_os = "macos")]
+        if i == 51 {
+            short_hole(&fs::OpenOptions::new().write(true).open(&name)?)?;
+        }
         rustix::fs::setxattr(
             &name,
             attr,
@@ -416,6 +455,10 @@ fn round_trip(base: &Path, endpoint: Endpoint) -> io::Result<()> {
             continue;
         }
         assert_eq!(fs::read(&copied)?, fs::read(src.join(&name))?);
+        #[cfg(target_os = "macos")]
+        if i == 51 {
+            assert_short_hole(&fs::File::open(&copied)?)?;
+        }
         let mut value = [0; 8];
         assert_eq!(rustix::fs::getxattr(&copied, attr, &mut value[..])?, 8);
         assert_eq!(value, i.to_be_bytes());

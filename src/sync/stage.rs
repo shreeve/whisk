@@ -118,11 +118,7 @@ fn unsupported_seek(err: Errno) -> bool {
 
 // Some filesystems support only the implicit hole at EOF. A missing extent
 // map is safe for a dense copy only if allocation covers the reviewed length.
-pub(super) fn first_hole(
-    probe: rustix::io::Result<u64>,
-    size: u64,
-    allocated: u64,
-) -> io::Result<u64> {
+fn first_hole(probe: rustix::io::Result<u64>, size: u64, allocated: u64) -> io::Result<u64> {
     let hole = match probe {
         Ok(offset) if offset <= size => offset,
         Ok(_) => return Err(io::Error::other("source exceeds reviewed size")),
@@ -133,6 +129,18 @@ pub(super) fn first_hole(
         return Err(unsupported("buffered staging would expand a sparse file"));
     }
     Ok(hole)
+}
+
+pub(super) fn layout(file: &File, size: u64, meta: &std::fs::Metadata) -> io::Result<(u64, u64)> {
+    // APFS can report ENXIO for both extent seeks on a compressed file.
+    // Its logical contents are readable in full, independent of st_blocks.
+    #[cfg(target_os = "macos")]
+    if std::os::macos::fs::MetadataExt::st_flags(meta) & libc::UF_COMPRESSED != 0 {
+        return Ok((size, size));
+    }
+    let allocated = meta.blocks().saturating_mul(512);
+    let hole = first_hole(fs::seek(file, SeekFrom::Hole(0)), size, allocated)?;
+    Ok((hole, allocated))
 }
 
 // ENXIO means the hole continues through EOF. A concurrent truncation can
@@ -171,6 +179,81 @@ fn copy_data(
     Ok(())
 }
 
+// APFS can allocate short gaps during writeback. Record only gaps between
+// the bytes actually written, never infer holes from zero-filled payloads.
+// Keep 1,024 gaps in memory, then spill to an anonymous file.
+#[derive(Default)]
+pub(super) struct Holes {
+    count: u64,
+    #[cfg(target_os = "macos")]
+    ranges: Option<Box<tempfile::SpooledTempFile>>,
+}
+
+impl Holes {
+    pub(super) fn record(&mut self, start: u64, end: u64) -> io::Result<()> {
+        if start < end {
+            #[cfg(target_os = "macos")]
+            {
+                let ranges = self
+                    .ranges
+                    .get_or_insert_with(|| Box::new(tempfile::spooled_tempfile(1024 * 16)));
+                ranges.write_all(&start.to_le_bytes())?;
+                ranges.write_all(&end.to_le_bytes())?;
+            }
+            self.count += 1;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self, file: &File, cancel: &Cancellation) -> io::Result<bool> {
+        if self.count == 0 {
+            return Ok(false);
+        }
+        cancel.check()?;
+        fs::fsync(file)?;
+        #[cfg(target_os = "macos")]
+        if let Some(mut ranges) = self.ranges {
+            use std::io::Seek;
+            use std::os::fd::AsRawFd;
+            ranges.rewind()?;
+            let mut changed = false;
+            for _ in 0..self.count {
+                cancel.check()?;
+                let mut bytes = [0; 8];
+                ranges.read_exact(&mut bytes)?;
+                let start = u64::from_le_bytes(bytes);
+                ranges.read_exact(&mut bytes)?;
+                let end = u64::from_le_bytes(bytes);
+                match fs::seek(file, SeekFrom::Data(start)) {
+                    Err(Errno::NXIO) => break,
+                    Ok(pos) if pos >= end => continue,
+                    Ok(_) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                let hole = libc::fpunchhole_t {
+                    fp_flags: 0,
+                    reserved: 0,
+                    fp_offset: start.try_into().map_err(|_| io::ErrorKind::InvalidData)?,
+                    fp_length: end
+                        .checked_sub(start)
+                        .and_then(|len| len.try_into().ok())
+                        .ok_or(io::ErrorKind::InvalidData)?,
+                };
+                // SAFETY: the live private descriptor and initialized range
+                // remain valid for the duration of this synchronous call.
+                if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &hole) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                changed = true;
+            }
+            if changed {
+                fs::fsync(file)?;
+            }
+        }
+        Ok(true)
+    }
+}
+
 fn copy_sparse(
     input: &File,
     output: &File,
@@ -190,11 +273,13 @@ fn copy_sparse(
     copy_data(input, output, first, buffer, cancel)?;
     allocated -= first;
     let mut hole = first;
+    let mut holes = Holes::default();
     while hole < size {
         cancel.check()?;
         let Some(data) = next_extent(input, hole, size)? else {
             break;
         };
+        holes.record(hole, data.start)?;
         let len = data.end - data.start;
         allocated = allocated
             .checked_sub(len)
@@ -205,10 +290,9 @@ fn copy_sparse(
         hole = data.end;
     }
 
-    // APFS can fill small gaps at writeback. Compare the finalized extent
-    // boundaries without storing a map or rereading any payload.
-    cancel.check()?;
-    fs::fsync(output)?;
+    holes.record(hole, size)?;
+    holes.finish(output, cancel)?;
+    // Independently compare every finalized extent with the source.
     if fs::seek(output, SeekFrom::Hole(0))? != first {
         return Err(unsupported("staging changed a sparse file hole"));
     }
@@ -252,10 +336,9 @@ fn buffered(
         if meta.len() != size {
             return Err(io::Error::other("source length changed"));
         }
-        let allocated = meta.blocks().saturating_mul(512);
-        let hole = first_hole(fs::seek(input, SeekFrom::Hole(0)), size, allocated)?;
+        let layout = layout(input, size, &meta)?;
         fs::seek(input, SeekFrom::Start(0))?;
-        (hole, allocated)
+        layout
     };
     cancel.check()?;
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -397,6 +480,113 @@ pub(super) fn remove_slot(dir: &File, slot: &OsStr, expected: &Stamp) -> io::Res
     Ok(())
 }
 
+// Only for newly created additions. Displaced destination objects must never
+// receive the staging ACL adjustment, even when they occupy a private slot.
+pub(super) fn remove_new_slot(dir: &File, slot: &OsStr, expected: &Stamp) -> io::Result<()> {
+    let result = remove_slot(dir, slot, expected);
+    #[cfg(target_os = "macos")]
+    if let Err(e) = result {
+        return retry_protected_directory(dir, slot, expected, None, e, || {
+            Ok(fs::unlinkat(dir, slot, fs::AtFlags::REMOVEDIR)?)
+        });
+    }
+    result
+}
+
+pub(super) fn publish_new(
+    transaction: &File,
+    dir: &File,
+    slot: &OsStr,
+    expected: &Stamp,
+    destination: &File,
+    name: &OsStr,
+) -> io::Result<()> {
+    let publish = || {
+        Ok(fs::renameat_with(
+            dir,
+            slot,
+            destination,
+            name,
+            fs::RenameFlags::NOREPLACE,
+        )?)
+    };
+    let result = publish();
+    #[cfg(target_os = "macos")]
+    if let Err(e) = result {
+        return retry_protected_directory(dir, slot, expected, Some(transaction), e, publish);
+    }
+    #[cfg(target_os = "linux")]
+    let _ = (transaction, expected);
+    result
+}
+
+// macOS applies "everyone deny delete" to moves as well as removals. Only
+// retry that exact protection on our pinned new directory. Restore it on the
+// same descriptor immediately after rename, including on a lost name race.
+#[cfg(target_os = "macos")]
+fn retry_protected_directory(
+    dir: &File,
+    slot: &OsStr,
+    expected: &Stamp,
+    transaction: Option<&File>,
+    error: io::Error,
+    retry: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    use metadata::darwin::Acl;
+    if expected.kind != Kind::Dir || error.kind() != io::ErrorKind::PermissionDenied {
+        return Err(error);
+    }
+    let folder = scan::open_directory(dir, slot, (expected.dev, expected.ino))?;
+    scan::check_dir(&folder, expected)?;
+    let Some(acl) = Acl::read(&folder)? else {
+        return Err(error);
+    };
+    let bytes = acl.bytes()?;
+    if !Acl::is_delete_guard(&bytes)
+        || (transaction.is_none() && super::tree::count_children(&folder)? != 0)
+    {
+        return Err(error);
+    }
+    // A crash in the rename/restore interval must prevent reconciliation
+    // from accepting the directory based only on identity, mode, and mtime.
+    let marker = format!("restore-delete-acl-{}", expected.ino);
+    let marker = OsStr::new(&marker);
+    let guard = if let Some(tx) = transaction {
+        fs::mkdirat(tx, marker, Mode::from_raw_mode(0o700))?;
+        Some((tx, scan::lookup(tx, marker)?))
+    } else {
+        None
+    };
+    if scan::lookup(dir, slot)? != *expected {
+        return Err(io::Error::other("private directory changed"));
+    }
+    scan::check_dir(&folder, expected)?;
+    Acl::install(None, &folder)?;
+    let result = (|| {
+        let live = scan::lookup(dir, slot)?;
+        scan::check_dir(&folder, &live)?;
+        if live
+            != (Stamp {
+                ctime: live.ctime,
+                ..expected.clone()
+            })
+        {
+            return Err(io::Error::other("private directory changed"));
+        }
+        retry()
+    })();
+    if result.is_err() || transaction.is_some() {
+        Acl::install(Some(&acl), &folder)?;
+        if Acl::read(&folder)?.map(|a| a.bytes()).transpose()? != Some(bytes) {
+            return Err(io::Error::other("directory delete protection not restored"));
+        }
+    }
+    if let Some((tx, stamp)) = guard {
+        remove_slot(tx, marker, &stamp)?;
+    }
+    result
+}
+
 pub(super) fn regular(
     source_parent: &File,
     source_name: &OsStr,
@@ -534,6 +724,58 @@ mod tests {
             with_close(file, |fd| set_mode_time(fd, &wanted))?;
             let live = scan::lookup(&root, OsStr::new(name))?;
             assert_eq!((live.mode, live.mtime), (mode, wanted.mtime));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn delete_guard_retry_restores_on_collision_and_refuses_other_acls() -> io::Result<()> {
+        use metadata::darwin::Acl;
+        let temp = tempfile::tempdir()?;
+        let tx = File::open(temp.path())?;
+        let slot = OsStr::new("private");
+        let path = temp.path().join(slot);
+        disk::create_dir(&path)?;
+        disk::write(temp.path().join("occupied"), b"keep")?;
+        let pinned = File::open(&path)?;
+        for rule in ["everyone deny delete", "everyone deny delete,writeattr"] {
+            assert!(std::process::Command::new("/bin/chmod")
+                .args(["+a", rule])
+                .arg(&path)
+                .status()?
+                .success());
+            let acl = || Acl::read(&pinned)?.unwrap().bytes();
+            let before = acl()?;
+            let expected = scan::lookup(&tx, slot)?;
+            let result = retry_protected_directory(
+                &tx,
+                slot,
+                &expected,
+                Some(&tx),
+                io::ErrorKind::PermissionDenied.into(),
+                || {
+                    assert!(scan::lookup(&tx, OsStr::new("occupied")).is_ok());
+                    Ok(fs::renameat_with(
+                        &tx,
+                        slot,
+                        &tx,
+                        "occupied",
+                        fs::RenameFlags::NOREPLACE,
+                    )?)
+                },
+            );
+            let after = acl()?;
+            Acl::install(None, &pinned)?;
+            assert_eq!(after, before);
+            assert_eq!(disk::read(temp.path().join("occupied"))?, b"keep");
+            assert_eq!(disk::read_dir(temp.path())?.count(), 2);
+            let kind = if rule == "everyone deny delete" {
+                io::ErrorKind::AlreadyExists
+            } else {
+                io::ErrorKind::PermissionDenied
+            };
+            assert_eq!(result.unwrap_err().kind(), kind);
         }
         Ok(())
     }
@@ -776,6 +1018,36 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn punched_gaps_survive_spill_and_close() -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("fragmented");
+        let file = File::create(&path)?;
+        let mut holes = Holes::default();
+        for i in 0..1025 {
+            let start = i * 8192;
+            holes.record(start, start + 4096)?;
+            file.write_all_at(&[0x7b; 4096], start + 4096)?;
+        }
+        assert!(holes.ranges.as_ref().unwrap().is_rolled());
+        assert!(holes.finish(&file, &Cancellation::default())?);
+        drop(file);
+        let file = File::open(path)?;
+        for i in 0..1025 {
+            let start = i * 8192;
+            assert_eq!(fs::seek(&file, SeekFrom::Data(start))?, start + 4096);
+            assert_eq!(fs::seek(&file, SeekFrom::Hole(start + 4096))?, start + 8192);
+            let mut block = [0; 8192];
+            file.read_exact_at(&mut block, start)?;
+            assert_eq!(block[..4096], [0; 4096]);
+            assert_eq!(block[4096..], [0x7b; 4096]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn buffered_never_accepts_holes_filled_at_close() -> io::Result<()> {
         use std::os::unix::fs::FileExt;
 
@@ -789,7 +1061,7 @@ mod tests {
         let expected = scan::lookup(&dir, name)?;
         let input = scan::open_regular(&dir, name, &expected)?;
         let first = fs::seek(&input, SeekFrom::Data(0))?;
-        let result = buffered(
+        buffered(
             &input,
             &dir,
             slot,
@@ -797,14 +1069,17 @@ mod tests {
             &mut [0; 4096],
             &Cancellation::default(),
             |_| scan::lookup(&dir, slot),
+        )?;
+        let output = File::open(temp.path().join(slot))?;
+        assert_eq!(fs::seek(&output, SeekFrom::Data(0))?, first);
+        assert_eq!(
+            fs::seek(&output, SeekFrom::Hole(first))?,
+            fs::seek(&input, SeekFrom::Hole(first))?
         );
-        match result {
-            Ok(_) => {
-                let output = File::open(temp.path().join(slot))?;
-                assert_eq!(fs::seek(&output, SeekFrom::Data(0))?, first);
-            }
-            Err(e) => assert_eq!(e.kind(), io::ErrorKind::Unsupported),
-        }
+        assert_eq!(
+            std::fs::read(temp.path().join(name))?,
+            std::fs::read(temp.path().join(slot))?
+        );
         Ok(())
     }
 

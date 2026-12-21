@@ -555,7 +555,7 @@ impl Transaction {
                         fs::unlinkat(&self.dir, name, fs::AtFlags::empty())?;
                         *removed += 1;
                     } else {
-                        super::stage::remove_slot(&self.dir, name, &stamp)?;
+                        super::stage::remove_new_slot(&self.dir, name, &stamp)?;
                     }
                 }
             }

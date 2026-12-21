@@ -114,7 +114,8 @@ fn parse(row: &[u8]) -> io::Result<(&OsStr, Option<Stamp>)> {
     let fields = &row[at..start];
     // Bulk attributes describe the firmlink or mount point itself. A later
     // statat can instead see the directory on the other side.
-    check_flags(word(fields, 52)?)?;
+    let flags = word(fields, 52)?;
+    check_flags(flags)?;
     let object_type = word(fields, 12)?;
     if word(row, 12)? != 0 {
         // Both mounted directories and automount triggers forbid lookup.
@@ -155,7 +156,7 @@ fn parse(row: &[u8]) -> io::Result<(&OsStr, Option<Stamp>)> {
         mtime: timestamp(wide(16) as i64, wide(24))?,
         ctime: timestamp(wide(32) as i64, wide(40))?,
         target: None,
-        plain: extended && word(fields, 52)? == 0 && wide(76) & NO_XATTRS != 0,
+        plain: extended && flags & !libc::UF_TRACKED == 0 && wide(76) & NO_XATTRS != 0,
     };
     Ok((name, Some(item)))
 }
@@ -350,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_file_hint_requires_complete_extended_fields_and_clear_flags() {
+    fn plain_file_hint_requires_no_attributes_and_only_local_tracking() {
         let mut row = [0u8; 112];
         for (at, value) in [
             (4, COMMON),
@@ -368,7 +369,16 @@ mod tests {
         assert!(!plain(&row));
         row[100..108].copy_from_slice(&NO_XATTRS.to_ne_bytes());
         assert!(plain(&row));
-        for flag in [libc::UF_HIDDEN, libc::UF_NODUMP] {
+        row[76..80].copy_from_slice(&libc::UF_TRACKED.to_ne_bytes());
+        assert!(plain(&row));
+        for flag in [
+            libc::UF_HIDDEN,
+            libc::UF_NODUMP,
+            libc::UF_TRACKED | libc::UF_HIDDEN,
+            libc::UF_IMMUTABLE,
+            libc::UF_APPEND,
+            libc::UF_COMPRESSED,
+        ] {
             row[76..80].copy_from_slice(&flag.to_ne_bytes());
             assert!(!plain(&row));
         }

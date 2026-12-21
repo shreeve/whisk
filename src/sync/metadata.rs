@@ -3,7 +3,7 @@ use super::unsupported;
 use rustix::fs;
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 
@@ -96,7 +96,7 @@ pub(in crate::sync) fn value(file: &File, name: &CStr) -> io::Result<Vec<u8>> {
 
 /// Compare portable attributes, ACLs, resource forks, and safe flags.
 pub(in crate::sync) fn equivalent(left: &File, right: &File) -> io::Result<bool> {
-    reconcile(left, right, false)
+    reconcile(left, right, None)
 }
 
 /// Update only differing attributes. The caller restores mode and mtime
@@ -109,8 +109,9 @@ pub(in crate::sync) fn apply(source: &File, dest: &File) -> io::Result<()> {
 /// stages and symbolic links always require exactly one name.
 pub(in crate::sync) fn apply_reviewed(source: &File, dest: &File, links: u64) -> io::Result<()> {
     let stat = dest.metadata()?;
+    let source_stat = source.metadata()?;
     if !(stat.is_dir() || stat.is_file() || stat.is_symlink())
-        || source.metadata()?.file_type() != stat.file_type()
+        || source_stat.file_type() != stat.file_type()
     {
         return Err(unsupported(
             "unsupported or mismatched metadata descriptors",
@@ -123,7 +124,7 @@ pub(in crate::sync) fn apply_reviewed(source: &File, dest: &File, links: u64) ->
             "refusing to change metadata through a hard link",
         ));
     }
-    if !reconcile(source, dest, true)? && !equivalent(source, dest)? {
+    if !reconcile(source, dest, Some((&source_stat, &stat)))? && !equivalent(source, dest)? {
         return Err(unsupported("destination did not preserve source metadata"));
     }
     Ok(())
@@ -131,13 +132,18 @@ pub(in crate::sync) fn apply_reviewed(source: &File, dest: &File, links: u64) ->
 
 // Return whether the descriptors already matched. A changed destination
 // always gets a fresh comparison, including any filesystem side effects.
-fn reconcile(source: &File, dest: &File, update: bool) -> io::Result<bool> {
+fn reconcile(
+    source: &File,
+    dest: &File,
+    checked: Option<(&Metadata, &Metadata)>,
+) -> io::Result<bool> {
+    let update = checked.is_some();
     let wanted = names(source)?;
     let current = names(dest)?;
     #[cfg(target_os = "macos")]
     let (wanted, current, special) = {
         let (mut wanted, mut current) = (wanted, current);
-        let special = darwin::Special::read(source, dest, &mut wanted, &mut current)?;
+        let special = darwin::Special::read(source, dest, &mut wanted, &mut current, checked)?;
         (wanted, current, special)
     };
     let mut equal = wanted == current;
@@ -181,22 +187,41 @@ pub(in crate::sync) mod darwin {
     use std::os::fd::AsRawFd;
 
     pub(in crate::sync) fn check_flags(flags: u32) -> io::Result<()> {
-        if flags & !(libc::UF_NODUMP | libc::UF_HIDDEN) != 0 {
-            return Err(unsupported("unsupported or protected BSD file flags"));
+        let blocked = flags & !(libc::UF_NODUMP | libc::UF_HIDDEN);
+        if blocked != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("unsupported or protected BSD file flags 0x{blocked:08x}"),
+            ));
         }
         Ok(())
     }
 
-    pub(in crate::sync) fn safe_flags(file: &File) -> io::Result<u32> {
-        let flags = fs::fstat(file)?.st_flags;
-        check_flags(flags)?;
+    // Local document IDs and transparent storage compression belong to the
+    // filesystem. Exclude both from comparisons and outgoing metadata.
+    const LOCAL_FLAGS: u32 = libc::UF_TRACKED | libc::UF_COMPRESSED;
+
+    pub(in crate::sync) fn portable_flags(file: &File, raw: u32) -> io::Result<u32> {
+        let flags = raw & !LOCAL_FLAGS;
+        check_flags(flags).map_err(|error| match fs::getpath(file) {
+            Ok(path) => io::Error::new(error.kind(), format!("{path:?}: {error}")),
+            Err(_) => error,
+        })?;
         Ok(flags)
+    }
+
+    pub(in crate::sync) fn safe_flags(file: &File) -> io::Result<u32> {
+        portable_flags(file, fs::fstat(file)?.st_flags)
     }
 
     pub(in crate::sync) fn set_flags(file: &File, flags: u32) -> io::Result<()> {
         check_flags(flags)?;
-        // SAFETY: descriptor is live; flags are from the allowlist.
-        if safe_flags(file)? != flags && unsafe { libc::fchflags(file.as_raw_fd(), flags) } != 0 {
+        let raw = fs::fstat(file)?.st_flags;
+        let wanted = flags | (raw & LOCAL_FLAGS);
+        // SAFETY: descriptor is live; only portable flags may change.
+        if portable_flags(file, raw)? != flags
+            && unsafe { libc::fchflags(file.as_raw_fd(), wanted) } != 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -250,6 +275,20 @@ pub(in crate::sync) mod darwin {
                 return Err(io::Error::other("cannot export extended ACL"));
             }
             Ok(bytes)
+        }
+
+        // Darwin kauth_filesec, as in decode below. Accept only one explicit
+        // ACE for the well-known Everyone GUID, without inheritance flags.
+        pub(in crate::sync) fn is_delete_guard(bytes: &[u8]) -> bool {
+            const EVERYONE: u128 = 0xabcdefab_cdef_abcd_efab_cdef0000000c;
+            const DENY: u32 = 2;
+            const DELETE: u32 = 1 << 4;
+            bytes.len() == 68
+                && bytes[36..40] == 1u32.to_be_bytes()
+                && bytes[40..44] == [0; 4]
+                && bytes[44..60] == EVERYONE.to_be_bytes()
+                && bytes[60..64] == DENY.to_be_bytes()
+                && bytes[64..68] == DELETE.to_be_bytes()
         }
 
         pub(in crate::sync) fn decode(bytes: &[u8]) -> io::Result<Self> {
@@ -416,9 +455,19 @@ pub(in crate::sync) mod darwin {
             dest: &File,
             wanted: &mut BTreeSet<CString>,
             current: &mut BTreeSet<CString>,
+            checked: Option<(&Metadata, &Metadata)>,
         ) -> io::Result<Self> {
-            let flags = safe_flags(source)?;
-            let flags_match = flags == safe_flags(dest)?;
+            use std::os::macos::fs::MetadataExt;
+            // The writer already checked both descriptors. Reuse those
+            // snapshots; read fresh flags for comparison and verification.
+            let (flags, dest_flags) = match checked {
+                Some((a, b)) => (
+                    portable_flags(source, a.st_flags())?,
+                    portable_flags(dest, b.st_flags())?,
+                ),
+                None => (safe_flags(source)?, safe_flags(dest)?),
+            };
+            let flags_match = flags == dest_flags;
             let acl = Acl::read(source)?;
             let acl_matches = acl.as_ref().map(Acl::bytes).transpose()?
                 == Acl::read(dest)?.as_ref().map(Acl::bytes).transpose()?;

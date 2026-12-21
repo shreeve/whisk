@@ -8,7 +8,6 @@ use super::tree::{self, Parent, Tree};
 use super::Cancellation;
 use super::{records, stage, store::Store, Action, Mode, Record, Request, Review};
 use crate::job::{Phase, Progress};
-use rustix::fs::{renameat_with, RenameFlags};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io;
@@ -1135,12 +1134,13 @@ impl ApprovedCopy {
                         "private root changed",
                     )?;
                     cancel.check()?;
-                    renameat_with(
+                    stage::publish_new(
+                        &tx.dir,
                         &tree.base,
                         &tree.name,
+                        expected,
                         &destination.fd,
                         &tree.name,
-                        RenameFlags::NOREPLACE,
                     )?;
                     published = work.totals.entries;
                     observe(published, &tx)?;
@@ -1264,7 +1264,11 @@ impl ApprovedCopy {
                     )?;
                     if mutation::private_slot(&item) {
                         if let Some(expected) = &item.destination {
-                            stage::remove_slot(&tx.dir, OsStr::new(&index.to_string()), expected)?;
+                            stage::remove_new_slot(
+                                &tx.dir,
+                                OsStr::new(&index.to_string()),
+                                expected,
+                            )?;
                         }
                     }
                     tx.installed(index, None, work.edited.contains(&item.row.path), None)?;
@@ -1322,12 +1326,13 @@ impl ApprovedCopy {
                     )?;
                     tx.retire(index, &item, old, || source.scratch(destination))?;
                 } else {
-                    renameat_with(
+                    stage::publish_new(
                         &tx.dir,
-                        slot.as_str(),
-                        &*parent,
+                        &tx.dir,
+                        OsStr::new(&slot),
+                        expected,
+                        &parent,
                         name,
-                        RenameFlags::NOREPLACE,
                     )?;
                 }
                 observe(index + 1, &tx)?;
@@ -1561,6 +1566,68 @@ mod tests {
             };
             assert_eq!(result.err().map(|e| e.kind()), error);
             assert_eq!(count, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn protected_directory_publication_and_cancel() -> io::Result<()> {
+        use std::process::Command;
+        struct ClearAcl(PathBuf);
+        impl Drop for ClearAcl {
+            fn drop(&mut self) {
+                for path in ["in/tree", "out/tree"] {
+                    if let Ok(file) = fs::File::open(self.0.join(path)) {
+                        let _ = stage::metadata::darwin::Acl::install(None, &file);
+                    }
+                }
+            }
+        }
+        for selected in [true, false] {
+            for stop in [true, false] {
+                let temp = tempfile::tempdir()?;
+                let base = temp.path().canonicalize()?;
+                let _cleanup = ClearAcl(base.clone());
+                let (mut req, recovery) = selected_tree(&base)?;
+                if !selected {
+                    req.scope = Scope::All;
+                }
+                let src = req.source.join("tree");
+                let dst = req.destination.join("tree");
+                assert!(Command::new("/bin/chmod")
+                    .args(["+a", "everyone deny delete"])
+                    .arg(&src)
+                    .status()?
+                    .success());
+                let cancel = Cancellation::default();
+                let copy = req.compare(&cancel)?.approve_copy(&req)?;
+                let id = copy.id().to_owned();
+                let result = copy.run(&req, &recovery, |at, _| {
+                    if at == 0 && stop {
+                        cancel.cancel();
+                    }
+                    Ok(())
+                });
+                let acl = |path: &Path| -> io::Result<_> {
+                    stage::metadata::darwin::Acl::read(&fs::File::open(path)?)?
+                        .ok_or_else(|| io::Error::other("missing directory ACL"))?
+                        .bytes()
+                };
+                assert!(acl(&src).is_ok());
+                if stop {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+                    assert_eq!(fs::read_dir(&recovery)?.count(), 0, "{error}");
+                    assert!(!dst.try_exists()?);
+                } else {
+                    let receipt = result?;
+                    assert!(receipt.complete());
+                    assert_eq!(inspect_copy(&req.destination, &recovery, &id)?, receipt);
+                    assert_eq!(acl(&src)?, acl(&dst)?);
+                    assert_eq!(fs::read(dst.join("sub/99"))?, b"99");
+                }
+            }
         }
         Ok(())
     }

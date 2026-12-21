@@ -176,6 +176,7 @@ Each small file contained 4,096 bytes. These controls leave optional content rer
 | Same, optional rereads off | 20,000 | 0.206 | 0.365 | — | 1.536 | 1.665 | 1.757 |
 | Same, optional rereads off | 1,000,000 | 7.062 | 21.606 | 172.010 | 172.111 | 187.192 | 193.771 |
 | Same, rereads on, later comparison interrupted | 1,000,000 | 7.016 | 20.453 | 172.880 | 172.983 | 198.614 | 205.374 |
+| Same, rereads on, complete run | 1,000,000 | 7.321 | 24.650 | 195.634 | 195.746 | 221.979 | 228.949 |
 
 The prototype used a private tree in place of individually numbered slots. Engine-9 also journals withdrawn names before activation. The million-file builds differ in parent handling, directory flushes, and metadata calls as well as publication. The engine-9 run published 1,001,101 entries and 6,000,000 bytes. Its 151.38 s staging interval includes the complete prepublication check. Final verification through acknowledgment took 83.24 s. Subsequent fresh comparisons took 23.818, 24.036, and 23.630 s, with zero, zero, and four changes. Maximum controller memory observed was 49.69 MB. The receiver’s memory was not sampled.
 
@@ -185,7 +186,22 @@ With optional rereads off, the million-file run spent 150.405 s staging and vali
 
 With rereads enabled, the separate receiver check passed in 93.954 s after inspection. The controller slept during the subsequent comparison and the connection failed. Only the completed Copy and receiver check are recorded for this trial.
 
+The complete rerun with rereads enabled passed the independent receiver check in 89.213 s. Fresh comparisons took 24.342, 26.435, and 26.697 s with zero, zero, and four changes. The controller peaked at 50.28 MB. The full test took 527.020 s. On the edited review, Swift paged every row in 1.404 s. The first page and indexed filters returned the same four changes in 0.491 ms.
+
 **Review filtering.** Three 20,000-file runs with the action index took 1.952, 1.973, and 1.939 s through verified Copy and inspection. On the subsequent edited reviews, paging all rows through Swift found two replacements and two directory updates in 28.238, 44.135, and 32.131 ms. Fetching the first page plus both action filters took 0.476, 0.539, and 0.512 ms and returned the same paths. Filtering followed the full scan on the same review. These timings exclude comparison and rendering.
+
+**PairSync workspace.** Two release-mode loopback SSH trials copied 2,048 selected files of 4,096 bytes each. The controller observed first progress at 183 and 189 ms, receipts at 517 and 544 ms, and complete destination listings at 554 and 568 ms from the Copy command. Independent byte checks passed outside the timer. These measurements exclude foreground rendering and physical network latency.
+
+**macOS file flags.** Four paired release runs alternated build order on ordinary local files. Each number is the median of four process medians, each with five measured trials after warmup. The control handled local document tracking. The candidate also handled transparent compression, reused the writer’s descriptor metadata, and allowed tracking alone in the packed comparison shortcut.
+
+| Local workload | Control (ms) | Candidate (ms) | Elapsed change |
+| --- | ---: | ---: | ---: |
+| Copy 2,112 entries, rereads off | 299.681 | 300.250 | +0.19% |
+| Copy 2,112 entries, rereads on | 342.199 | 342.743 | +0.16% |
+| Compare 10,000 equal files, Quick Mode on | 155.361 | 155.201 | −0.10% |
+| Compare 10,000 equal files, Quick Mode off | 157.701 | 162.222 | +2.87% |
+
+`measure_recursive_copy` times review through local execution, with independent inspection and content checks outside the timer. `measure_equal_tree` times review creation. Run each with `cargo test --locked --release --test approved_copy measure_recursive_copy -- --ignored --nocapture` or `cargo test --locked --release --test compare measure_equal_tree -- --ignored --nocapture`. The ranges overlap for all four controls. These measurements do not establish a speedup or measure the cost of decompressing a file.
 
 **Wide directory.** `cargo test --locked --release --test compare measure_wide_directory -- --ignored --nocapture` creates 131,073 files in one source directory. The destination has five unequal lengths and one extra. A single in-memory run took 158.28 ms at a process peak of 26.48 MB. Sorting runs of 32,768 entries into anonymous scratch storage took 167.94 ms at 13.39 MB. Both measurements time review creation only. The fixture then checks every decision, a two-name selection, and a folded alias outside that selection. These single runs measure the memory tradeoff.
 

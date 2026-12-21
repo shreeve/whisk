@@ -185,6 +185,58 @@ fn darwin_preserves_fork_acls_flags_and_link_metadata_without_touching_target() 
 
 #[cfg(target_os = "macos")]
 #[test]
+fn document_tracking_is_local_to_each_file() -> io::Result<()> {
+    use std::os::macos::fs::MetadataExt;
+    let (_temp, mut request) = fixture()?;
+    let src = request.source.join("document");
+    let dst = request.destination.join("document");
+    let flags = |path: &Path, bits: u32| -> io::Result<()> {
+        assert!(std::process::Command::new("/usr/bin/chflags")
+            .arg(format!("{bits:o}"))
+            .arg(path)
+            .status()?
+            .success());
+        assert_eq!(path.metadata()?.st_flags(), bits);
+        Ok(())
+    };
+    fs::write(&src, b"tracked document")?;
+    flags(&src, libc::UF_TRACKED | libc::UF_HIDDEN)?;
+    copy(&request)?;
+    assert_eq!(
+        src.metadata()?.st_flags(),
+        libc::UF_TRACKED | libc::UF_HIDDEN
+    );
+    assert_eq!(dst.metadata()?.st_flags(), libc::UF_HIDDEN);
+    request.mode = Mode::Update;
+    request.quick_mode = false;
+    assert_eq!(
+        request.compare(&Cancellation::default())?.page(0, 1)?[0].action,
+        Action::Skip
+    );
+    flags(&src, libc::UF_NODUMP)?;
+    flags(&dst, libc::UF_TRACKED | libc::UF_HIDDEN)?;
+    let review = request.compare(&Cancellation::default())?;
+    assert_eq!(review.page(0, 1)?[0].action, Action::Metadata);
+    let job = review.approve_sync(
+        &request,
+        SyncAuthorization {
+            quiescent: true,
+            ..Default::default()
+        },
+    )?;
+    let receipt = job.execute(&request, &request.source.with_file_name("private"))?;
+    assert!(receipt.complete());
+    assert_eq!(receipt.published_bytes, 0);
+    assert_eq!(
+        dst.metadata()?.st_flags(),
+        libc::UF_TRACKED | libc::UF_NODUMP
+    );
+    assert_eq!(src.metadata()?.st_flags(), libc::UF_NODUMP);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn rejects_unsafe_flags_before_publication() -> io::Result<()> {
     let (_temp, request) = fixture()?;
     let path = request.source.join("dir");
@@ -194,7 +246,9 @@ fn rejects_unsafe_flags_before_publication() -> io::Result<()> {
         .arg(path)
         .status()?
         .success());
-    assert!(copy(&request).is_err());
+    let error = copy(&request).unwrap_err().to_string();
+    assert!(error.contains("source/dir"), "{error}");
+    assert!(error.contains("0x00000008"), "{error}");
     assert!(!request.destination.join("dir").try_exists()?);
     Ok(())
 }
