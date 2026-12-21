@@ -240,6 +240,8 @@ One hard-linked pair selected per-entry placement for the entire tree. Independe
 
 The linked case fell from 2.332 to 0.975 seconds. The [publication regression](../src/sync/apply.rs) also checks that the first visible folder contains the entire selected group across batch boundaries.
 
+**Separate APFS volume, engine-10.** One release-library run copied a new selection to a disposable APFS image mounted with ownership disabled. The 129,474 entries were one root, 1,000 directories, and 128,473 regular file names of 4,096 bytes each (526.225 MB logical). One pair spanned directories, and one other file had a name outside the selection. Review took 0.136 s and the receipt arrived at 38.820 s from review start with optional rereads off. Subsequent inspection, independent checks of every payload and link relationship, and two repeat comparisons passed. Quick Mode read zero data bytes for comparison; the full comparison read 526,225,408 bytes per side. Both returned only Skip. This checks behavior at that entry count. The image shares the host’s physical storage and cannot predict USB drive timings.
+
 ## Whisk 0.4 development CLI: physical Thunderbolt check
 
 Two Apple silicon Macs, December 20, 2026. The [bridge check](../scripts/check-bridge.py) ran with identical 0.4.0 CLI and helper builds and an isolated helper home. The local disk reported 99% capacity in use, with about 17 GB available. Each 1.074 GB file repeated one random 1.048576 MB block. Times include login, TLS, publication, acknowledgment, and exit. The harness checked the route, bridge byte counters, and independent SHA-256 results outside the timer. It also passed small and forced SSH transfers, automatic route selection, and occupied-name checks.
