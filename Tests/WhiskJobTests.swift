@@ -190,6 +190,7 @@ final class WhiskJobTests: XCTestCase {
         XCTAssertEqual(Set(ws.destination.items.map(\.name)), Set(names))
         XCTAssertEqual(result.bytes, Int64(names.count * payload.count))
         XCTAssertNil(ws.transferProgress)
+        XCTAssertNil(ws.transferRate)
         for sample in snapshots {
             XCTAssertLessThanOrEqual(sample.published, sample.entries)
             XCTAssertLessThanOrEqual(sample.processed, sample.bytes)

@@ -3,6 +3,34 @@ import XCTest
 
 @MainActor
 final class ProgressTests: XCTestCase {
+    func testLiveRateTracksRecentWorkAndResetsOnCorrectionsAndPhaseChanges() {
+        var rate = TransferRate()
+        let start = ContinuousClock.now
+        func sample(_ ms: Int, _ done: Int64, total: Int64 = 15_000_000_000) -> String? {
+            let progress = WhiskProgress(phase: .staging, entries: 100, published: 0, bytes: total, processed: done)
+            return rate.sample(progress, at: start + .milliseconds(ms))
+        }
+        XCTAssertNil(sample(0, 0))
+        XCTAssertNil(sample(125, 20_000_000))
+        XCTAssertEqual(sample(500, 111_500_000), "223MB/s")
+        XCTAssertEqual(sample(1000, 4_200_000_000), "4.2GB/s")
+        XCTAssertEqual(sample(2000, 4_200_000_000), "2.1GB/s")
+        XCTAssertEqual(sample(3000, 4_200_000_000), "0MB/s")
+        XCTAssertNil(sample(3125, 4_100_000_000))
+        XCTAssertEqual(sample(3625, 4_100_250_000), "0.5MB/s")
+        XCTAssertNil(sample(3750, 4_100_250_000, total: 14_000_000_000))
+        XCTAssertNil(sample(4000, 14_000_000_000, total: 14_000_000_000))
+        XCTAssertNil(sample(4125, 0, total: 0))
+
+        func publishing(_ count: Int) -> WhiskProgress {
+            WhiskProgress(phase: .publishing, entries: 100, published: count, bytes: 100, processed: 100)
+        }
+        XCTAssertNil(rate.sample(publishing(10), at: start + .seconds(5)))
+        XCTAssertEqual(rate.sample(publishing(52), at: start + .seconds(6)), "42 items/s")
+        let checking = WhiskProgress(phase: .verifying, entries: 100, published: 100, bytes: 100, processed: 100)
+        XCTAssertNil(rate.sample(checking, at: start + .seconds(7)))
+    }
+
     func testVerifiedBridgeIsPreferredInNewProfiles() async throws {
         let plan = try localPlan()
         let suite = "PairSyncRoute.\(UUID())"

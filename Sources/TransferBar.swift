@@ -22,6 +22,39 @@ struct TransferResult {
     }
 }
 
+/// Recent logical progress from the workspace's 125 ms snapshots. Include
+/// unchanged samples so a stall doesn't leave a stale peak on screen.
+struct TransferRate {
+    private var samples: [(time: ContinuousClock.Instant, count: Int64)] = []
+    private var phase: WhiskProgress.Phase?
+    private var total: Int64 = 0
+
+    mutating func sample(_ progress: WhiskProgress, at now: ContinuousClock.Instant) -> String? {
+        let copying = progress.phase == .staging
+        let count = copying ? progress.processed : Int64(progress.published)
+        let target = copying ? progress.bytes : Int64(progress.entries)
+        guard progress.fraction != nil, count < target else {
+            samples.removeAll(keepingCapacity: true)
+            return nil
+        }
+        // A retry can rewind progress, and a withdrawn item changes the total.
+        if phase != progress.phase || total != target || count < (samples.last?.count ?? 0) {
+            samples.removeAll(keepingCapacity: true)
+            phase = progress.phase
+            total = target
+        }
+        samples.removeAll { now - $0.time > .seconds(2) }
+        samples.append((now, count))
+        guard count > 0, let first = samples.first, now - first.time >= .milliseconds(250) else { return nil }
+        let speed = Double(count - first.count) / ((now - first.time) / .seconds(1))
+        if !copying { return "\(Int(speed.rounded()).formatted()) items/s" }
+        if speed == 0 { return "0MB/s" }
+        if speed < 100_000 { return "<0.1MB/s" }
+        if speed < 999_500 { return String(format: "%.1fMB/s", speed / 1_000_000) }
+        return Units.scale(speed, unit: "B/s")
+    }
+}
+
 /// The action row keeps its height through planning, transfer and verification.
 /// Only the copying phase has a byte count. Never invent progress for a scan.
 struct TransferBar: View {
@@ -33,8 +66,9 @@ struct TransferBar: View {
         return switch activity {
         case .planning, .previewing: "Comparing files"
         case .transferring:
-            if workspace.transferProgress?.phase == .publishing { "Publishing changes" }
-            else if workspace.transferProgress?.phase == .verifying { "Checking the destination" }
+            if workspace.transferProgress?.phase == .publishing {
+                workspace.transfer?.summary.requiresQuiet == true ? "Applying changes" : "Placing items in destination"
+            } else if workspace.transferProgress?.phase == .verifying { "Checking the destination" }
             else if workspace.transfer?.summary.requiresQuiet == true { "Updating existing files" }
             else if workspace.transferBytes == 0 { "Applying changes" }
             else { "Copying new files" }
@@ -61,8 +95,9 @@ struct TransferBar: View {
                         .accessibilityIdentifier("activity")
                     HStack(spacing: 7) {
                         if let progress = workspace.transferProgress, progress.phase == .publishing {
-                            Text("\(progress.published.formatted()) of \(progress.entries.formatted()) published")
+                            Text("\(progress.published.formatted()) of \(progress.entries.formatted()) items")
                                 .monospacedDigit()
+                                .help("Placing prepared items and applying reviewed changes in the destination folder.")
                         } else if let progress = workspace.transferProgress, progress.phase == .staging, progress.bytes > 0 {
                             Text("\(progress.processed.formattedFileSize) of \(progress.bytes.formattedFileSize)")
                                 .monospacedDigit()
@@ -74,6 +109,14 @@ struct TransferBar: View {
                                 .layoutPriority(1)
                                 .help(bytes.exactFileSize)
                                 .accessibilityIdentifier("transfer.bytes")
+                        }
+                        if activity == .transferring, let rate = workspace.transferRate {
+                            Text("·  \(rate)")
+                                .monospacedDigit()
+                                .help(workspace.transferProgress?.phase == .publishing
+                                      ? "Items placed or updated per second over the last two seconds."
+                                      : "File data processed per second over the last two seconds, including clones.")
+                                .accessibilityIdentifier("transfer.rate")
                         }
                         if !detail.isEmpty {
                             Text(detail).help(detail).accessibilityIdentifier("transfer.detail")

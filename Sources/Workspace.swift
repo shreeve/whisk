@@ -87,6 +87,7 @@ final class Workspace {
     private(set) var transfer: WhiskReview?
     var transferBytes: Int64? { transferProgress?.bytes ?? transfer?.summary.bytes }
     private(set) var transferProgress: WhiskProgress?
+    private(set) var transferRate: String?
     private var result: TransferResult?
     private(set) var statusNeedsAttention = false
     private(set) var started = Date()
@@ -448,11 +449,14 @@ final class Workspace {
         activity = .transferring
         transfer = review
         let updates = Task { @MainActor in
+            var rate = TransferRate()
             while !Task.isCancelled {
                 try await Task.sleep(for: .milliseconds(125))
                 guard activity == .transferring else { return }
-                if let snapshot = engine.progress(), snapshot.phase != .preparing, snapshot != transferProgress {
-                    transferProgress = snapshot
+                if let snapshot = engine.progress(), snapshot.phase != .preparing {
+                    if snapshot != transferProgress { transferProgress = snapshot }
+                    let speed = rate.sample(snapshot, at: .now)
+                    if speed != transferRate { transferRate = speed }
                 }
             }
         }
@@ -461,6 +465,7 @@ final class Workspace {
         defer {
             updates.cancel()
             transferProgress = nil
+            transferRate = nil
             destination.refresh()
             result = TransferResult(destination: plan.destination, id: id, receipt: receipt,
                                     elapsed: Date().timeIntervalSince(started),

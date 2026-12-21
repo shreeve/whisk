@@ -72,6 +72,8 @@ PairSync counts selected top-level items and checks names against the destinatio
 
 When you copy one new folder with owner write permission and no hard-linked files, Whisk prepares and checks the whole selection privately. The folder appears in a single step. Other selections can appear one entry at a time. For a point-in-time copy, stop writers first.
 
+During copying, the rate beside the byte count shows how much file data Whisk processes per second, including APFS clones. **Placing items in destination** means Whisk is moving prepared items into their final locations on the receiving volume. This step shows items per second. Both rates use the last two seconds of progress. Wait for **Sync completed** before disconnecting a drive.
+
 With nothing selected, confirm the whole folder first. Option-click can start additions immediately. Changes to existing items still require review.
 
 ## Review the preview
