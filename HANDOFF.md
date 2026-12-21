@@ -68,7 +68,7 @@ PAIRSYNC_TEST_PEER=your-ssh-alias swift test --filter PeerTests.testRoundTrip
 
 ### Directory round trips
 
-[DirectoryRoundTripTests.swift](Tests/DirectoryRoundTripTests.swift) runs the same 139-entry selection in both directions. Each leg checks Copy, a clean full comparison, Update with a same-size edit and restored timestamp, and Mirror with one reviewed deletion. It inspects each receipt and independently checks the receiver’s SHA-256 inventory, permissions, short sparse gaps by allocation, extended attribute, protected directory, literal symlink, empty directory, and excluded siblings. Each source includes a compressed file and a tracked document with Hidden and No Dump set. The separate-volume workspace test also compares exact hole boundaries.
+[DirectoryRoundTripTests.swift](Tests/DirectoryRoundTripTests.swift) runs the same 139-entry selection in both directions. Each leg checks Copy, a clean full comparison, Update with a same-size edit and restored timestamp, and Mirror with one reviewed deletion. It inspects each receipt and independently checks the receiver’s SHA-256 inventory, permissions, short sparse gaps by allocation, extended attribute, protected directory, literal symlink, empty directory, and excluded siblings. Each source includes nested setgid directories with mode `02775`, a compressed file, and a tracked document with Hidden and No Dump set. The separate-volume workspace test also compares exact hole boundaries.
 
 | Route | Test | Fixture |
 | --- | --- | --- |

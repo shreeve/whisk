@@ -161,6 +161,7 @@ private extension XCTestCase {
         try dense.write(to: URL(fileURLWithPath: nested + "/large"))
         try makeShortSparseFixture(nested + "/islands")
         _ = try await original.runFixture("""
+            chmod 2775 Desktop/nested Desktop/nested/empty
             chmod 640 'Desktop/nested/space name'
             xattr -w org.pairsync.test preserved 'Desktop/nested/space name'
             touch -t 202001020304.05 Desktop/nested/islands Desktop/nested/.hidden
@@ -174,6 +175,8 @@ private extension XCTestCase {
         try await original.compressDocument()
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: nested + "/item-43")), Data(repeating: 65, count: 32768))
         let baseline = try await original.inventory()
+        XCTAssertTrue(baseline.contains("drwxrwsr-x ./nested"))
+        XCTAssertTrue(baseline.contains("drwxrwsr-x ./nested/empty"))
         let files = 130 + 5 // Numbered payloads, hidden, space name, zero, large, and islands.
         let entries = files + 3 + 1 // Three directories and one literal symlink.
         XCTAssertEqual(baseline.filter { $0.range(of: "^[0-9a-f]{64}  ", options: .regularExpression) != nil }.count, files)
