@@ -29,7 +29,8 @@ pub(super) fn validate(item: &Record) -> io::Result<()> {
             .source
             .as_ref()
             .is_some_and(|s| s.kind == Kind::File && s.links == d.links);
-    if d.mode & 0o6000 != 0
+    if d.privileged_mode()
+        || item.source.as_ref().is_some_and(Stamp::privileged_mode)
         || (d.kind != Kind::Dir && d.links != 1 && !group)
         || d.kind.skipped().is_some()
     {

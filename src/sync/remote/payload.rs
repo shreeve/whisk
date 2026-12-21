@@ -566,7 +566,7 @@ fn parse<T>(
     stamp: &Stamp,
     mut item: impl FnMut(&mut Connection, &Stamp) -> io::Result<Result<T, Change>>,
 ) -> io::Result<(Staged, Option<T>)> {
-    if stamp.mode & 0o6000 != 0 {
+    if stamp.privileged_mode() {
         return Err(unsupported());
     }
     let mut staged = Staged::default();
@@ -708,18 +708,9 @@ fn non_regular(
 ) -> io::Result<Stamp> {
     cancel.check()?;
     match stamp.kind {
-        Kind::Dir if stamp.mode & 0o500 == 0o500 => {
-            fs::mkdirat(dir, slot, Mode::from_raw_mode(0o700))?;
-            let actual = scan::lookup(dir, slot)?;
-            if actual.kind != Kind::Dir || actual.mode != 0o700 {
-                return Err(invalid());
-            }
-            let file = metadata_file(dir, slot, &actual)?;
-            receive_metadata(
-                io,
-                file.as_ref().map(attrs::Destination::new).transpose()?,
-                cancel,
-            )?;
+        Kind::Dir => {
+            let (file, actual) = tree::new_directory(dir, slot, stamp)?;
+            receive_metadata(io, Some(attrs::Destination::new(&file)?), cancel)?;
             let live = scan::lookup(dir, slot)?;
             if (live.dev, live.ino, live.mode) != (actual.dev, actual.ino, actual.mode) {
                 return Err(invalid());

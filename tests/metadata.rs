@@ -37,6 +37,82 @@ fn attr(path: &Path, name: &str) -> io::Result<Vec<u8>> {
 }
 
 #[test]
+fn directory_setgid_survives_copy_and_reviewed_permission_changes() -> io::Result<()> {
+    let (_temp, mut request) = fixture()?;
+    let src = request.source.join("mm");
+    let dst = request.destination.join("mm");
+    fs::create_dir_all(src.join("sub"))?;
+    fs::write(src.join("sub/file"), b"payload")?;
+    for dir in [&src, &src.join("sub")] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o2775))?;
+    }
+    let token = Cancellation::default();
+    let review = request.compare(&token)?;
+    assert_eq!(review.summary().conflicts, 0);
+    assert_eq!(review.len(), 3);
+    let recovery = request.source.with_file_name("private");
+    assert!(review
+        .approve_copy(&request)?
+        .execute(&request, &recovery)?
+        .complete());
+    assert_eq!(dst.metadata()?.mode() & 0o7777, 0o2775);
+    assert_eq!(dst.join("sub").metadata()?.mode() & 0o7777, 0o2775);
+    let inode = dst.metadata()?.ino();
+    let group = dst.metadata()?.gid();
+    request.mode = Mode::Update;
+    for mode in [0o775, 0o2775] {
+        fs::set_permissions(&src, fs::Permissions::from_mode(mode))?;
+        let review = request.compare(&token)?;
+        assert_eq!(review.page(0, 1)?[0].action, Action::Metadata);
+        let job = review.approve_sync(
+            &request,
+            SyncAuthorization {
+                quiescent: true,
+                ..Default::default()
+            },
+        )?;
+        assert!(job.execute(&request, &recovery)?.complete());
+        assert_eq!(dst.metadata()?.ino(), inode);
+        assert_eq!(dst.metadata()?.gid(), group);
+        assert_eq!(dst.metadata()?.mode() & 0o7777, mode);
+    }
+    assert_eq!(fs::read(dst.join("sub/file"))?, b"payload");
+    for row in request.compare(&token)?.rows() {
+        assert_eq!(row?.action, Action::Skip);
+    }
+    Ok(())
+}
+
+#[test]
+fn setuid_and_file_setgid_block_sync_on_either_side() -> io::Result<()> {
+    let (_temp, mut request) = fixture()?;
+    request.mode = Mode::Mirror;
+    for root in [&request.source, &request.destination] {
+        for mode in [0o4755, 0o2755, 0o6755] {
+            let path = root.join("file");
+            fs::write(&path, b"payload")?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+            let review = request.compare(&Cancellation::default())?;
+            let row = &review.page(0, 1)?[0];
+            assert_eq!(row.action, Action::Conflict);
+            assert_eq!(row.reason, whisk::sync::Reason::PrivilegedMode);
+            fs::remove_file(path)?;
+        }
+        let dir = root.join("dir");
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o6755))?;
+        let review = request.compare(&Cancellation::default())?;
+        assert_eq!(review.summary().conflicts, 1);
+        assert_eq!(
+            review.page(0, 1)?[0].reason,
+            whisk::sync::Reason::PrivilegedMode
+        );
+        fs::remove_dir(dir)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn directory_and_file_preserve_binary_empty_and_many_attributes() -> io::Result<()> {
     let (_temp, request) = fixture()?;
     fs::create_dir(request.source.join("dir"))?;

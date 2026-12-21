@@ -263,6 +263,45 @@ impl std::ops::Deref for Parent<'_> {
     }
 }
 
+// Local and peer writers create the same owner-only slot before installing
+// any attributes. Final permissions are applied after all children exist.
+pub(super) fn new_directory(
+    dir: &File,
+    slot: &OsStr,
+    expected: &Stamp,
+) -> io::Result<(File, Stamp)> {
+    if expected.kind != scan::Kind::Dir
+        || expected.mode & 0o500 != 0o500
+        || expected.privileged_mode()
+    {
+        return Err(io::Error::other("unsupported directory permissions"));
+    }
+    fs::mkdirat(dir, slot, Mode::from_raw_mode(0o700))?;
+    let actual = scan::lookup(dir, slot)?;
+    if actual.kind != scan::Kind::Dir || actual.mode != 0o700 {
+        return Err(io::Error::other("unexpected private directory mode"));
+    }
+    let output = scan::open_directory(dir, slot, (actual.dev, actual.ino))?;
+    #[cfg(target_os = "macos")]
+    if expected.mode & 0o2000 != 0 {
+        use std::os::unix::fs::{fchown, MetadataExt};
+        // Darwin inherits the staging parent's group, which can be wheel.
+        // fchmod silently drops setgid for a group we cannot use. Probe on
+        // the empty private directory before applying ACLs or adding children.
+        // SAFETY: getegid has no preconditions.
+        let group = unsafe { libc::getegid() };
+        if output.metadata()?.gid() != group {
+            fs::fchmod(&output, Mode::from_raw_mode(0o2700))?;
+            if output.metadata()?.mode() & 0o2000 == 0 {
+                fchown(&output, None, Some(group))?;
+            } else {
+                fs::fchmod(&output, Mode::from_raw_mode(0o700))?;
+            }
+        }
+    }
+    Ok((output, actual))
+}
+
 pub(super) fn stage_directory(
     parent: &File,
     name: &OsStr,
@@ -281,14 +320,9 @@ pub(super) fn stage_directory(
         }
         Err(e) => return Err(e),
     };
-    if expected.mode & 0o500 != 0o500 || expected.mode & 0o6000 != 0 {
-        return Err(io::Error::other("unsupported directory permissions"));
-    }
     #[cfg(target_os = "macos")]
     stage::metadata::safe_flags(&input)?;
-    fs::mkdirat(dir, slot, Mode::from_raw_mode(0o700))?;
-    let actual = scan::lookup(dir, slot)?;
-    let output = scan::open_directory(dir, slot, (actual.dev, actual.ino))?;
+    let (output, actual) = new_directory(dir, slot, expected)?;
     stage::metadata::apply(&input, &output)?;
     // ACLs, attributes, and flags change ctime. Journal the finished slot.
     let staged = scan::lookup(dir, slot)?;

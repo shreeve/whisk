@@ -559,7 +559,7 @@ impl<'a> Planner<'a> {
                 && !(s.plain && d.plain)
                 && (s.kind == Kind::Dir
                     || (s.links == d.links && (s.links == 1 || s.kind == Kind::File)))
-                && s.mode & 0o6000 == 0
+                && !s.privileged_mode()
                 && s.mode == d.mode
                 && s.mtime == d.mtime
                 && s.target == d.target
@@ -699,7 +699,7 @@ impl<'a> Planner<'a> {
             return Ok((Conflict, Occupied, 0));
         }
         for item in items.into_iter().flatten() {
-            if item.mode & 0o6000 != 0 {
+            if item.privileged_mode() {
                 return Ok((Conflict, PrivilegedMode, 0));
             }
             if item.kind != Kind::Dir && item.links > 1 {

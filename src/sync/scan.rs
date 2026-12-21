@@ -72,6 +72,14 @@ pub(super) struct Stamp {
     pub(super) plain: bool,
 }
 
+impl Stamp {
+    // Directory setgid controls group inheritance. Never grant setuid or
+    // install setgid on a file, even when it currently lacks execute bits.
+    pub(super) fn privileged_mode(&self) -> bool {
+        self.mode & 0o4000 != 0 || (self.kind != Kind::Dir && self.mode & 0o2000 != 0)
+    }
+}
+
 impl PartialEq for Stamp {
     fn eq(&self, other: &Self) -> bool {
         let Self {
