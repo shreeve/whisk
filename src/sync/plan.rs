@@ -444,7 +444,7 @@ impl<'a> Planner<'a> {
                             self.link_changes
                                 .entry(dest.unwrap())
                                 .or_insert_with(|| LinkChanges {
-                                    links: src.links,
+                                    links: d.as_ref().unwrap().links,
                                     action,
                                     rows: Vec::new(),
                                 });
@@ -557,8 +557,7 @@ impl<'a> Planner<'a> {
                 && s.kind == d.kind
                 && s.kind.skipped().is_none()
                 && !(s.plain && d.plain)
-                && (s.kind == Kind::Dir
-                    || (s.links == d.links && (s.links == 1 || s.kind == Kind::File)))
+                && (s.kind == Kind::Dir || s.can_pair_file(d) || (s.links == 1 && d.links == 1))
                 && !s.privileged_mode()
                 && s.mode == d.mode
                 && s.mtime == d.mtime
@@ -587,11 +586,9 @@ impl<'a> Planner<'a> {
             let Some((_, d)) = right.next_if(|(n, _)| n == name) else {
                 continue;
             };
-            if s.kind != Kind::File
-                || d.kind != Kind::File
+            if !s.can_pair_file(d)
                 || s.size != d.size
                 || (s.mode | d.mode) & 0o6000 != 0
-                || s.links != d.links
                 || self.excluded.contains(name.as_os_str())
             {
                 continue;
@@ -658,9 +655,7 @@ impl<'a> Planner<'a> {
     fn needs_digest(&self, name: &OsStr, s: &Stamp, d: &Stamp) -> bool {
         self.request.mode != Mode::Copy
             && !self.excluded.contains(name)
-            && s.kind == Kind::File
-            && d.kind == Kind::File
-            && s.links == d.links
+            && s.can_pair_file(d)
             && (s.mode | d.mode) & 0o6000 == 0
             && s.size == d.size
             && s.size != 0
@@ -704,7 +699,7 @@ impl<'a> Planner<'a> {
             }
             if item.kind != Kind::Dir && item.links > 1 {
                 if let (Some(a), Some(b)) = (source, destination) {
-                    if a.kind == Kind::File && b.kind == Kind::File && a.links == b.links {
+                    if a.can_pair_file(b) {
                         continue;
                     }
                 }

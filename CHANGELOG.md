@@ -4,9 +4,9 @@ Dates use Mountain Time.
 
 ## Unreleased
 
-- Whisk 0.4.0 provides [reviewed Copy, Update, and Mirror](docs/engine.md) through Rust and a C interface for PairSync. One destination writer handles local storage, authenticated SSH, and verified Thunderbolt TLS. Standalone addition-only copy uses `WHISK-8`. The private `pairsync/0.4.0/engine-9` peer requires matching support for single-root journals, wide listings, live edits, extent framing, browsing, progress, destination-volume storage, and pending journal state. Match the static library and helper at build time.
+- Whisk 0.4.0 provides [reviewed Copy, Update, and Mirror](docs/engine.md) through Rust and a C interface for PairSync. One destination writer handles local storage, authenticated SSH, and verified Thunderbolt TLS. Standalone addition-only copy uses `WHISK-8`. The private `pairsync/0.4.0/engine-10` peer requires matching support for selected hard links, single-root journals, wide listings, live edits, extent framing, browsing, progress, destination-volume storage, and pending journal state. Match the static library and helper at build time.
 
-- Publish a single new owner-writable directory without hard-link groups by exclusive root rename. Check all private names and directory inventories, restore directory metadata, and seal late source withdrawals before activation. PairSync packages only the private `whisk-engine` entry point.
+- Publish a single new owner-writable directory by exclusive root rename, including linked files, across Copy, Update, and Mirror. Compare selected source aliases against the destination group and require every destination name for changes. Check all private names and directory inventories, restore directory metadata, and seal late source withdrawals before activation. PairSync packages only the private `whisk-engine` entry point.
 
 - Stage additions, exchange reviewed replacements, apply metadata-only changes, and remove explicitly authorized extras after validating the live source. Require independent empty-source consent. Keep uncertain displaced objects. Private development journals use checksummed records with parent identities and directory metadata. Complete or inspect outstanding development jobs with the build that created them.
 

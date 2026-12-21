@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
-pub(super) const PROTOCOL: &str = concat!("pairsync/", env!("CARGO_PKG_VERSION"), "/engine-9");
+pub(super) const PROTOCOL: &str = concat!("pairsync/", env!("CARGO_PKG_VERSION"), "/engine-10");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Route {

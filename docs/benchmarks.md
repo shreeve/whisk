@@ -231,6 +231,15 @@ On December 21, 2026, a disposable PairSync release-mode test used Whisk `d111b3
 
 One hard-linked pair selected per-entry placement for the entire tree. Independent files permitted a single root rename. A dash means verification finished between UI samples. After timing, each destination passed independent checks of every file's contents and the pair's inode relationship. These observations isolate a local scheduling cost; they do not measure external SSD throughput.
 
+**Engine-10, December 21, 2026.** Four alternating release-build pairs used the same dimensions on local APFS. The linked case shared the first file of directory 0 with the last file of directory 127. The control had independent files throughout. Each trial used the Rust library, a fresh destination and recovery store, and default verification. Time starts before comparison and ends at the receiver receipt. Receipt inspection, byte comparisons of all 16,384 files, inode checks, and cleanup followed the timer. All checks passed. The app and external storage were outside this measurement.
+
+| Selection | Engine-9 seconds | Engine-10 seconds | Median elapsed change |
+| --- | --- | --- | ---: |
+| One linked pair | 2.322, 2.358, 2.314, 2.341 | 1.021, 0.980, 0.970, 0.961 | −58.2% |
+| Independent files | 0.996, 0.999, 1.007, 0.984 | 0.970, 0.985, 0.967, 0.963 | −2.9% |
+
+The linked case fell from 2.332 to 0.975 seconds. The [publication regression](../src/sync/apply.rs) also checks that the first visible folder contains the entire selected group across batch boundaries.
+
 ## Whisk 0.4 development CLI: physical Thunderbolt check
 
 Two Apple silicon Macs, December 20, 2026. The [bridge check](../scripts/check-bridge.py) ran with identical 0.4.0 CLI and helper builds and an isolated helper home. The local disk reported 99% capacity in use, with about 17 GB available. Each 1.074 GB file repeated one random 1.048576 MB block. Times include login, TLS, publication, acknowledgment, and exit. The harness checked the route, bridge byte counters, and independent SHA-256 results outside the timer. It also passed small and forced SSH transfers, automatic route selection, and occupied-name checks.

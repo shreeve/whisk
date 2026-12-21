@@ -592,11 +592,11 @@ impl Source {
         path: &Path,
         stamp: &Stamp,
         destination: &File,
+        destination_links: u64,
         cancel: &Cancellation,
     ) -> io::Result<()> {
-        // A reviewed metadata edit requires equal source and destination
-        // link counts and a complete one-to-one mapping at the receiver.
-        let pinned = attrs::Destination::reviewed(destination, stamp.links)?;
+        // The source may have additional names outside the selection.
+        let pinned = attrs::Destination::reviewed(destination, destination_links)?;
         let mut data = Vec::new();
         put_entry(&mut data, path, stamp)?;
         self.channel()?.with(|io| {

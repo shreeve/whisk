@@ -196,6 +196,62 @@ fn child_changes_restore_parent_even_when_the_reviewed_times_match() {
 }
 
 #[test]
+fn unselected_source_aliases_do_not_block_repeat_or_reviewed_changes() {
+    for paired in [false, true] {
+        let mut p = Pair::new();
+        let (src, dst) = (&p.request.source, &p.request.destination);
+        p.request.scope = Scope::Selected(vec!["tree".into()]);
+        p.request.verify_content = true;
+        fs::create_dir(src.join("tree")).unwrap();
+        let file = src.join("tree/item");
+        let copy = dst.join("tree/item");
+        fs::write(&file, b"data").unwrap();
+        fs::hard_link(&file, src.join("outside")).unwrap();
+        if paired {
+            fs::hard_link(&file, src.join("tree/other")).unwrap();
+        }
+        assert!(p
+            .approve(0)
+            .execute(&p.request, &p.recovery)
+            .unwrap()
+            .complete());
+        for quick in [true, false] {
+            p.request.quick_mode = quick;
+            let review = p.request.compare(&Cancellation::default()).unwrap();
+            assert!(review
+                .rows()
+                .all(|r| r.unwrap().action == whisk::sync::Action::Skip));
+        }
+        let ino = fs::metadata(&copy).unwrap().ino();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(p
+            .approve(0)
+            .execute(&p.request, &p.recovery)
+            .unwrap()
+            .complete());
+        assert_eq!(fs::metadata(&copy).unwrap().ino(), ino);
+        assert_eq!(fs::metadata(&copy).unwrap().mode() & 0o777, 0o640);
+        fs::write(&file, b"edit").unwrap();
+        assert!(p
+            .approve(0)
+            .execute(&p.request, &p.recovery)
+            .unwrap()
+            .complete());
+        assert_eq!(fs::read(&copy).unwrap(), b"edit");
+        assert_eq!(fs::metadata(&copy).unwrap().nlink(), 1 + u64::from(paired));
+        assert!(!dst.join("outside").exists());
+        fs::hard_link(&copy, dst.join("outside")).unwrap();
+        fs::write(&file, b"change").unwrap();
+        assert!(p
+            .request
+            .compare(&Cancellation::default())
+            .unwrap()
+            .blocked());
+        assert_eq!(fs::read(dst.join("outside")).unwrap(), b"edit");
+    }
+}
+
+#[test]
 fn matching_link_groups_converge_but_external_destination_aliases_remain_protected() {
     let p = Pair::new();
     let (src, dst) = (&p.request.source, &p.request.destination);

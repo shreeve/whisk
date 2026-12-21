@@ -25,10 +25,7 @@ pub(super) fn validate(item: &Record) -> io::Result<()> {
     let group = d.kind == Kind::File
         && d.links > 1
         && matches!(item.row.action, Action::Replace | Action::Metadata)
-        && item
-            .source
-            .as_ref()
-            .is_some_and(|s| s.kind == Kind::File && s.links == d.links);
+        && item.source.as_ref().is_some_and(|s| s.can_pair_file(d));
     if d.privileged_mode()
         || item.source.as_ref().is_some_and(Stamp::privileged_mode)
         || (d.kind != Kind::Dir && d.links != 1 && !group)

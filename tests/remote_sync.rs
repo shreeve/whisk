@@ -680,6 +680,7 @@ fn round_trip(base: &Path, endpoint: Endpoint) -> io::Result<()> {
     assert_eq!(restored.metadata()?.ino(), before.ino());
 
     let inode = fs::metadata(dst.join("hard"))?.ino();
+    fs::hard_link(src.join("hard"), base.join("outside-selection"))?;
     rustix::fs::setxattr(
         src.join("hard"),
         attr,

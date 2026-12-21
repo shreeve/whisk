@@ -73,6 +73,12 @@ pub(super) struct Stamp {
 }
 
 impl Stamp {
+    // Source aliases outside the selection are never copied. The planner
+    // separately checks the mapping and covers every changed destination name.
+    pub(super) fn can_pair_file(&self, destination: &Self) -> bool {
+        self.kind == Kind::File && destination.kind == Kind::File && self.links >= destination.links
+    }
+
     // Directory setgid controls group inheritance. Never grant setuid or
     // install setgid on a file, even when it currently lacks execute bits.
     pub(super) fn privileged_mode(&self) -> bool {

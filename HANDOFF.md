@@ -7,9 +7,9 @@ Read [AGENTS.md](AGENTS.md) for working rules and [README.md](README.md) for com
 | Scope | Version | Helper | Behavior |
 | --- | --- | --- | --- |
 | [Published Mac release](https://github.com/shreeve/whisk/releases/tag/v0.3.0) | 0.3.0 | WHISK-8 | Preserves link text, including dangling and absolute links. Reports skipped pipes, sockets, and devices. |
-| [Development source](docs/engine.md) | 0.4.0 | WHISK-8, private engine-9 | Addition-only CLI. Reviewed Copy, Update, and Mirror with optional verification on local storage, SSH, and Thunderbolt. |
+| [Development source](docs/engine.md) | 0.4.0 | WHISK-8, private engine-10 | Addition-only CLI. Reviewed Copy, Update, and Mirror with optional verification on local storage, SSH, and Thunderbolt. |
 
-**PairSync build:** use the same Whisk source for the static library and bundled `whisk-engine` helper. Check `pairsync/0.4.0/engine-9` via `--whisk-engine-protocol`. See the [packaging contract](docs/engine.md#peer-and-packaging-boundary).
+**PairSync build:** use the same Whisk source for the static library and bundled `whisk-engine` helper. Check `pairsync/0.4.0/engine-10` via `--whisk-engine-protocol`. See the [packaging contract](docs/engine.md#peer-and-packaging-boundary).
 
 Use `./target/release/whisk` after building. A bare `whisk` may run an installed release. Verify the build with `--version` and `--whisk-protocol`. The CLI version comes from Cargo. Sparkle and Homebrew follow published release assets. A source push does not update either distribution.
 

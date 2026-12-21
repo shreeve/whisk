@@ -1166,6 +1166,18 @@ fn reconcile(
                 None,
             ));
             group.1 += 1;
+            // A root rename never changes the children's ctimes, including
+            // when the process stops before recording installed versions.
+            if nested
+                && (slot
+                    .as_ref()
+                    .or(live.as_ref())
+                    .is_some_and(|s| s != &expected)
+                    || stamp.is_some_and(|time| time != expected.ctime))
+            {
+                outcome.uncertain += 1;
+                continue;
+            }
             match (slot, live) {
                 (None, Some(s))
                     if s == (Stamp {

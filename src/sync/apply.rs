@@ -268,13 +268,14 @@ struct Task {
     original: Option<Stamp>,
     digest: Option<u128>,
     edited: bool,
+    missing: bool,
 }
 
 // Only multiply linked inputs need a group. Each group has one independent
 // payload on the destination volume and one private name per selected alias.
 #[derive(Default)]
 struct Group {
-    slots: Vec<usize>,
+    slots: Vec<(usize, PathBuf)>,
     staged: Option<Stamp>,
     latest: Option<Stamp>,
     digest: Option<u128>,
@@ -288,52 +289,112 @@ impl Group {
         task: &mut Task,
         buffer: &mut [u8],
     ) -> io::Result<()> {
+        if stage.inputs.skipped(&task.item) && self.staged.is_none() {
+            return Ok(());
+        }
         if let Some(stamp) = &self.staged {
             task.item.destination = Some(stamp.clone());
             task.digest = self.digest;
             return Ok(());
         }
         require(
-            self.slots.first() == Some(&index),
+            self.slots
+                .first()
+                .is_some_and(|(i, path)| *i == index && path == &task.item.row.path),
             "invalid hard-link group order",
         )?;
+        if self.slots.len() == 1 {
+            // The other names are outside the selection. Preserve the peer's
+            // leader request order, but stage just one independent file.
+            stage.run(index, std::slice::from_mut(task), buffer)?;
+            // A missing leader has already consumed its peer request.
+            task.missing = task.item.destination.is_none();
+            return Ok(());
+        }
         stage.run(index, std::slice::from_mut(task), buffer)?;
-        let first = index.to_string();
+        let (parent, first) = tree::slot(stage.dir, stage.branch, &task.item.row.path, index)?;
         let mut stamp = task
             .item
             .destination
             .clone()
             .ok_or_else(|| io::Error::other("hard-link group changed"))?;
-        for next in &self.slots[1..] {
+        for (next, path) in &self.slots[1..] {
             stage.cancel.check()?;
-            let target = next.to_string();
+            let (dir, target) = tree::slot(stage.dir, stage.branch, path, *next)?;
             require(
-                scan::lookup(stage.dir, OsStr::new(&first))? == stamp,
+                scan::lookup(&parent, &first)? == stamp,
                 "hard-link leader changed",
             )?;
             rustix::fs::linkat(
-                stage.dir,
-                first.as_str(),
-                stage.dir,
-                target.as_str(),
+                &*parent,
+                &*first,
+                &*dir,
+                &*target,
                 rustix::fs::AtFlags::empty(),
             )?;
-            let alias = scan::lookup(stage.dir, OsStr::new(&target))?;
+            let alias = scan::lookup(&dir, &target)?;
             stamp.links += 1;
             stamp.ctime = alias.ctime;
             require(stamp == alias, "hard-link stage mismatch")?;
+            // A cancellation can precede the review row of a later alias.
+            self.staged = Some(stamp.clone());
         }
         self.digest = task.digest;
-        self.staged = Some(stamp.clone());
         task.item.destination = Some(stamp);
+        Ok(())
+    }
+
+    // Link creation can run ahead of the journal. Remove only the exact
+    // private names created so far, checking the pinned inode after each
+    // unlink. A partial source withdrawal cannot change a sealed link count.
+    fn remove_tree_links(
+        &self,
+        tree: &tree::Branch,
+        missing: Option<&HashSet<PathBuf>>,
+        withdrawn: &mut HashSet<PathBuf>,
+    ) -> io::Result<()> {
+        let Some(mut expected) = self.staged.clone() else {
+            return Ok(());
+        };
+        let paths = &self.slots[..expected.links as usize];
+        let first = &paths[0].1;
+        if withdrawn.contains(first) {
+            return Ok(());
+        }
+        if let Some(missing) = missing {
+            let count = paths
+                .iter()
+                .filter(|(_, path)| missing.contains(path))
+                .count();
+            if count == 0 {
+                return Ok(());
+            }
+            require(count == paths.len(), "partial hard-link withdrawal")?;
+        }
+        let parent = tree.parent(first)?;
+        let file = scan::open_regular(&parent, first.file_name().unwrap(), &expected)?;
+        for (_, path) in paths.iter().rev() {
+            let dir = tree.parent(path)?;
+            let name = path.file_name().unwrap();
+            scan::check_regular(&dir, name, &file, &expected)?;
+            rustix::fs::unlinkat(&*dir, name, rustix::fs::AtFlags::empty())?;
+            withdrawn.insert(path.clone());
+            expected.links -= 1;
+            if expected.links > 0 {
+                let live = scan::metadata(rustix::fs::fstat(&file)?)?;
+                expected.ctime = live.ctime;
+                require(live == expected, "private hard link changed")?;
+            }
+        }
         Ok(())
     }
 }
 
 impl Staging<'_> {
     fn remote_batch(&self, start: usize, tasks: &mut [Task]) -> io::Result<()> {
-        let queued =
-            |task: &Task| task.item.destination.is_none() && !self.inputs.skipped(&task.item);
+        let queued = |task: &Task| {
+            !task.missing && task.item.destination.is_none() && !self.inputs.skipped(&task.item)
+        };
         let requests: Vec<_> = tasks
             .iter()
             .enumerate()
@@ -376,12 +437,13 @@ impl Staging<'_> {
                 item,
                 digest,
                 edited,
+                missing,
                 ..
             },
         ) in tasks.iter_mut().enumerate()
         {
             self.cancel.check()?;
-            if item.destination.is_some() || self.inputs.skipped(item) {
+            if *missing || item.destination.is_some() || self.inputs.skipped(item) {
                 continue;
             }
             let (output, slot) = tree::slot(self.dir, self.branch, &item.row.path, start + offset)?;
@@ -764,7 +826,7 @@ impl ApprovedCopy {
                 // Moving a directory across parents can require write access
                 // to that directory. Never relax its final mode for a rename.
                 if item.row.path.parent() == Some(Path::new("")) {
-                    writable_root = s.mode & 0o200 != 0;
+                    writable_root = item.row.action == Action::Add && s.mode & 0o200 != 0;
                 }
             }
             if item.row.action == Action::Delete {
@@ -782,7 +844,7 @@ impl ApprovedCopy {
                             .entry((s.dev, s.ino))
                             .or_default()
                             .slots
-                            .push(file_index);
+                            .push((file_index, item.row.path.clone()));
                     }
                     file_index += 1;
                 }
@@ -835,11 +897,9 @@ impl ApprovedCopy {
                 if names.len() == 1
                     && self.directories != 0
                     && writable_root
-                    && groups.is_empty()
                     && targets.anchors == 0
                     && deferred.len() == 0
                     && removals.len() == 0
-                    && current.mode == Mode::Copy
                 {
                     branch = Some(tree::Branch::new(&tx.dir, &names[0])?);
                 }
@@ -868,6 +928,7 @@ impl ApprovedCopy {
                                 original,
                                 digest: None,
                                 edited: false,
+                                missing: false,
                             });
                             if tasks.len() == limit {
                                 break;
@@ -918,6 +979,7 @@ impl ApprovedCopy {
                         original,
                         digest,
                         edited,
+                        ..
                     } in tasks.drain(..)
                     {
                         if let (Some(tree), Some(s)) = (&mut branch, &item.destination) {
@@ -1037,13 +1099,16 @@ impl ApprovedCopy {
                 // withdrawn slots, then check every directory's inventory
                 // and restore its metadata from the leaves up.
                 if !work.missing.is_empty() {
+                    for group in groups.values() {
+                        group.remove_tree_links(tree, Some(&work.missing), &mut withdrawn)?;
+                    }
                     for item in reverse(&staged) {
                         cancel.check()?;
                         let item = item?;
-                        if let Some(s) = item
-                            .destination
-                            .filter(|_| work.missing.contains(&item.row.path))
-                        {
+                        if let Some(s) = item.destination.filter(|_| {
+                            work.missing.contains(&item.row.path)
+                                && !withdrawn.contains(&item.row.path)
+                        }) {
                             tree.remove(&item.row.path, &s)?;
                             withdrawn.insert(item.row.path);
                         }
@@ -1088,6 +1153,9 @@ impl ApprovedCopy {
                 if let Some(tree) = &branch {
                     tx.check_location(&private)?;
                     tree.unseal(&readonly)?;
+                    for group in groups.values() {
+                        group.remove_tree_links(tree, None, &mut withdrawn)?;
+                    }
                     for item in rest.rev().map(Ok).chain(reverse(&staged)) {
                         let item = item?;
                         if let Some(s) = item
@@ -1161,6 +1229,9 @@ impl ApprovedCopy {
                     )?;
                     tx.withdraw_tree(&private, &self.id)?;
                     tree.unseal(&readonly)?;
+                    for group in groups.values() {
+                        group.remove_tree_links(&tree, None, &mut withdrawn)?;
+                    }
                     for item in reverse(&staged) {
                         let item = item?;
                         if let Some(s) = &item.destination {
@@ -1294,6 +1365,7 @@ impl ApprovedCopy {
                                 &item.row.path,
                                 item.source.as_ref().unwrap(),
                                 file,
+                                expected.links,
                                 cancel,
                             )
                         },
@@ -1626,6 +1698,104 @@ mod tests {
                     assert_eq!(inspect_copy(&req.destination, &recovery, &id)?, receipt);
                     assert_eq!(acl(&src)?, acl(&dst)?);
                     assert_eq!(fs::read(dst.join("sub/99"))?, b"99");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selected_tree_linked_across_batches_publishes_once() -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        for mode in [Mode::Copy, Mode::Update, Mode::Mirror] {
+            let temp = tempfile::tempdir()?;
+            let (mut req, recovery) = selected_tree(&temp.path().canonicalize()?)?;
+            req.mode = mode;
+            let file = req.source.join("tree/sub/99");
+            fs::hard_link(&file, req.source.join("tree/first"))?;
+            fs::hard_link(&file, req.source.join("outside"))?;
+            let review = req.compare(&Cancellation::default())?;
+            let job = if mode == Mode::Copy {
+                review.approve_copy(&req)?
+            } else {
+                review.approve_sync(&req, SyncAuthorization::default())?
+            };
+            let id = job.id().to_owned();
+            let receipt = job.run(&req, &recovery, |at, _| {
+                if at > 0 {
+                    assert_eq!(at, 144);
+                    let first = fs::metadata(req.destination.join("tree/first"))?;
+                    let other = fs::metadata(req.destination.join("tree/sub/99"))?;
+                    assert_eq!((first.ino(), first.nlink()), (other.ino(), 2));
+                    assert_ne!(first.ino(), fs::metadata(&file)?.ino());
+                }
+                Ok(())
+            })?;
+            assert!(receipt.complete());
+            assert_eq!(inspect_copy(&req.destination, &recovery, &id)?, receipt);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selected_tree_linked_cleanup_and_interruption() -> io::Result<()> {
+        for case in ["cancel", "withdraw", "partial", "substitute", "interrupt"] {
+            let temp = tempfile::tempdir()?;
+            let (req, recovery) = selected_tree(&temp.path().canonicalize()?)?;
+            fs::hard_link(
+                req.source.join("tree/sub/99"),
+                req.source.join("tree/first"),
+            )?;
+            let cancel = Cancellation::default();
+            let job = req.compare(&cancel)?.approve_copy(&req)?;
+            let id = job.id().to_owned();
+            let private = recovery.join(format!(".whisk-preparing-{id}/tree/tree/first"));
+            let result = job.run(&req, &recovery, |at, _| {
+                if at == 0 {
+                    match case {
+                        "cancel" => cancel.cancel(),
+                        "withdraw" => {
+                            fs::rename(req.source.join("tree"), temp.path().join("aside"))?
+                        }
+                        "partial" => {
+                            fs::rename(req.source.join("tree/sub"), temp.path().join("aside"))?
+                        }
+                        "substitute" => {
+                            fs::remove_file(&private)?;
+                            fs::write(&private, b"preserve")?;
+                        }
+                        _ => {}
+                    }
+                } else if case == "interrupt" {
+                    return Err(io::Error::other("interrupted"));
+                }
+                Ok(())
+            });
+            if case == "interrupt" {
+                assert!(result.is_err());
+                let inspect = || inspect_copy(&req.destination, &recovery, &id);
+                let receipt = inspect()?;
+                assert!(receipt.pending);
+                assert_eq!((receipt.published, receipt.uncertain), (144, 0));
+                let path = req.destination.join("tree/first");
+                let time = filetime::FileTime::from_last_modification_time(&fs::metadata(&path)?);
+                fs::write(&path, b"00")?;
+                filetime::set_file_mtime(path, time)?;
+                assert!(inspect()?.uncertain > 0);
+                continue;
+            }
+            assert!(!req.destination.join("tree").exists());
+            if case == "withdraw" {
+                let receipt = result?;
+                assert!(receipt.complete());
+                assert_eq!((receipt.published, receipt.skipped.len()), (0, 144));
+                assert_eq!(inspect_copy(&req.destination, &recovery, &id)?, receipt);
+            } else {
+                assert!(result.is_err());
+                if case == "substitute" {
+                    assert_eq!(fs::read(private)?, b"preserve");
+                } else {
+                    assert_eq!(fs::read_dir(&recovery)?.count(), 0);
                 }
             }
         }
