@@ -114,6 +114,8 @@ private extension SyncEndpoint {
             cd Desktop
             find . -exec stat -f '%Sp %N' {} +
             find . -type f -exec shasum -a 256 {} +
+            test linked -ef nested/item-99
+            test "$(stat -f %l linked)" = 2
             readlink nested/dangling
             stat -f '%m %z %b' nested/islands
             xattr -p org.pairsync.test 'nested/space name'
@@ -161,6 +163,7 @@ private extension XCTestCase {
         try dense.write(to: URL(fileURLWithPath: nested + "/large"))
         try makeShortSparseFixture(nested + "/islands")
         _ = try await original.runFixture("""
+            ln Desktop/nested/item-99 Desktop/linked
             chmod 2775 Desktop/nested Desktop/nested/empty
             chmod 640 'Desktop/nested/space name'
             xattr -w org.pairsync.test preserved 'Desktop/nested/space name'
@@ -177,7 +180,7 @@ private extension XCTestCase {
         let baseline = try await original.inventory()
         XCTAssertTrue(baseline.contains("drwxrwsr-x ./nested"))
         XCTAssertTrue(baseline.contains("drwxrwsr-x ./nested/empty"))
-        let files = 130 + 5 // Numbered payloads, hidden, space name, zero, large, and islands.
+        let files = 130 + 6 // Numbered payloads, linked, hidden, space name, zero, large, and islands.
         let entries = files + 3 + 1 // Three directories and one literal symlink.
         XCTAssertEqual(baseline.filter { $0.range(of: "^[0-9a-f]{64}  ", options: .regularExpression) != nil }.count, files)
         XCTAssertTrue(baseline.contains("../missing//target"))
@@ -195,6 +198,9 @@ private extension XCTestCase {
             let document = "Desktop/nested/item-42"
             let portable = UInt32(UF_HIDDEN | UF_NODUMP)
             let tracked = portable | UInt32(UF_TRACKED)
+            // The unselected source name must never appear on the target or
+            // cause the next comparison to report a hard-link conflict.
+            _ = try await source.runFixture("ln Desktop/nested/.hidden unselected-link")
             _ = try await source.runFixture("chflags \(String(tracked, radix: 8)) \(document)")
             _ = try await target.runFixture("printf untouched > unrelated")
             let copy = try await plan.preview(intent: .copy, thunderbolt: direct)
@@ -243,7 +249,7 @@ private extension XCTestCase {
             XCTAssertEqual(final, baseline)
             let unchanged = try await source.inventory()
             XCTAssertEqual(unchanged, baseline)
-            _ = try await target.runFixture("test ! -e outside && test \"$(cat unrelated)\" = untouched")
+            _ = try await target.runFixture("test ! -e outside && test ! -e unselected-link && test \"$(cat unrelated)\" = untouched")
         }
     }
 }

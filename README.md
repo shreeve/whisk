@@ -70,7 +70,7 @@ The Copy confirmation shows the selected names and available file sizes from the
 
 PairSync counts selected top-level items and checks names against the destination listing, including hidden entries. A Copy authorizes additions only. If an item appears at the destination, PairSync requires review or stops. Use the Sync menu or keyboard shortcuts for a full preview of any selection.
 
-When you copy one new folder with owner write permission and no hard-linked files, Whisk prepares and checks the whole selection privately. The folder appears in a single step. Other selections can appear one entry at a time. For a point-in-time copy, stop writers first.
+When you select one new folder with owner write permission, Whisk prepares and checks the whole selection privately. The folder appears in a single step, including any hard links within it. Names outside the selection stay behind. Other selections can appear one entry at a time. For a point-in-time copy, stop writers first.
 
 During copying, the rate beside the byte count shows how much file data Whisk processes per second, including APFS clones. **Placing items in destination** means Whisk is moving prepared items into their final locations on the receiving volume. This step shows items per second. Both rates use the last two seconds of progress. Wait for **Sync completed** before disconnecting a drive.
 
