@@ -6,13 +6,17 @@ extension Side {
 
 extension FileBrowserViewModel {
     func chooseFolder() {
+        chooseFolder(startingAt: displayedEndpoint.dir)
+    }
+
+    func chooseFolder(startingAt path: String) {
         guard remote == nil, !editingConnection else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.prompt = "Select"
-        panel.directoryURL = URL(fileURLWithPath: displayedEndpoint.dir, isDirectory: true)
+        panel.directoryURL = URL(fileURLWithPath: path, isDirectory: true)
         if panel.runModal() == .OK, let url = panel.url { open(url.path) }
     }
 }
@@ -44,8 +48,11 @@ struct FileBrowserPane: View {
         .onChange(of: pane.editingConnection) {
             if !pane.editingConnection { focus.wrappedValue = .files(side) }
         }
-        .onChange(of: pane.loadError) {
-            if let message = pane.loadError { announce("\(side.rawValue) pane. \(message)") }
+        .onChange(of: pane.loadError?.id, initial: true) {
+            guard let failure = pane.loadError else { return }
+            workspace.log.append("\(side.rawValue) • \(failure.folder.label.displayPath): \(failure.detail.displayPath)", isError: true)
+            announce("\(side.rawValue) pane. \(failure.message) \(failure.detail)")
+            if pane.hasPreviousListing { pane.returnToListing() }
         }
     }
 

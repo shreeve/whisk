@@ -146,29 +146,36 @@ struct ContentView: View {
                     .monospacedDigit()
                     .accessibilityLabel("Elapsed time")
                 Spacer()
-            } else if let pane = [workspace.left, workspace.right].first(where: { $0.loadError != nil }) {
-                Image(systemName: "exclamationmark.triangle").foregroundStyle(Ink.caution)
-                Text(pane.hasPreviousListing
-                     ? "Couldn’t open \(pane.endpoint.folderName). \(pane.folderName) is still open."
-                     : "Couldn’t open \(pane.endpoint.folderName).")
-                    .lineLimit(1).truncationMode(.middle)
-                    .help(pane.loadError ?? "")
-                Button("Retry", action: pane.refresh)
-                    .accessibilityIdentifier("navigation.retry")
-                    .buttonStyle(ToolStyle(tint: Ink.link))
-                if pane.hasPreviousListing {
-                    Button("Back", action: pane.returnToListing).buttonStyle(ToolStyle(tint: Ink.link))
-                }
-                Spacer()
             } else if let pane = [workspace.left, workspace.right].first(where: \.showsLoadingIndicator) {
                 Text("Opening \(pane.endpoint.folderName)…")
                     .lineLimit(1).truncationMode(.middle)
                     .accessibilityIdentifier("navigation.opening")
-                if pane.hasPreviousListing {
+                if pane.hasPreviousListing && pane.endpoint != pane.displayedEndpoint {
                     Button("Cancel", action: pane.returnToListing)
                         .keyboardShortcut(.cancelAction)
                         .buttonStyle(ToolStyle(tint: Ink.link))
                 }
+                Spacer()
+            } else if let pane = [workspace.left, workspace.right].first(where: { $0.navigationNotice != nil && $0.isReady }),
+                      let notice = pane.navigationNotice {
+                Text(notice.message)
+                    .lineLimit(1).truncationMode(.middle)
+                    .help(notice.detail)
+                    .task(id: notice.id) {
+                        do { try await Task.sleep(for: .seconds(6)) } catch { return }
+                        pane.dismissNotice(notice.id)
+                    }
+                Button(notice.accessDenied ? "Choose Folder…" : "Retry") {
+                    guard pane.navigationNotice?.id == notice.id, pane.isReady else { return }
+                    if notice.accessDenied { pane.chooseFolder(startingAt: notice.folder.dir) }
+                    else { pane.open(notice.folder.dir) }
+                }
+                .disabled(workspace.locked)
+                .accessibilityIdentifier(notice.accessDenied ? "navigation.choose" : "navigation.retry")
+                .buttonStyle(ToolStyle(tint: Ink.link))
+                Spacer()
+            } else if let failure = workspace.left.loadError ?? workspace.right.loadError {
+                Text(failure.message).lineLimit(1).truncationMode(.middle)
                 Spacer()
             } else {
                 let attention = workspace.statusNeedsAttention

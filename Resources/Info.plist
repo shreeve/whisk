@@ -26,6 +26,8 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>PairSync uses SSH to browse and sync with computers you choose on your local network.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>PairSync needs access to list Downloads and sync the items you choose.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSSupportsAutomaticTermination</key>

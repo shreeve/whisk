@@ -25,7 +25,7 @@ The ignored local design exports are historical studies. Use this file and the t
 
 ## Navigation
 
-Keep the last complete folder visible during reads. Block operations on those rows immediately. A fast open should jump directly from the old folder to the new one. A slower read adds a small progress indicator after 150 ms. Never dim or blank the file list for a pending read. After a failure, identify the attempted folder and offer Retry or Back. A superseded request must leave the current display untouched.
+Keep the last complete folder visible during reads. Block operations on those rows immediately. A fast open should jump directly from the old folder to the new one. A slower read adds a small progress indicator after 150 ms. Never dim or blank the file list for a pending read. After a failed open, refresh the previous folder once and restore surviving checks. Briefly identify the attempted folder and offer Retry or, for local access denials, Choose Folder. Keep the diagnostic in the log. If the refresh also fails, clear stale rows and offer Try Again in the pane. A superseded request must leave the current display untouched.
 
 `ViewTests.testOpeningFolderPreservesTheDisplayedFrameUntilTheListingArrives` compares pixels within one window before, during, and after a directory change. `RemoteTests.testSlowSSHShowsOnlyTheCurrentRequestAndBlocksStaleActions` exercises the delayed indicator and request cancellation over SSH.
 

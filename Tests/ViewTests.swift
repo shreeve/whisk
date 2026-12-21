@@ -236,6 +236,100 @@ final class ViewTests: XCTestCase {
         }
     }
 
+    func testDeniedFolderReturnsToFreshListingWithOriginalChecks() async throws {
+        let ws = try await fixtures()
+        defer { ws.stop() }
+        let pane = ws.left
+        let original = pane.endpoint
+        let denied = pane.path + "/Downloads"
+        try createFolder(denied)
+        XCTAssertEqual(chmod(denied, 0), 0)
+        defer { chmod(denied, 0o700) }
+        pane.refresh()
+        try await waitFor { ws.canPreview }
+        pane.toggle(try XCTUnwrap(pane.items.last))
+        let checked = pane.selection
+        XCTAssertEqual(pane.visibleItems.first?.path, denied)
+        try await withView(ContentView().environment(ws), size: NSSize(width: 920, height: 520)) { _ in
+            try write(original.dir + "/arrived")
+            pane.open(denied)
+            XCTAssertFalse(ws.canPreview)
+            try await waitFor { ws.canPreview && !ws.log.entries.isEmpty }
+            XCTAssertEqual(pane.displayedSelection, checked)
+            XCTAssertEqual(pane.endpoint, original)
+            XCTAssertNil(pane.loadError)
+            let notice = try XCTUnwrap(pane.navigationNotice)
+            XCTAssertTrue(notice.accessDenied)
+            XCTAssertEqual(notice.folder.dir, denied)
+            XCTAssertTrue(ws.canPreview)
+            XCTAssertEqual(pane.selection, checked)
+            XCTAssertTrue(pane.items.contains { $0.name == "arrived" })
+            XCTAssertTrue(ws.log.entries.contains { $0.isError && $0.message.contains("Downloads") })
+            XCTAssertNil(ws.sheet)
+            XCTAssertFalse(ws.isWorking)
+            XCTAssertEqual(chmod(denied, 0o700), 0)
+            pane.open(denied)
+            try await waitFor { ws.canPreview }
+            XCTAssertNil(pane.navigationNotice)
+            XCTAssertEqual(pane.path, denied)
+            XCTAssertTrue(pane.selection.isEmpty)
+        }
+    }
+
+    func testRemovedFolderAndCheckedItemCannotWidenScopeOnReturn() async throws {
+        let ws = try await fixtures()
+        defer { ws.stop() }
+        let pane = ws.left
+        let item = try XCTUnwrap(pane.items.first)
+        pane.toggle(item)
+        try await withView(ContentView().environment(ws), size: NSSize(width: 920, height: 520)) { _ in
+            try FileManager.default.removeItem(atPath: item.path)
+            pane.open(pane.path + "/removed")
+            try await waitFor { ws.canPreview }
+            let notice = try XCTUnwrap(pane.navigationNotice)
+            XCTAssertFalse(notice.accessDenied)
+            XCTAssertTrue(pane.selection.isEmpty)
+            XCTAssertTrue(pane.selectionNeedsReview)
+            XCTAssertThrowsError(try pane.scope())
+
+            pane.open(pane.path + "/another")
+            try await waitFor { ws.canPreview }
+            pane.dismissNotice(notice.id)
+            XCTAssertEqual(pane.navigationNotice?.folder.folderName, "another")
+            XCTAssertTrue(pane.selectionNeedsReview)
+            XCTAssertThrowsError(try pane.scope())
+            try await waitFor { pane.navigationNotice == nil }
+            XCTAssertEqual(ws.log.entries.count, 2)
+        }
+    }
+
+    func testUnavailableReturnFolderStopsAfterOneAttemptAndClearsRows() async throws {
+        let ws = try await fixtures()
+        defer { ws.stop() }
+        let pane = ws.right
+        let original = pane.endpoint
+        pane.selectAll()
+        try await withView(ContentView().environment(ws), size: NSSize(width: 920, height: 520)) { _ in
+            try FileManager.default.removeItem(atPath: original.dir)
+            pane.open(original.dir + "/report")
+            try await waitFor { !pane.isLoading && ws.log.entries.count >= 2 }
+            XCTAssertEqual(ws.log.entries.count, 2)
+            XCTAssertEqual(pane.loadError?.folder, original)
+            XCTAssertNil(pane.navigationNotice)
+            XCTAssertFalse(pane.hasPreviousListing)
+            XCTAssertFalse(pane.hasListing)
+            XCTAssertTrue(pane.visibleItems.isEmpty)
+            XCTAssertTrue(pane.displayedSelection.isEmpty)
+            XCTAssertFalse(ws.canPreview)
+            XCTAssertThrowsError(try pane.scope())
+            try createFolder(original.dir)
+            pane.refresh()
+            try await waitFor { ws.canPreview }
+            XCTAssertTrue(pane.selectionNeedsReview)
+            XCTAssertThrowsError(try pane.scope())
+        }
+    }
+
     func testPreviewReadsOptionFromTheMouseClick() async throws {
         let ws = try await fixtures()
         defer { ws.stop() }

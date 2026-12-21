@@ -49,7 +49,7 @@ Both installation methods support **PairSync → Check for Updates…**. PairSyn
 
 Choose **View → View Size** or **Settings → General → View size**. **Large** is the default. Use **⌘−** for a smaller view or **⌘+** for a larger one. Both panes change together and PairSync remembers the size. Row spacing is 24 points in **Small**, 29 in **Medium**, and 35 in **Large**. The number of visible rows depends on the window, transfer status, and log. Reviews and warnings stay full size.
 
-When you open a folder, the previous list stays visible until the new one is ready. Its controls are inactive during the switch. For a slow connection, watch the status bar. If opening fails, choose **Retry** or **Back**.
+When you open a folder, the previous list stays visible and inactive until the new one is ready. If opening fails, PairSync refreshes the previous folder and restores checks for items still there. If macOS denies access, use **Choose Folder…** to select the folder in the system picker. **Show Log** gives the exact error.
 
 ## Choose what to copy
 

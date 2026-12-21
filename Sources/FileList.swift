@@ -123,7 +123,7 @@ struct FileList: View {
                 ContentUnavailableView {
                     Label("Can’t open folder", systemImage: "exclamationmark.triangle")
                 } description: {
-                    Text(error).textSelection(.enabled)
+                    Text(error.detail).textSelection(.enabled)
                 } actions: {
                     Button("Try Again") { pane.refresh() }.controlFocus()
                 }
@@ -198,14 +198,11 @@ struct FileList: View {
                 if modifiers.contains(.shift) {
                     extendSelection(to: index, from: cursor, adding: modifiers.contains(.command))
                 } else if count == 2 && cursor == index && !modifiers.contains(.command) {
-                    if item.isDirectory {
-                        pane.open(item.path)
-                    } else {
-                        // Undo only our own first click. Looking at a file
-                        // must leave the existing transfer selection intact.
-                        if clickedRevision == pane.revision { pane.toggle(item, at: index) }
-                        workspace.previewFile(item, on: side)
-                    }
+                    // Opening an item must not change the transfer selection,
+                    // including when navigation fails or is cancelled.
+                    if clickedRevision == pane.revision { pane.toggle(item, at: index) }
+                    if item.isDirectory { pane.open(item.path) }
+                    else { workspace.previewFile(item, on: side) }
                 } else {
                     toggle(item, at: index)
                     clickedRevision = count == 1 ? pane.revision : nil

@@ -1,6 +1,25 @@
 import Foundation
 import Observation
 
+struct FolderFailure: Identifiable {
+    let id = UUID()
+    let folder: SyncEndpoint
+    let detail: String
+    let accessDenied: Bool
+
+    init(_ folder: SyncEndpoint, error: Error) {
+        self.folder = folder
+        detail = error.localizedDescription
+        let code = (error as? POSIXError)?.code
+        accessDenied = folder.host == nil && ((error as? CocoaError)?.code == .fileReadNoPermission
+                                             || code == .EACCES || code == .EPERM)
+    }
+
+    var message: String {
+        accessDenied ? "Access denied to “\(folder.folderName)”." : "Can’t open “\(folder.folderName)”."
+    }
+}
+
 /// A listing and its selection always belong to one endpoint. Each navigation
 /// invalidates outstanding actions before the first asynchronous operation.
 @MainActor @Observable
@@ -16,7 +35,8 @@ final class FileBrowserViewModel {
     private(set) var isLoading = false
     private(set) var showsLoadingIndicator = false
     private(set) var hasListing = false
-    private(set) var loadError: String?
+    private(set) var loadError: FolderFailure?
+    private(set) var navigationNotice: FolderFailure?
     private(set) var isConnecting = false
     private(set) var editingConnection = false
     private(set) var connectError: SSHConnectionIssue?
@@ -31,6 +51,7 @@ final class FileBrowserViewModel {
         let items: [FileItem]
         let rows: [FileItem]
         let selection: Set<String>
+        let selectionNeedsReview: Bool
         let hiddenCount: Int
     }
     private var previous: Listing? {
@@ -222,7 +243,13 @@ final class FileBrowserViewModel {
     /// that folder before allowing any operation on the displayed items.
     func returnToListing() {
         guard let previous else { return }
+        let failure = loadError
         load(previous.endpoint, restoringSelection: true)
+        navigationNotice = failure
+    }
+
+    func dismissNotice(_ id: UUID) {
+        if navigationNotice?.id == id { navigationNotice = nil }
     }
 
     private func load(_ next: SyncEndpoint, restoringSelection: Bool = false) {
@@ -238,7 +265,8 @@ final class FileBrowserViewModel {
                 previous = nil
                 hasListing = false
             } else if previous == nil, hasListing {
-                previous = Listing(endpoint: endpoint, items: items, rows: rows, selection: selection, hiddenCount: hiddenCount)
+                previous = Listing(endpoint: endpoint, items: items, rows: rows, selection: selection,
+                                   selectionNeedsReview: selectionNeedsReview, hiddenCount: hiddenCount)
             }
             selection = []
             selectionNeedsReview = false
@@ -248,6 +276,7 @@ final class FileBrowserViewModel {
         endpoint = next
         isLoading = true
         loadError = nil
+        navigationNotice = nil
         indicatorTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled else { return }
@@ -260,7 +289,10 @@ final class FileBrowserViewModel {
                 try Task.checkCancellation()
                 guard let self else { return }
                 items = listed
-                if restoringSelection, let previous, previous.endpoint == next { selection = previous.selection }
+                if restoringSelection, let previous, previous.endpoint == next {
+                    selection = previous.selection
+                    selectionNeedsReview = previous.selectionNeedsReview
+                }
                 updateVisibleItems()
                 previous = nil
                 hasListing = true
@@ -268,10 +300,16 @@ final class FileBrowserViewModel {
                 guard let self, !Task.isCancelled else { return }
                 items = []
                 rows = []
+                // A failed return has no other listing to fall back to.
+                if let previous, previous.endpoint == next {
+                    selectionNeedsReview = previous.selectionNeedsReview || !previous.selection.isEmpty
+                    self.previous = nil
+                }
                 if !selection.isEmpty { selectionNeedsReview = true }
                 selection = []
                 hasListing = previous != nil
-                loadError = error.localizedDescription
+                navigationNotice = nil
+                loadError = FolderFailure(next, error: error)
             }
             self?.indicatorTask?.cancel()
             self?.showsLoadingIndicator = false
