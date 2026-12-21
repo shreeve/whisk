@@ -5,44 +5,38 @@ import XCTest
 final class SyncPlanTests: XCTestCase {
     func testExplicitScopeAndComparison() throws {
         let folder = try SyncPlan(from: .init(dir: "/src"), to: .init(dir: "/dst/"), mode: .mirror, scope: .folder)
-        let preview = folder.command(dryRun: true)
-        XCTAssertNil(preview.input)
-        XCTAssertEqual(preview.arguments.suffix(2), ["/src/", "/dst/"])
-        XCTAssertTrue(preview.arguments.contains("--delete"))
-        XCTAssertTrue(preview.arguments.contains("-S"))
-        XCTAssertTrue(preview.arguments.contains("--dry-run"))
-        XCTAssertFalse(preview.arguments.contains("--super"))
-        XCTAssertFalse(preview.arguments.contains("--checksum"))
-        let transfer = folder.command(dryRun: false, deletionLimit: 4)
-        XCTAssertTrue(transfer.arguments.contains("--max-delete=4"))
-        XCTAssertTrue(transfer.arguments.contains("-S"))
-        XCTAssertFalse(transfer.arguments.contains("--dry-run"))
-        XCTAssertFalse(transfer.arguments.contains("--super"))
-
+        let request = try WhiskRequest(folder, intent: .preview, verify: false, left: UUID(), right: UUID())
+        XCTAssertEqual(request.source, "/src")
+        XCTAssertEqual(request.destination, "/dst/")
+        XCTAssertEqual(request.mode, "mirror")
+        XCTAssertTrue(request.quick)
+        XCTAssertFalse(request.verify)
+        if case .selected = request.scope { XCTFail("Lost whole-folder scope") }
+        XCTAssertThrowsError(try WhiskRequest(folder, intent: .copy, verify: true, left: UUID(), right: UUID()))
+        let names = ["x", "y z", "new\nline", "#123", "a*?", "a\\#012"]
         let selection = try SyncPlan(from: .init(dir: "/src"), to: .init(dir: "/dst"), mode: .update,
-                                     scope: .selection(["x", "y z", "new\nline", "#123"]), checksum: true)
-        let selected = selection.command(dryRun: true)
-        XCTAssertTrue(selected.arguments.contains("--checksum"))
-        XCTAssertTrue(selected.arguments.contains("-S"))
-        XCTAssertTrue(selected.arguments.contains("--files-from=-"))
-        XCTAssertTrue(selected.arguments.contains("--from0"))
-        XCTAssertFalse(selected.arguments.contains("--delete"))
-        XCTAssertEqual(selected.input, Data("./x\0./y z\0./new\nline\0./#123\0".utf8))
-        XCTAssertEqual(selected.input, selection.command(dryRun: false).input)
+                                     scope: .selection(names), checksum: true)
+        for intent in [SyncIntent.copy, .preview] {
+            let selected = try WhiskRequest(selection, intent: intent, verify: true, left: UUID(), right: UUID())
+            let json = try JSONSerialization.jsonObject(with: Data(selected.json.utf8)) as? [String: Any]
+            XCTAssertEqual(json?["scope"] as? [String], names)
+            XCTAssertEqual(selected.mode, intent == .copy ? "copy" : "update")
+            XCTAssertFalse(selected.quick)
+            XCTAssertTrue(selected.verify)
+        }
     }
 
     func testRemoteOptionsAndUnsupportedCombinations() throws {
         let host = try XCTUnwrap(RemoteHost("me@server"))
         let remote = SyncEndpoint(host: host, dir: "/srv/app")
-        let local = SyncEndpoint(dir: "/tmp")
-        let args = try SyncPlan(from: remote, to: local, mode: .update, scope: .selection(["log"])).command(dryRun: true).arguments
-        XCTAssertTrue(args.contains(host.ssh.rsh))
-        XCTAssertEqual(args.suffix(2), ["me@server:./", "/tmp/"])
-        XCTAssertTrue(args.contains { $0.hasPrefix("--rsync-path=") && $0.hasSuffix("'/srv/app' rsync") })
+        let plan = try SyncPlan(from: remote, to: .init(dir: "/tmp"), mode: .update, scope: .selection(["log"]))
+        XCTAssertThrowsError(try WhiskRequest(plan, intent: .preview, verify: false, left: UUID(), right: UUID()))
+        for address in ["127.0.0.1", "::1", "fe80::1%en0", "fe80::1%4"] { XCTAssertTrue(SSHMaster.numeric(address)) }
+        for address in ["alias", "::1%en0", "fe80::1%", "fe80::1%en 0", "127.0.0.1%en0"] {
+            XCTAssertFalse(SSHMaster.numeric(address))
+        }
         XCTAssertThrowsError(try SyncPlan(from: remote, to: remote, mode: .update, scope: .folder))
         XCTAssertThrowsError(try SyncPlan(from: remote, to: .init(dir: "/"), mode: .mirror, scope: .folder))
-        let path = "/srv/a b/'/x[1]/star*?\\\n"
-        XCTAssertTrue(host.rsyncOptions(in: path).contains { $0.contains(shellQuote(path)) })
     }
 
     func testInvalidSelectionNeverBroadensToFolder() {
@@ -71,9 +65,9 @@ final class SyncPlanTests: XCTestCase {
                 await assertBlocked(plan)
             }
             let safe = try SyncPlan(from: .init(dir: parent), to: .init(dir: root), mode: mode, scope: .selection(["other"]))
-            _ = try await safe.validateFolders()
+            await assertBlocked(safe)
             let sibling = try SyncPlan(from: .init(dir: parent), to: .init(dir: root + "/apple"), mode: mode, scope: .folder)
-            _ = try await sibling.validateFolders()
+            _ = try await sibling.preview()
         }
     }
 
@@ -85,11 +79,7 @@ final class SyncPlanTests: XCTestCase {
             let deep = try SyncPlan(from: .init(dir: root + "/Case/nested"), to: .init(dir: root), mode: mode, scope: .selection(["Case"]))
             await assertBlocked(deep)
             let folded = try SyncPlan(from: .init(dir: root + "/Case"), to: .init(dir: root), mode: mode, scope: .selection(["CASE"]))
-            if FileManager.default.fileExists(atPath: root + "/CASE") {
-                await assertBlocked(folded)
-            } else {
-                _ = try await folded.validateFolders()
-            }
+            await assertBlocked(folded)
         }
     }
 
@@ -105,24 +95,9 @@ final class SyncPlanTests: XCTestCase {
         }
     }
 
-    func testUnicodeCollisionsRespectVolumeCaseRules() throws {
-        let root = try temporaryDirectory()
-        let sensitive = pathconf(root, _PC_CASE_SENSITIVE) == 1
-        var names = DestinationNames(directory: .init(dir: root))
-        for (one, two) in [("Case", "case"), ("straße", "strasse"), ("σ", "ς"), ("μ", "µ")] {
-            try names.insert(one)
-            try names.insert(one)
-            if sensitive {
-                try names.insert(two)
-            } else {
-                XCTAssertThrowsError(try names.insert(two), one)
-            }
-        }
-        try names.insert("café")
-        XCTAssertThrowsError(try names.insert("cafe\u{301}")) { error in
-            XCTAssertTrue(error.localizedDescription.contains("Unicode"))
-        }
-        try names.insert("cafe")
+    func testEquivalentSelectionSpellingsCannotAuthorizeTwoWrites() {
+        XCTAssertThrowsError(try SyncPlan(from: .init(dir: "/src"), to: .init(dir: "/dst"), mode: .update,
+                                          scope: .selection(["café", "cafe\u{301}"])))
     }
 }
 
@@ -162,33 +137,13 @@ extension XCTestCase {
         try Data(text.utf8).write(to: URL(fileURLWithPath: path))
     }
 
-    func requireTools() throws {
-        try XCTSkipIf(rsyncTool == "/usr/bin/rsync", "Install rsync 3 to run integration tests.")
-    }
-
     @MainActor
     func assertBlocked(_ plan: SyncPlan, file: StaticString = #filePath, line: UInt = #line) async {
         do {
-            _ = try await plan.validateFolders()
+            _ = try await plan.preview()
             XCTFail("Allowed unsafe plan \(plan)", file: file, line: line)
         } catch {
             XCTAssertTrue(error is UserError, error.localizedDescription, file: file, line: line)
         }
-    }
-
-    @MainActor
-    func assertStale(_ preview: SyncPreview, file: StaticString = #filePath, line: UInt = #line) async {
-        do {
-            _ = try await preview.verifiedCommand()
-            XCTFail("A changed item escaped review", file: file, line: line)
-        } catch {
-            XCTAssertTrue(error is UserError, error.localizedDescription, file: file, line: line)
-        }
-    }
-
-    @MainActor
-    func apply(_ preview: SyncPreview, file: StaticString = #filePath, line: UInt = #line) async throws {
-        let result = try await preview.verifiedCommand().run()
-        XCTAssertEqual(result.status, 0, result.err, file: file, line: line)
     }
 }

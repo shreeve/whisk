@@ -38,24 +38,3 @@ enum AppTheme: String, CaseIterable {
         }
     }
 }
-
-extension FileChange.Kind {
-    var tint: Color {
-        switch self {
-        case .delete, .replace: Ink.danger
-        case .update: Ink.link
-        case .add: Ink.positive
-        case .metadata: Ink.secondary
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .delete: "minus.circle"
-        case .replace: "arrow.triangle.swap"
-        case .update: "arrow.triangle.2.circlepath"
-        case .add: "plus.circle"
-        case .metadata: "info.circle"
-        }
-    }
-}

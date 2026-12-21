@@ -2,6 +2,7 @@ import { Icon, Copy, Shot } from '../components/ui.rip'
 
 REPO =! 'https://github.com/shreeve/pairsync'
 RELEASE =! "#{REPO}/releases/latest"
+GUIDE =! "#{REPO}/blob/v0.15.3/README.md"
 BREW =! 'brew install --cask shreeve/tap/pairsync'
 
 Brand = component
@@ -60,7 +61,7 @@ Speed = component
           p class: 'label', 'Thunderbolt'
           h2 '21,083 files. One cable.'
           p class: 'body', 'Connect two Macs over SSH. PairSync checks for a Thunderbolt route to the same Mac and account. Enable Whisk to stream eligible new files together. For existing files, rsync can send just the changed parts.'
-          a class: 'link', href: "#{REPO}#how-pairsync-chooses-a-transfer"
+          a class: 'link', href: "#{GUIDE}#how-pairsync-chooses-a-transfer"
             'Set up Whisk acceleration'
             Icon name: 'arrow', class: 'size-4'
         div class: 'bench'
@@ -89,7 +90,7 @@ Install = component
     section id: 'install', class: 'wrap split'
       div
         img src: 'site/pairsync.svg', class: 'install-icon', alt: ''
-        h2 'Get PairSync.'
+        h2 'Get PairSync 0.15.3.'
         p class: 'body', 'For Apple silicon Macs running macOS 27 or later. Homebrew installs PairSync and rsync 3 together.'
         div class: 'command flex items-center justify-between'
           code BREW
@@ -98,7 +99,7 @@ Install = component
           'Prefer the '
           a href: RELEASE, 'signed, notarized disk image'
           '? Install '
-          a href: "#{REPO}#direct-download", 'rsync 3'
+          a href: "#{GUIDE}#direct-download", 'rsync 3'
           ' separately.'
       div class: 'answers'
         h3 'Good to know'
@@ -106,7 +107,7 @@ Install = component
           summary 'Can I undo a sync?'
           p
             'Yes. Choose Sync → Undo Last Sync to review the restore. PairSync saves displaced files on this Mac and checks the backup by checksum. Only the last successful sync has automatic Undo. Later edits can block a restore. '
-            a href: "#{REPO}#undo-a-sync", 'Find recovery files'
+            a href: "#{GUIDE}#undo-a-sync", 'Find recovery files'
         details
           summary 'Does PairSync reread every copied file?'
           p 'By default PairSync checks the transfer result and metadata. For an independent checksum comparison, turn on Verify contents after transfer in Settings → Sync. Recovery backups and Undo always use checksums.'
@@ -117,11 +118,17 @@ Install = component
           summary 'How do I connect over SSH?'
           p
             'First make sure you can sign in without a password prompt. Click SSH in either pane and enter the same host name or alias. The remote host needs rsync. One side must be local. '
-            a href: "#{REPO}#use-ssh", 'SSH guide'
+            a href: "#{GUIDE}#use-ssh", 'SSH guide'
         details
           summary 'Do I need Whisk?'
           p
-            'PairSync includes Whisk 0.3.0. To turn on acceleration, enable Accelerate additions over SSH and Use Whisk on Thunderbolt in Settings → Sync. PairSync updates its built-in helper. The standalone Whisk app updates separately.'
+            'PairSync 0.15.3 includes Whisk 0.3.0. To turn on acceleration, enable Accelerate additions over SSH and Use Whisk on Thunderbolt in Settings → Sync. PairSync updates its built-in helper.'
+          p
+            'Building from source? The '
+            a href: "#{REPO}#build-from-source", 'development build'
+            ' includes Whisk for local and SSH transfers, remote browsing, and Quick Look. It needs no separate transfer tool. See '
+            a href: "#{REPO}#review-an-interrupted-transfer", 'how to inspect an interrupted job'
+            '.'
         details
           summary 'How do I check for updates?'
           p 'Choose PairSync → Check for Updates. The app also checks daily and asks before installing. Update rsync separately.'
@@ -154,7 +161,7 @@ export Home = component
               a class: 'cta', href: '#install'
                 Icon name: 'terminal', class: 'size-5'
                 'Homebrew'
-            p class: 'required', 'Apple silicon · macOS 27+ · rsync 3'
+            p class: 'required', 'PairSync 0.15.3 · Apple silicon · macOS 27+ · rsync 3'
           Browser
       main
         Review
@@ -163,7 +170,7 @@ export Home = component
       footer class: 'wrap flex flex-wrap items-center justify-between gap-5'
         Brand
         div class: 'flex flex-wrap items-center gap-6'
-          a href: "#{REPO}#readme", 'User guide'
+          a href: GUIDE, 'User guide'
           a href: "#{REPO}/blob/main/CHANGELOG.md", 'What’s new'
           a href: "#{REPO}/issues", 'Support'
           a href: 'https://github.com/shreeve/rip', 'Built with Rip'

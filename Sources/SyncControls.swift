@@ -55,7 +55,7 @@ struct SyncControls: View {
     }
 
     private var quickHint: String {
-        "Option-click to skip review. Matching files can be overwritten, even newer ones. Extras stay. Type replacements require approval."
+        "Option-click to apply additions immediately. Changes to existing items require review."
     }
 
     private func previewButton(intent: SyncIntent, count: Int, quick: Bool) -> some View {

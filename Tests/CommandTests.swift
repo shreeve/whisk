@@ -17,84 +17,22 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(Units.scale(.infinity), "—")
     }
 
-    func testProgressAcceptsRsyncWithExplicitByteSuffix() throws {
-        let line = "  2572173305B  13%  52282053B/s   0:00:31"
-        let sample = try XCTUnwrap(RsyncProgress(line))
-        XCTAssertEqual(sample.bytes, 2_572_173_305)
-        var progress = TransferProgress(total: 19_260_000_000)
-        progress.update(bytes: sample.bytes, item: "Movie.mov", sample: sample)
-        XCTAssertEqual(progress.label, "2.6GB of 19GB  ·  13%  ·  52.3MB/s  ·  0:00:31")
-        XCTAssertEqual(progress.item, "Movie.mov")
-        XCTAssertEqual(RsyncProgress("7500000000 24% 500.00MB/s 0:00:15 (xfr#1)")?.rate, 500_000_000)
-        XCTAssertNil(RsyncProgress("25MB  13%  52282053B/s   0:00:31")?.bytes)
-    }
-
-    func testProgressUsesByteCountsInsteadOfRsyncPercent() throws {
-        var progress = TransferProgress(total: 15_000_000_000)
-        XCTAssertNil(progress.fraction)
-        let value = RsyncProgress("  7500000000  24%   500.00MB/s   0:00:15")?.bytes
-        progress.update(bytes: value, item: "Movie.mov")
-        XCTAssertEqual(progress.fraction, 0.5)
-        XCTAssertTrue(progress.label.contains("50%"))
-        progress.update(bytes: 0, item: nil)
-        XCTAssertEqual(progress.completed, 7_500_000_000)
-        XCTAssertEqual(progress.item, "Movie.mov")
-        progress.update(bytes: 15_000_000_100, item: nil)
-        XCTAssertEqual(progress.fraction, 1)
-        XCTAssertNil(TransferProgress(total: 0).fraction)
-        XCTAssertNil(RsyncProgress("PS|>f+++++++++|10|time|999 50% movie.mp4")?.bytes)
-        XCTAssertNil(RsyncProgress("15  120%  30.00MB/s   0:00:00")?.bytes)
-        XCTAssertNil(RsyncProgress("15  50%  report.txt")?.bytes)
-        XCTAssertNil(RsyncProgress("-1  20%  30.00MB/s   0:00:00")?.bytes)
-    }
-
-    func testStagingRateUsesCumulativeBytesAndElapsedTime() {
-        var progress = TransferProgress(total: 500_000_000)
-        let start = ContinuousClock.now
-        progress.stage(bytes: 0, name: "new", now: start)
-        XCTAssertNil(progress.stagingRate)
-        progress.stage(bytes: 250_000_000, name: "new", now: start + .seconds(2))
-        XCTAssertEqual(progress.fraction, 0.5)
-        XCTAssertEqual(progress.stagingRate, "125MB/s")
-    }
-
-    func testLiveBytesArriveDuringOneLargeFile() async throws {
-        try requireTools()
-        let root = try temporaryDirectory()
-        let source = root + "/movie.bin", target = root + "/destination.bin"
+    func testLargePayloadHasExactReviewedAndPublishedBytes() async throws {
+        let plan = try localPlan()
         let payload = Data(repeating: 0x3a, count: 2_800_000)
-        try payload.write(to: URL(fileURLWithPath: source))
-        let command = Command(rsyncTool, RsyncProgress.options + ["--bwlimit=1000", source, target])
-        let log = TransferLog()
-        let task = Task {
-            try await command.run { lines, error in
-                await log.append(lines, isError: error)
-            }
-        }
-        defer { task.cancel() }
-        try await waitFor {
-            log.entries.contains { entry in
-                guard let bytes = RsyncProgress(entry.message)?.bytes else { return false }
-                return bytes > 0 && bytes < payload.count
-            }
-        }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: target))
-        let result = try await task.value
-        XCTAssertEqual(result.status, 0, result.err)
-        XCTAssertEqual(log.entries.compactMap { RsyncProgress($0.message)?.bytes }.last, Int64(payload.count))
-        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: target)), payload)
+        try payload.write(to: URL(fileURLWithPath: plan.source.dir + "/movie.bin"))
+        let reviewed = try await plan.preview()
+        XCTAssertEqual(reviewed.summary.bytes, Int64(payload.count))
+        let receipt = try await apply(reviewed)
+        XCTAssertEqual(receipt.publishedBytes, Int64(payload.count))
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: plan.destination.dir + "/movie.bin")), payload)
     }
 
-    func testStreamingCarriageReturnsKeepProgressSeparateFromFileNames() async throws {
-        let script = #"printf 'folder\n\r  400  40%%\r  900  90%%\r\ncaf\303\251\n'"#
+    func testCapturesCarriageReturnsAndLiteralPaths() async throws {
+        let script = #"printf 'folder\n\rfile\r\ncaf\303\251\n'"#
         let command = Command("/bin/sh", ["-c", script])
         let captured = try await command.run()
-        XCTAssertEqual(captured.out, "folder\n\r  400  40%\r  900  90%\r\ncafé\n")
-        let log = TransferLog()
-        _ = try await command.run { lines, isError in
-            await log.append(lines, isError: isError)
-        }
-        XCTAssertEqual(log.entries.map(\.message), ["folder", "  400  40%", "  900  90%", "café"])
+        XCTAssertEqual(captured.out, "folder\n\rfile\r\ncafé\n")
     }
 
     func testBothPipesAndUnterminatedUTF8() async throws {
@@ -114,15 +52,19 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(captured.status, 0)
         XCTAssertTrue(captured.out.hasSuffix("café"))
         XCTAssertTrue(captured.err.hasSuffix("4999\n"))
+        XCTAssertEqual(captured.out.split(separator: "\n").count, 5001)
+        XCTAssertEqual(captured.err.split(separator: "\n").count, 5000)
+    }
+
+    func testOversizedBatchRetainsOnlyLogTail() {
         let log = TransferLog()
-        let streamed = try await command.run { lines, isError in
-            await log.append(lines, isError: isError)
-        }
-        XCTAssertEqual(streamed.status, 0)
-        XCTAssertEqual(log.entries.count + log.omitted, 10_001)
-        XCTAssertLessThanOrEqual(log.entries.count, 10_000)
-        XCTAssertEqual(log.entries.last(where: { !$0.isError })?.message, "café")
-        XCTAssertEqual(log.entries.last(where: \.isError)?.message, "stderr containing several bytes 4999")
+        log.append("prior line")
+        log.append((0..<100_000).map { "error \($0)" }, isError: true)
+        XCTAssertEqual(log.entries.count, 10_000)
+        XCTAssertEqual(log.omitted, 90_001)
+        XCTAssertEqual(log.entries.first?.message, "error 90000")
+        XCTAssertEqual(log.entries.last?.message, "error 99999")
+        XCTAssertTrue(log.entries.allSatisfy(\.isError))
         log.clear()
         XCTAssertTrue(log.entries.isEmpty)
         XCTAssertEqual(log.omitted, 0)
@@ -161,37 +103,20 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(result.failure, "failure")
     }
 
-    func testCancelWhileRsyncIsStreamingPreservesPreviousFile() async throws {
-        try requireTools()
-        let root = try temporaryDirectory()
-        let source = root + "/large"
-        let destination = root + "/previous"
-        try Data(repeating: 0x41, count: 2_000_000).write(to: URL(fileURLWithPath: source))
+    func testCancelledApprovalPreservesPreviousFile() async throws {
+        let plan = try localPlan()
+        let destination = plan.destination.dir + "/large"
+        try Data(repeating: 0x41, count: 2_000_000).write(to: URL(fileURLWithPath: plan.source.dir + "/large"))
         try write(destination, "original")
-        let command = Command(rsyncTool, [
-            "-ai", "--outbuf=L", "--bwlimit=128", source, destination
-        ])
-        let log = TransferLog()
-        let task = Task {
-            try await command.run { lines, isError in
-                await log.append(lines, isError: isError)
-            }
-        }
-        defer { task.cancel() }
-        try await waitFor { log.entries.contains { !$0.isError } }
-        let start = ContinuousClock.now
-        task.cancel()
+        let review = try await plan.preview()
+        _ = try await review.approve()
+        review.job.cancel()
         do {
-            _ = try await task.value
+            _ = try await review.job.execute(review.request, recovery: privateStore())
             XCTFail("A stopped transfer must report cancellation")
         } catch is CancellationError {}
-        XCTAssertLessThan(start.duration(to: .now), .seconds(4))
         XCTAssertEqual(try String(contentsOfFile: destination, encoding: .utf8), "original")
-        // A local rsync receiver can finish its temporary-file cleanup just
-        // after the sender exits. Only observe it, never delete matching names.
-        try await waitFor(seconds: 3) {
-            (try? FileManager.default.contentsOfDirectory(atPath: root).sorted()) == ["large", "previous"]
-        }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: plan.destination.dir), ["large"])
     }
 
     func testEarlyExitWithLargeInput() async throws {
@@ -199,17 +124,11 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(result.status, 0)
     }
 
-    func testPrivateManifestLivesOnlyForTheChildProcess() async throws {
+    func testPrivateStandardInputPreservesLiteralNames() async throws {
         let contents = Data("./#name\0./line\nbreak\0".utf8)
-        let command = Command("/usr/bin/stat", [], fileArgument: ("", contents))
-        let stat = try await command.run().output().trimmingCharacters(in: .newlines)
-        XCTAssertTrue(stat.contains(" -rw------- "))
-        let path = try XCTUnwrap(stat.range(of: NSTemporaryDirectory()))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: String(stat[path.lowerBound...])))
-
-        let copy = Command("/bin/cat", ["-"], input: Data("stdin".utf8), fileArgument: ("", contents))
+        let copy = Command("/bin/cat", [], input: contents)
         let result = try await copy.run().output()
-        XCTAssertEqual(Data(result.utf8), contents + Data("stdin".utf8))
+        XCTAssertEqual(Data(result.utf8), contents)
     }
 
     func testCancellationStopsAHelperHoldingThePipeAfterParentExit() async throws {

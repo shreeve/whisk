@@ -44,19 +44,18 @@ final class ThunderboltTests: XCTestCase {
         XCTAssertFalse(accepted(["session", "user", "/Users/user", "169.254.1.4 12345 10.0.0.2 22"]))
     }
 
-    func testSSHAndRsyncUseTheSameDirectRoute() throws {
+    func testSSHUsesTheVerifiedDirectRoute() throws {
         var ssh = SSH(config: "/tmp/test config")
         let original = ssh.options
         let route = ThunderboltRoute(local: "169.254.1.4", peer: "169.254.1.8", hostKey: "studio.local")
         ssh.thunderbolt = route
         let host = try XCTUnwrap(RemoteHost("user@studio", ssh: ssh))
-        XCTAssertEqual(host.rsyncTarget, "user@studio:./")
+        XCTAssertEqual(host.ssh.thunderbolt, route)
         for option in ["HostName=169.254.1.8", "BindAddress=169.254.1.4", "HostKeyAlias=studio.local",
                        "StrictHostKeyChecking=yes", "BatchMode=yes", "UpdateHostKeys=no"] {
             XCTAssertTrue(host.ssh.options.contains(option))
-            XCTAssertTrue(host.ssh.rsh.contains(option))
         }
-        XCTAssertTrue(host.rsyncOptions(in: "/tmp").contains(host.ssh.rsh))
+        XCTAssertTrue(host.ssh.options.contains { $0.hasSuffix("/" + route.socket) })
         XCTAssertFalse(original.contains("HostName=169.254.1.8"))
         XCTAssertFalse(host.ssh.options.contains(where: { $0.hasSuffix("/%C") }))
     }

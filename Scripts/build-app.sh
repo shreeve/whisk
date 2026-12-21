@@ -44,29 +44,10 @@ cd "$(dirname "$0")/.."
 plutil -lint Resources/Info.plist
 version=$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)
 if ! $notarize; then version="$version-dev"; fi
-# Compile the matching CLI only, never a second GUI or updater. A missing
-# dependency must fail packaging, not silently disable acceleration.
-whisk_src="${WHISK_SOURCE:-$PWD/../whisk}"
-whisk_version=0.3.0
-if [[ ! -f "$whisk_src/Cargo.toml" ]]; then
-    echo "Set WHISK_SOURCE to the Whisk $whisk_version source checkout." >&2
-    exit 1
-fi
-whisk_target="$whisk_src/target"
-cargo build --locked --release --bin whisk --manifest-path "$whisk_src/Cargo.toml" --target-dir "$whisk_target"
-helper="$whisk_target/release/whisk"
-verify_helper() {
-    [[ "$(lipo -archs "$1")" == arm64 &&
-       "$("$1" --version)" == "whisk $whisk_version" &&
-       "$("$1" --whisk-protocol)" == WHISK-8 &&
-       "$("$1" --whisk-stage-protocol)" == "pairsync/$whisk_version/stage-v4" ]] || {
-        echo "Expected the arm64 Whisk $whisk_version helper, protocol 8." >&2
-        exit 1
-    }
-}
-verify_helper "$helper"
+# Link the native library and bundle the matching remote helper.
+source Scripts/build-whisk.sh
 echo "Building PairSync $version for Apple Silicon"
-swift build -c release --arch arm64 -Xswiftc -warnings-as-errors \
+swift build -c release --arch arm64 -Xswiftc -warnings-as-errors -Xswiftc "-D$whisk_stamp" \
     -Xlinker -rpath -Xlinker '@executable_path/../Frameworks'
 bin=$(swift build -c release --arch arm64 --show-bin-path)
 [[ "$(lipo -archs "$bin/PairSync")" == arm64 ]] || { echo "Expected an arm64 executable." >&2; exit 1; }
@@ -89,7 +70,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
-cp "$bin/PairSync" "$helper" "$app/Contents/MacOS/"
+cp "$bin/PairSync" "$app/Contents/MacOS/"
+cp "$helper" "$app/Contents/MacOS/whisk"
 cp Resources/Info.plist "$app/Contents/"
 cp Resources/AppIcon.icns "$app/Contents/Resources/"
 if ! $notarize; then

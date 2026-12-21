@@ -3,37 +3,11 @@ import XCTest
 
 @MainActor
 final class WhiskPeerTests: XCTestCase {
-    func testSenderErrorSurvivesTruncatedPull() async throws {
-        let dir = try temporaryDirectory()
-        let tool = dir + "/sender"
-        try write(tool, """
-        #!/bin/sh
-        if [ "$1" = --whisk-stage-protocol ]; then echo pairsync/0.3.0/stage-v4; exit 0; fi
-        echo 'whisk: skipping unsafe symlink' >&2
-        echo 'whisk: "root/project/fifo": unsupported special file (socket, FIFO or device)' >&2
-        echo 'whisk: peer: failed to fill whole buffer' >&2
-        echo '{"event":"error","message":"peer: failed to fill whole buffer"}'
-        exit 1
-        """)
-        XCTAssertEqual(chmod(tool, 0o700), 0)
-        let engine = WhiskTransfer(executable: tool, control: "", peer: "peer")
-        do {
-            _ = try await engine.copySelection(["project"], source: .init(dir: dir), target: .init(dir: dir)) { _ in }
-            XCTFail("Incomplete stream was accepted")
-        } catch {
-            XCTAssertTrue(error.localizedDescription.contains("project/fifo"), error.localizedDescription)
-            XCTAssertTrue(error.localizedDescription.contains("unsupported special file"), error.localizedDescription)
-        }
-    }
-
-    func testWhiskRequiresVerifiedBridge() async throws {
+    func testWhiskRequiresPinnedConnection() throws {
         let host = try XCTUnwrap(RemoteHost("studio"))
-        let reason = expectation(description: "Missing Thunderbolt route explained")
-        let result = await WhiskTransfer.available("/usr/bin/false", host: host) { message in
-            if message.contains("verified Thunderbolt") { reason.fulfill() }
+        XCTAssertThrowsError(try WhiskRequest.Peer(host, helper: "/usr/bin/true", push: true, thunderbolt: true)) {
+            XCTAssertTrue($0.localizedDescription.contains("private SSH connection"))
         }
-        XCTAssertNil(result)
-        await fulfillment(of: [reason], timeout: 1)
     }
 
     // An OVA can have a compressible header and padding around a dense payload.
@@ -42,7 +16,7 @@ final class WhiskPeerTests: XCTestCase {
         guard let name = env["PAIRSYNC_TEST_PEER"], let binary = env["PAIRSYNC_TEST_WHISK"] else {
             throw XCTSkip("Requires a verified Thunderbolt peer and Whisk.")
         }
-        var host = try XCTUnwrap(RemoteHost(name))
+        var host = try XCTUnwrap(RemoteHost(name, ssh: SSH(helper: binary)))
         _ = try await host.connect()
         let peer = host
         XCTAssertNotNil(peer.ssh.thunderbolt)
@@ -70,73 +44,47 @@ final class WhiskPeerTests: XCTestCase {
         try handle.write(contentsOf: edge)
         try handle.close()
 
-        enum Route { case rsync, whisk, copy }
-        let routes: [Route] = benchmark ? [.rsync, .whisk, .copy] : [.whisk, .copy]
         for run in 0..<(benchmark ? 3 : 1) {
-            for route in routes.dropFirst(run) + routes.prefix(run) {
-                let whisk = route == .whisk
+            for intent in [SyncIntent.copy, .preview] {
                 let remote = "/private/tmp/pairsync-archive-" + UUID().uuidString
-                _ = try await peer.shell("mkdir -m 700 " + remote)
+                _ = try await peer.shell("mkdir -m 700 \(remote) && mkdir -m 700 \(remote)/data \(remote)/history")
                 addTeardownBlock { _ = try await peer.shell("find " + remote + " -depth -delete") }
-                let endpoint = SyncEndpoint(host: peer, dir: remote)
-                let back = local + "/back-\(run)-\(whisk)"
+                let endpoint = SyncEndpoint(host: peer, dir: remote + "/data")
+                let back = local + "/back-\(run)-\(intent)"
                 try createFolder(back)
                 for push in [true, false] {
                     let plan = try SyncPlan(from: push ? .init(dir: source) : endpoint,
                                             to: push ? endpoint : .init(dir: back),
                                             mode: .update, scope: .selection([item]))
-                    let store = RecoveryStore(root: URL(fileURLWithPath: local + "/history-\(UUID())"))
-                    let label = "ARCHIVE \(run) \(route) \(push ? "push" : "pull") bytes=\(bytes)"
-                    if route == .copy {
-                        let timer = QuickCopyTests.Timer()
-                        let receipt = try await QuickCopy.run(plan, store: store, whisk: binary, copyOnly: true,
-                                                              willPublish: {}, report: { await timer.update($0) })
-                        let total = (ContinuousClock.now - timer.start) / .seconds(1)
-                        let duration = await timer.copy
-                        let copy = try XCTUnwrap(duration)
-                        XCTAssertEqual(receipt?.usedRsync, false)
-                        XCTAssertEqual(receipt?.bytes, bytes)
-                        XCTAssertTrue(store.hasLatest)
-                        print("\(label) copy=\(copy) verify=\(total-copy) total=\(total)")
-                        continue
-                    }
                     let start = ContinuousClock.now
-                    let preview = try await store.preview(plan)
-                    XCTAssertEqual(preview.transferBytes, bytes)
-                    let prepared = try await store.prepare(preview)
-                    let copy = ContinuousClock.now
-                    let result = try await prepared.runTransfer(accelerated: whisk, whisk: binary,
-                        willApply: { _, staged in XCTAssertEqual(staged, whisk ? bytes : 0) },
-                        engineChanged: { engine in XCTAssertEqual(engine, whisk ? .whisk : .rsync) },
-                        notice: { print($0) })
-                    _ = try result.output()
-                    let verify = ContinuousClock.now
-                    try await prepared.finish()
-                    let end = ContinuousClock.now
-                    XCTAssertTrue(store.hasLatest)
-                    print("\(label) copy=\((verify-copy) / .seconds(1)) verify=\((end-verify) / .seconds(1)) total=\((end-start) / .seconds(1))")
+                    let review = try await plan.preview(intent: intent, thunderbolt: true)
+                    XCTAssertEqual(review.summary.bytes, bytes)
+                    let receipt = try await apply(review, recovery: push ? remote + "/history" : nil)
+                    XCTAssertEqual(receipt.publishedBytes, bytes)
+                    print("ARCHIVE \(run) \(intent) \(push ? "push" : "pull") bytes=\(bytes) total=\((ContinuousClock.now - start) / .seconds(1))")
                 }
                 XCTAssertTrue(FileManager.default.contentsEqual(atPath: path, andPath: back + "/" + item))
                 try FileManager.default.removeItem(atPath: back)
-                _ = try await peer.shell("rm " + shellQuote(remote + "/" + item))
+                _ = try await peer.shell("find \(remote)/data -depth -delete")
             }
         }
     }
 
-    func testWhiskAndSFTP() async throws {
+    func testVerifiedDirectAndSSHRoutes() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let name = env["PAIRSYNC_TEST_PEER"], let binary = env["PAIRSYNC_TEST_WHISK"] else {
             throw XCTSkip("Provide PAIRSYNC_TEST_PEER and PAIRSYNC_TEST_WHISK for a disposable two-Mac test.")
         }
-        var host = try XCTUnwrap(RemoteHost(name))
+        var host = try XCTUnwrap(RemoteHost(name, ssh: SSH(helper: binary)))
         _ = try await host.connect()
-        let available = await WhiskTransfer.available(binary, host:host)
-        _ = try XCTUnwrap(available, "Need a verified Thunderbolt login and matching Whisk")
+        XCTAssertNotNil(host.ssh.thunderbolt)
         let local = try temporaryDirectory()
         let remote = "/private/tmp/pairsync-whisk-" + UUID().uuidString
         _ = try await host.shell("mkdir -m 700 " + remote)
         let peer = host
         addTeardownBlock { _ = try await peer.shell("find " + remote + " -depth -delete") }
+        let storage = remote + "/history"
+        _ = try await host.shell("mkdir -m 700 " + storage)
         let src = local + "/source"
         try createFolder(src)
         let random = try FileHandle(forReadingFrom: URL(fileURLWithPath: "/dev/urandom"))
@@ -151,8 +99,8 @@ final class WhiskPeerTests: XCTestCase {
         try file.close()
         try write(src + "/small", "test")
         for run in 0..<3 {
-            for useWhisk in (run == 1 ? [false,true] : [true,false]) {
-                let key = "\(run)-\(useWhisk)"
+            for direct in (run == 1 ? [false,true] : [true,false]) {
+                let key = "\(run)-\(direct)"
                 let folder = remote + "/" + key
                 _ = try await host.shell("mkdir -m 700 " + folder)
                 let back = local + "/" + key
@@ -161,33 +109,15 @@ final class WhiskPeerTests: XCTestCase {
                 for push in [true,false] {
                     let plan = try SyncPlan(from:push ? .init(dir:src) : endpoint,
                                             to:push ? endpoint : .init(dir:back),mode:.update,scope:.folder)
-                    let store = RecoveryStore(root: URL(fileURLWithPath:local + "/store-\(key)-\(push)"))
-                    let preview = try await store.preview(plan)
-                    let prepared = try await store.prepare(preview)
+                    let review = try await plan.preview(thunderbolt: direct)
+                    XCTAssertEqual(review.request.remote?.route, direct ? "thunderbolt" : "ssh")
                     let start = ContinuousClock.now
-                    let result = try await prepared.runTransfer(accelerated:true,whisk:useWhisk ? binary : nil,
-                        willApply: { _, bytes in
-                            guard bytes == size else { throw UserError("Expected accelerated staging, received \(bytes)") }
-                        }, notice: { message in
-                            if message.hasPrefix("Staging ") {
-                                XCTAssertEqual(message.contains("with Whisk"), useWhisk, message)
-                            }
-                            print(message)
-                        })
-                    _ = try result.output()
-                    let seconds = (ContinuousClock.now - start) / .seconds(1)
-                    try await prepared.finish()
-                    XCTAssertTrue(store.hasLatest)
-                    print("BENCH \(key) \(push ? "push" : "pull") \(seconds) seconds before final checksum")
+                    let receipt = try await apply(review, recovery: push ? storage : nil)
+                    XCTAssertEqual(receipt.publishedBytes, size + 4)
+                    print("BENCH \(key) \(push ? "push" : "pull") seconds=\((ContinuousClock.now - start) / .seconds(1))")
                 }
                 for item in ["payload","small"] {
                     XCTAssertTrue(FileManager.default.contentsEqual(atPath:src + "/" + item, andPath:back + "/" + item))
-                }
-                if useWhisk && run == 0 {
-                    let store = RecoveryStore(root: URL(fileURLWithPath:local + "/store-\(key)-false"))
-                    let (point, undo) = try await store.undoPreview(using:[host])
-                    _ = try await transfer(undo,store:store,undoing:point)
-                    XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath:back).isEmpty)
                 }
             }
         }

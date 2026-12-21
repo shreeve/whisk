@@ -4,6 +4,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+source Scripts/build-whisk.sh
 dir=$(mktemp -d /tmp/pairsync-sshd.XXXXXXXX)
 server=""
 cleanup() {
@@ -21,7 +22,16 @@ trap 'exit 130' INT TERM HUP PIPE
 ssh-keygen -q -t ed25519 -N '' -f "$dir/host_key"
 ssh-keygen -q -t ed25519 -N '' -f "$dir/client_key"
 cp "$dir/client_key.pub" "$dir/authorized_keys"
-mkdir -p "$dir/home/subfolder"
+mkdir -p "$dir/home/subfolder" "$dir/engine-home"
+mkdir "$dir/forbidden"
+for tool in rsync sftp; do
+    cat > "$dir/forbidden/$tool" <<EOF
+#!/bin/sh
+echo "$tool" >> "$dir/unexpected-tool"
+exit 70
+EOF
+    chmod 700 "$dir/forbidden/$tool"
+done
 
 # Keep the listener as a child so cleanup never has to trust a stale pid file.
 for attempt in 1 2 3 4 5; do
@@ -35,8 +45,7 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 StrictModes no
 AllowUsers $(id -un)
-Subsystem sftp /usr/libexec/sftp-server
-ForceCommand cd "$dir/home" && { if test -f "$dir/delay"; then /bin/sleep 0.8; fi; if test -f "$dir/no-sftp" && test "\$SSH_ORIGINAL_COMMAND" = /usr/libexec/sftp-server; then exit 1; fi; exec /bin/sh -c "\$SSH_ORIGINAL_COMMAND"; }
+ForceCommand export HOME="$dir/engine-home" PATH="$dir/forbidden:\$PATH"; cd "$dir/home" && { if test -f "$dir/delay"; then /bin/sleep 0.8; fi; exec /bin/sh -c "\$SSH_ORIGINAL_COMMAND"; }
 PidFile $dir/sshd.pid
 EOF
     /usr/sbin/sshd -D -f "$dir/sshd_config" -E "$dir/sshd.log" &
@@ -79,5 +88,10 @@ Host pairsync-test pairsync-test-*
   LogLevel ERROR
 EOF
 
-PAIRSYNC_TEST_HOST=pairsync-test PAIRSYNC_TEST_SSH_CONFIG="$dir/ssh_config" \
-    PAIRSYNC_TEST_HOME="$dir/home" swift test "$@"
+PATH="$dir/forbidden:$PATH" PAIRSYNC_TEST_ENGINE="$helper" PAIRSYNC_TEST_HOST=pairsync-test PAIRSYNC_TEST_SSH_CONFIG="$dir/ssh_config" \
+    PAIRSYNC_TEST_HOME="$dir/home" swift test -Xswiftc "-D$whisk_stamp" "$@"
+if [[ -e "$dir/unexpected-tool" ]]; then
+    echo "Unexpected transfer subprocess:" >&2
+    cat "$dir/unexpected-tool" >&2
+    exit 1
+fi

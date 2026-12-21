@@ -10,9 +10,13 @@ struct LogPanel: View {
             HStack {
                 Label("Sync log", systemImage: "terminal").fontWeight(.medium)
                 if log.omitted > 0 {
-                    Text("\(log.omitted) earlier lines omitted").foregroundStyle(.secondary)
+                    Text("\(log.omitted) lines omitted").foregroundStyle(.secondary)
                 }
                 Spacer()
+                if let report = log.skippedReport {
+                    SkippedItemsButton(paths: report.receipt.skipped, total: report.receipt.skippedCount, job: report.job)
+                        .id(ObjectIdentifier(report.job))
+                }
                 Toggle("Follow output", isOn: $follow)
                     .controlFocus()
                     .accessibilityIdentifier("log.follow")
@@ -92,10 +96,10 @@ private struct LogTable: NSViewRepresentable {
                 pending = nil
                 render(log, table: table)
             } else if last != rows.last?.id, pending == nil {
-                // A burst of rsync output needs one layout and scroll per
+                // A burst of log entries needs one layout and scroll per
                 // batch. Read the latest snapshot when the batch is due.
                 pending = Task { [weak self, weak table] in
-                    try? await Task.sleep(for: ProgressDisplay.interval)
+                    try? await Task.sleep(for: .milliseconds(500))
                     guard !Task.isCancelled, let self, let table else { return }
                     self.pending = nil
                     self.render(log, table: table)

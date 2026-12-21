@@ -3,31 +3,12 @@ import XCTest
 
 @MainActor
 final class QuickCopyTests: XCTestCase {
-    actor Timer {
-        let start = ContinuousClock.now
-        var first: Double?
-        var copy: Double?
-        var lastFile: WhiskTransfer.Sample?
-        func update(_ event: QuickCopy.Event) {
-            let seconds = (ContinuousClock.now - start) / .seconds(1)
-            switch event {
-            case .copying(let sample):
-                if sample.bytes > 0, first == nil { first = seconds }
-                if sample.path != nil { lastFile = sample }
-            case .checking:
-                if copy == nil { copy = seconds }
-            case .fallback(let reason): print("FAST fallback", reason)
-            default: break
-            }
-        }
-    }
-
     func testThunderboltSelection() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let name = env["PAIRSYNC_TEST_PEER"], let binary = env["PAIRSYNC_TEST_WHISK"] else {
             throw XCTSkip("Requires a verified Thunderbolt peer and Whisk.")
         }
-        var host = try XCTUnwrap(RemoteHost(name))
+        var host = try XCTUnwrap(RemoteHost(name, ssh: SSH(helper: binary)))
         _ = try await host.connect()
         let peer = host
         let local = try temporaryDirectory()
@@ -64,14 +45,9 @@ final class QuickCopyTests: XCTestCase {
             try FileManager.default.linkItem(atPath: source + "/" + tree + "/g-0/file-0",
                                              toPath: source + "/" + tree + "/alias")
         }
-        let calls = local + "/calls"
-        let wrapper = local + "/wrapper"
-        try write(wrapper, """
-        #!/bin/sh
-        if [ "$1" = --json ]; then echo copy >> \(shellQuote(calls)); fi
-        exec \(shellQuote(binary)) "$@"
-        """)
-        XCTAssertEqual(chmod(wrapper, 0o700), 0)
+        XCTAssertNotNil(peer.ssh.thunderbolt)
+        let recovery = remote + "/recovery"
+        _ = try await peer.shell("mkdir -m 700 " + recovery)
         for mixed in large ? [false] : [false, true] {
             let key = mixed ? "mixed" : "fresh"
             let folder = remote + "/" + key
@@ -88,28 +64,15 @@ final class QuickCopyTests: XCTestCase {
             for push in [true, false] {
                 let plan = try SyncPlan(from: push ? .init(dir: source) : endpoint, to: push ? endpoint : .init(dir: back),
                     mode: push ? .update : .mirror, scope: .selection(large ? [tree] : [tree, "second"]))
-                let store = RecoveryStore(root: URL(fileURLWithPath: local + "/store-\(key)-\(push)"))
-                try write(calls, "")
-                let timing = Timer()
-                let result = try await QuickCopy.run(plan, store: store, whisk: wrapper, deep: mixed, willPublish: {},
-                                                      report: { await timing.update($0) })
-                let total = (ContinuousClock.now - timing.start) / .seconds(1)
-                let receipt = try XCTUnwrap(result)
-                let first = await timing.first
-                let copy = await timing.copy
-                print("FAST \(key) \(push ? "push" : "pull") first=\(first ?? -1) copy=\(copy ?? -1) total=\(total) bytes=\(receipt.bytes)")
-                XCTAssertNotNil(first)
-                let lastFile = await timing.lastFile
-                XCTAssertEqual(lastFile?.files, count + (large ? 0 : mixed ? 1 : 2))
-                XCTAssertTrue(lastFile?.path?.hasPrefix(tree + "/") == true || lastFile?.path == "second/.dot")
-                XCTAssertEqual(receipt.files, count + (large ? 0 : 2))
-                XCTAssertEqual(receipt.bytes, Int64(count * size + (large ? 0 : 3)))
-                XCTAssertEqual(receipt.usedRsync, mixed)
-                XCTAssertEqual(try String(contentsOfFile: calls, encoding: .utf8), "copy\n")
-                XCTAssertTrue(store.hasLatest)
-                let point = try store.lastSync()
-                XCTAssertNotNil(point.copiedTrees)
-                XCTAssertFalse(point.paths.all.contains(tree + "/g-0/file-0"))
+                let start = ContinuousClock.now
+                let review = try await plan.preview(intent: mixed ? .preview : .copy, thunderbolt: true)
+                XCTAssertEqual(review.request.remote?.route, "thunderbolt")
+                XCTAssertEqual(review.summary.requiresQuiet, mixed)
+                let copy = ContinuousClock.now
+                let receipt = try await apply(review, recovery: push ? recovery : nil)
+                let end = ContinuousClock.now
+                print("FAST \(key) \(push ? "push" : "pull") plan=\((copy-start) / .seconds(1)) total=\((end-start) / .seconds(1)) bytes=\(receipt.bytes)")
+                XCTAssertEqual(receipt.bytes, Int64(count * size + (large ? 0 : size + 3)))
                 if !push && !large {
                     let original = try FileManager.default.attributesOfItem(atPath: back + "/" + tree + "/g-0/file-0")
                     let alias = try FileManager.default.attributesOfItem(atPath: back + "/" + tree + "/alias")
@@ -118,10 +81,8 @@ final class QuickCopyTests: XCTestCase {
                         let path = back + "/" + tree + "/" + name
                         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: path), value)
                     }
-                    let (point, undo) = try await store.undoPreview(using: [peer])
-                    _ = try await transfer(undo, store: store, undoing: point)
-                    XCTAssertFalse(FileManager.default.fileExists(atPath: back + "/" + tree))
-                    if mixed { XCTAssertEqual(try String(contentsOfFile: back + "/second/.dot", encoding: .utf8), "previous") }
+                    XCTAssertEqual(try String(contentsOfFile: back + "/second/.dot", encoding: .utf8), "dot")
+                    XCTAssertEqual(try FileVersion(back + "/" + tree + "/link").modified, 1_700_000_000)
                 }
             }
             XCTAssertEqual(try String(contentsOfFile: source + "/private", encoding: .utf8), "never copy")
@@ -136,167 +97,53 @@ final class QuickCopyTests: XCTestCase {
         guard let name = env["PAIRSYNC_TEST_PEER"], let binary = env["PAIRSYNC_TEST_WHISK"] else {
             throw XCTSkip("Requires a verified Thunderbolt peer and Whisk.")
         }
-        var host = try XCTUnwrap(RemoteHost(name))
+        var host = try XCTUnwrap(RemoteHost(name, ssh: SSH(helper: binary)))
         _ = try await host.connect()
         let peer = host
-        let remote = "/private/tmp/pairsync-guard-" + UUID().uuidString
-        _ = try await peer.shell("mkdir -m 700 \(remote) && cd \(remote) && mkdir dir empty && echo value > dir/data && echo file > item")
-        addTeardownBlock { _ = try await peer.shell("find " + remote + " -depth -delete") }
-        for scenario in ["cancel", "late", "replace", "stale", "existing", "empty", "file", "edited", "tamper", "extra", "index"] {
-            let local = try temporaryDirectory()
-            let output = local + "/target"
-            try createFolder(output)
-            let store = RecoveryStore(root: URL(fileURLWithPath: local + "/history"))
-            let names: [String]
-            switch scenario {
-            case "replace", "stale":
-                try createFolder(output + "/item")
-                names = ["dir", "item"]
-            case "existing":
-                try createFolder(output + "/dir")
-                names = ["dir"]
-            case "empty": names = ["empty"]
-            case "file": names = ["item"]
-            default: names = ["dir"]
-            }
-            let plan = try SyncPlan(from: .init(host: peer, dir: remote), to: .init(dir: output), mode: .update, scope: .selection(names))
-            let job = Task {
-                try await QuickCopy.run(plan, store: store, whisk: binary, copyOnly: scenario == "stale", willPublish: {
-                    if scenario == "late" {
-                        try Data("late".utf8).write(to: URL(fileURLWithPath: output + "/dir"))
-                    } else if ["tamper", "extra", "index"].contains(scenario) {
-                        // Change a nested entry after the writer has exited. No
-                        // change to the enclosing batch's timestamp is needed.
-                        let journal = store.journal(for: plan.destination)
-                        let id = try String(contentsOf: journal, encoding: .utf8)
-                        let directory = "/private/tmp/pairsync-stage-" + id
-                        let children = try FileManager.default.contentsOfDirectory(atPath: directory)
-                        let token = try XCTUnwrap(children.first { $0.hasPrefix("tree-") && !$0.hasSuffix(".folders") })
-                        if scenario == "index" {
-                            try Data("bad schedule".utf8).write(to: URL(fileURLWithPath: directory + "/" + token + ".folders"))
-                            return
-                        }
-                        let file = directory + "/" + token + "/dir/" + (scenario == "tamper" ? "data" : "extra")
-                        try Data("other\n".utf8).write(to: URL(fileURLWithPath: file))
-                    } else if !["empty", "file", "edited"].contains(scenario) {
-                        XCTFail("Unexpected publication for " + scenario)
-                    }
-                }, report: { event in
-                    if scenario == "cancel", case .checking = event { withUnsafeCurrentTask { $0?.cancel() } }
-                })
-            }
-            do {
-                let receipt = try await job.value
-                switch scenario {
-                case "cancel", "late", "tamper", "extra", "index": XCTFail("Should have stopped")
-                case "file":
-                    XCTAssertEqual(receipt?.files, 1)
-                    XCTAssertEqual(try String(contentsOfFile: output + "/item", encoding: .utf8), "file\n")
-                case "empty":
-                    XCTAssertEqual(receipt?.bytes, 0)
-                    XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: output + "/empty").isEmpty)
-                case "edited":
-                    XCTAssertNotNil(receipt)
-                    try write(output + "/dir/data", "edited")
-                    do {
-                        _ = try await store.undoPreview(using: [peer])
-                        XCTFail("Undo must protect subsequent edits")
-                    } catch { XCTAssertTrue(error is UserError) }
-                default:
-                    XCTAssertNil(receipt)
-                    XCTAssertFalse(store.hasLatest)
-                    if scenario != "existing" { XCTAssertFalse(FileManager.default.fileExists(atPath: output + "/dir")) }
-                }
-            } catch {
-                if scenario == "cancel" {
-                    XCTAssertTrue(error is CancellationError)
-                    XCTAssertFalse(FileManager.default.fileExists(atPath: output + "/dir"))
-                } else if ["tamper", "extra", "index"].contains(scenario) {
-                    XCTAssertTrue(error.localizedDescription.contains("staged folder changed"), error.localizedDescription)
-                    XCTAssertFalse(FileManager.default.fileExists(atPath: output + "/dir"))
-                } else if scenario == "late" {
-                    XCTAssertTrue(error.localizedDescription.contains("dir (This Mac)"), error.localizedDescription)
-                    XCTAssertEqual(try String(contentsOfFile: output + "/dir", encoding: .utf8), "late")
-                } else { throw error }
-                XCTAssertFalse(store.hasLatest)
-            }
-            XCTAssertFalse(FileManager.default.fileExists(atPath: store.journal(for: plan.destination).path))
-        }
+        XCTAssertNotNil(peer.ssh.thunderbolt)
+        let base = "/private/tmp/pairsync-check-" + UUID().uuidString
+        _ = try await peer.shell("mkdir -m 700 \(base) && mkdir -m 700 \(base)/dst \(base)/history")
+        addTeardownBlock { _ = try await peer.shell("find " + base + " -depth -delete") }
+        let src = try temporaryDirectory()
+        try write(src + "/file", "incoming")
+        let plan = try SyncPlan(from: .init(dir: src), to: .init(host: peer, dir: base + "/dst"),
+                                mode: .update, scope: .selection(["file"]))
+        let first = try await plan.preview(intent: .copy, thunderbolt: true)
+        _ = try await first.approve()
+        _ = try await peer.shell("echo unrelated > \(base)/dst/file")
+        await assertStale(first, approved: true, recovery: base + "/history")
+        let conflict = try await plan.preview(intent: .copy, thunderbolt: true)
+        XCTAssertEqual(conflict.summary.conflicts, 1)
+        let review = try await plan.preview(thunderbolt: true)
+        XCTAssertTrue(review.summary.requiresQuiet)
+        _ = try await review.approve()
+        review.job.cancel()
+        do {
+            _ = try await review.job.execute(review.request, recovery: base + "/history")
+            XCTFail("Cancelled approval was accepted")
+        } catch is CancellationError {}
+        let content = try await peer.shell("cat \(base)/dst/file")
+        XCTAssertEqual(content, "unrelated\n")
     }
 
     func testLiveSelectionAndMixedEdits() async throws {
-        let env = ProcessInfo.processInfo.environment
-        guard let name = env["PAIRSYNC_TEST_PEER"], let binary = env["PAIRSYNC_TEST_WHISK"] else {
-            throw XCTSkip("Requires a verified Thunderbolt peer and Whisk.")
-        }
-        var host = try XCTUnwrap(RemoteHost(name))
-        _ = try await host.connect()
-        let peer = host
-        let remote = "/private/tmp/pairsync-live-" + UUID().uuidString
-        _ = try await peer.shell("mkdir -m 700 " + remote)
-        addTeardownBlock { _ = try await peer.shell("find " + remote + " -depth -delete") }
-        for scenario in ["churn", "swapped", "existing", "published"] {
-            let local = try temporaryDirectory()
-            let src = local + "/data"
-            let dst = remote + "/" + scenario
-            try createFolder(src)
-            _ = try await peer.shell("mkdir " + dst)
-            let store = RecoveryStore(root: URL(fileURLWithPath: local + "/history"))
-            let endpoint = SyncEndpoint(host: peer, dir: dst)
-            let mixed = scenario == "existing" || scenario == "published"
-            if mixed {
-                _ = try await peer.shell("cd " + dst + " && echo new > fresh && echo replacement > sibling")
-                try write(src + "/sibling", "old")
-            } else {
-                try createFolder(src + "/tree")
-                try write(src + "/tree/original", "contents")
-            }
-            let plan = try SyncPlan(from: mixed ? endpoint : .init(dir: src), to: mixed ? .init(dir: src) : endpoint,
-                                    mode: .update, scope: .selection(mixed ? ["fresh", "sibling"] : ["tree"]))
-            do {
-                let result = try await QuickCopy.run(plan, store: store, whisk: binary, willPublish: {}) { event in
-                    do {
-                        switch event {
-                        case .checking where scenario == "churn":
-                            if FileManager.default.fileExists(atPath: src + "/tree/original") {
-                                try FileManager.default.removeItem(atPath: src + "/tree/original")
-                                try Data("later".utf8).write(to: URL(fileURLWithPath: src + "/tree/added"))
-                            }
-                        case .checking where scenario == "swapped":
-                            try FileManager.default.moveItem(atPath: src + "/tree", toPath: src + "/previous")
-                            try FileManager.default.createDirectory(atPath: src + "/tree", withIntermediateDirectories: false)
-                        case .applying:
-                            let item = scenario == "existing" ? "sibling" : "fresh"
-                            try Data("local edit".utf8).write(to: URL(fileURLWithPath: src + "/" + item))
-                        default: break
-                        }
-                    } catch { XCTFail(error.localizedDescription) }
-                }
-                XCTAssertEqual(scenario, "churn")
-                XCTAssertEqual(result?.files, 1)
-                let copied = try await peer.shell("cd " + dst + " && test ! -e tree/added && cat tree/original")
-                XCTAssertEqual(copied, "contents")
-            } catch {
-                XCTAssertFalse(store.hasLatest)
-                switch scenario {
-                case "swapped":
-                    XCTAssertTrue(error.localizedDescription.contains("Source item changed"), error.localizedDescription)
-                    _ = try await peer.shell("test ! -e " + dst + "/tree")
-                case "existing", "published":
-                    let item = scenario == "existing" ? "sibling" : "fresh"
-                    XCTAssertEqual(try String(contentsOfFile: src + "/" + item, encoding: .utf8), "local edit")
-                    let expected = scenario == "existing" ? "Destination item changed" : "changed after publication"
-                    XCTAssertTrue(error.localizedDescription.contains(expected), error.localizedDescription)
-                default: throw error
-                }
-            }
-        }
+        let plan = try localPlan()
+        try createFolder(plan.source.dir + "/tree")
+        try write(plan.source.dir + "/tree/document", "new")
+        try write(plan.source.dir + "/existing", "replacement")
+        try write(plan.destination.dir + "/existing", "old")
+        let review = try await plan.preview()
+        _ = try await review.approve()
+        try write(plan.source.dir + "/tree/document", "later")
+        await assertStale(review, approved: true)
+        XCTAssertNil(try FileID.read(plan.destination.dir + "/tree"))
+        XCTAssertEqual(try String(contentsOfFile: plan.destination.dir + "/existing", encoding: .utf8), "old")
     }
 
     func testWorkspaceRoutesSelectionAndRefreshesReceipt() async throws {
         let env = ProcessInfo.processInfo.environment
-        guard let name = env["PAIRSYNC_TEST_PEER"], let binary = env["PAIRSYNC_TEST_WHISK"] else {
-            throw XCTSkip("Requires a verified Thunderbolt peer and Whisk.")
+        guard let name = env["PAIRSYNC_TEST_HOST"], let binary = env["PAIRSYNC_TEST_ENGINE"] else {
+            throw XCTSkip("Use Scripts/test-remote.sh for the private receiver home.")
         }
         let base = try temporaryDirectory()
         let local = base + "/source"
@@ -318,9 +165,13 @@ final class QuickCopyTests: XCTestCase {
         workspace.useWhisk = true
         try await waitFor { workspace.canPreview }
         workspace.right.hostInput = name
-        workspace.right.connect()
+        workspace.right.connect(ssh: SSH(config: env["PAIRSYNC_TEST_SSH_CONFIG"], helper: binary))
         try await waitFor { !workspace.right.isConnecting && !workspace.right.isLoading }
         let peer = try XCTUnwrap(workspace.right.remote)
+        guard peer.isThisMac, workspace.right.path == env["PAIRSYNC_TEST_HOME"],
+              peer.master?.home == (workspace.right.path as NSString).deletingLastPathComponent + "/engine-home" else {
+            throw UserError("Expected an isolated receiver.")
+        }
         let folder = "/private/tmp/pairsync-ui-" + UUID().uuidString
         _ = try await peer.shell("mkdir -m 700 " + folder)
         addTeardownBlock { _ = try await peer.shell("find " + folder + " -depth -delete") }
@@ -345,7 +196,8 @@ final class QuickCopyTests: XCTestCase {
         XCTAssertEqual(workspace.selectionSummary.intent, .preview)
         workspace.preview()
         try await waitFor { !workspace.isWorking }
-        XCTAssertEqual(workspace.review?.preview.changes, [])
+        XCTAssertEqual(workspace.review?.summary.changes, 0)
+        XCTAssertEqual(workspace.review?.summary.conflicts, 0)
         workspace.dismissReview()
         workspace.chooseDirection(.rightToLeft)
         workspace.left.open(back)
@@ -359,7 +211,8 @@ final class QuickCopyTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(workspace.transferResult).detail.hasPrefix("Whisk  ·"))
         XCTAssertEqual(workspace.transferResult?.skippedItems, [])
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: back + "/Code/link"), "pipe")
-        XCTAssertTrue(workspace.hasUndo)
+        XCTAssertTrue(workspace.outstandingJobs.isEmpty)
+        XCTAssertNotNil(UserDefaults(suiteName: key)?.dictionary(forKey: "lastWhiskJob")?["id"] as? String)
         XCTAssertEqual(try String(contentsOfFile: back + "/Code/README", encoding: .utf8), "text")
     }
 }

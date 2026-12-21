@@ -22,74 +22,34 @@ struct ToolResult: Sendable {
     }
 }
 
-/// One lifecycle for captured commands (listing and preview) and streaming transfers.
+/// Run SSH control commands and helper checks off the main actor.
 /// Data supplied on stdin is never interpreted by a shell or added to argv.
 struct Command: Sendable {
-    typealias Output = @Sendable (_ lines: [String], _ isError: Bool) async -> Void
-    typealias FileArgument = (option: String, data: Data)
-
     let executable: String
     let arguments: [String]
     let input: Data?
-    private let fileArgument: FileArgument?
-    private let beforeLaunch: (@Sendable () throws -> Void)?
 
-    init(_ executable: String, _ arguments: [String], input: Data? = nil, fileArgument: FileArgument? = nil,
-         beforeLaunch: (@Sendable () throws -> Void)? = nil) {
+    init(_ executable: String, _ arguments: [String], input: Data? = nil) {
         self.executable = executable
         self.arguments = arguments
         self.input = input
-        self.fileArgument = fileArgument
-        self.beforeLaunch = beforeLaunch
     }
 
-    var display: String {
-        let options = fileArgument.map { [$0.option + "<temporary file>"] } ?? []
-        return ([executable] + options + arguments).map { word in
-            if !word.isEmpty && word.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_./:=@,+%".contains($0)) }) {
-                return word
-            }
-            return shellQuote(word)
-        }.joined(separator: " ")
-    }
-
-    func run(stream: Output? = nil) async throws -> ToolResult {
-        try await execute(stream: stream, meter: nil, captureErrors: false)
-    }
-
-    func captured(meter: ScanMeter?) async throws -> ToolResult {
-        try await execute(stream: nil, meter: meter)
-    }
-
-    func readRows(_ rows: @escaping @Sendable ([String]) async -> Void) async throws -> ToolResult {
-        try await execute(stream: { lines, _ in await rows(lines) }, meter: nil, captureErrors: true)
-    }
-
-    private func execute(stream: Output?, meter: ScanMeter?, captureErrors: Bool = false) async throws -> ToolResult {
+    func run() async throws -> ToolResult {
         try Task.checkCancellation()
         // Foundation raises an Objective-C exception for oversized argument lists.
-        guard arguments.count + (fileArgument == nil ? 0 : 1) < 4096,
-              !arguments.contains(where: { $0.utf8.contains(0) }), fileArgument?.option.utf8.contains(0) != true else {
+        guard arguments.count < 4096, !arguments.contains(where: { $0.utf8.contains(0) }) else {
             throw UserError("Invalid arguments for \(executable).")
         }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
-        // rsync can take only one list on stdin. Keep the other private and
-        // remove it after the child exits, including cancellation and launch errors.
-        let extra = try fileArgument.map { try Self.inputFile($0.data, named: true) }
-        defer { if let extra { unlink(extra.path) } }
-        if let extra, let fileArgument {
-            try extra.file.close()
-            process.arguments = [fileArgument.option + extra.path] + arguments
-        } else {
-            process.arguments = arguments
-        }
+        process.arguments = arguments
         // Finder doesn't provide a locale. Set it on the child only.
         var environment = ProcessInfo.processInfo.environment
         environment["LC_ALL"] = "en_US.UTF-8"
         process.environment = environment
         let out = Pipe(), err = Pipe()
-        process.standardInput = try input.map { try Self.inputFile($0, named: false).file } ?? FileHandle.nullDevice
+        process.standardInput = try input.map(Self.inputFile) ?? FileHandle.nullDevice
         process.standardOutput = out
         process.standardError = err
 
@@ -101,7 +61,6 @@ struct Command: Sendable {
             exit.finish()
         }
         try Task.checkCancellation()
-        try beforeLaunch?()
         try process.run()
         let child = Child(process)
         // The reaper must survive cancellation of the caller.
@@ -109,8 +68,8 @@ struct Command: Sendable {
         // Register after launch. If cancellation raced with run(), Swift immediately
         // invokes the handler. Always reap the child and drain both pipes before return.
         return try await withTaskCancellationHandler {
-            async let stdout = Self.drain(out, isError: false, stream: stream, meter: meter)
-            async let stderr = Self.drain(err, isError: true, stream: captureErrors ? nil : stream)
+            async let stdout = Self.drain(out)
+            async let stderr = Self.drain(err)
             let result = await ToolResult(status: status.value, out: stdout, err: stderr)
             try Task.checkCancellation()
             return result
@@ -133,20 +92,8 @@ struct Command: Sendable {
         }
 
         func cancel() {
-            let pid = process.processIdentifier
-            if process.executableURL?.lastPathComponent == "rsync", pid > 1, process.isRunning {
-                // Let the rsync client coordinate shutdown. Signalling its
-                // receiver at the same instant can interrupt temp-file setup
-                // before rsync has registered the path for cleanup.
-                kill(pid, SIGTERM)
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) { [weak self] in
-                    self?.signal(SIGTERM)
-                }
-            } else {
-                signal(SIGTERM)
-            }
-            // Give rsync time to unwind. This object is retained only through
-            // the command's exit and pipe drains, so normal exits disarm this.
+            signal(SIGTERM)
+            // Normal exits disarm escalation when the pipes are drained.
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) { [weak self] in
                 self?.signal(SIGKILL)
             }
@@ -165,55 +112,28 @@ struct Command: Sendable {
         }
     }
 
-    /// Unlink stdin immediately. Only a list opened by name needs to stay on disk.
-    private static func inputFile(_ bytes: Data, named: Bool) throws -> (file: FileHandle, path: String) {
+    private static func inputFile(_ bytes: Data) throws -> FileHandle {
         var path = Array((NSTemporaryDirectory() + "/pairsync.XXXXXX").utf8CString)
         let fd = mkstemp(&path)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        guard named || unlink(path) == 0 else {
+        guard unlink(path) == 0 else {
             throw POSIXError(.init(rawValue: errno) ?? .EIO)
         }
-        do {
-            try file.write(contentsOf: bytes)
-            try file.seek(toOffset: 0)
-            return (file, path.withUnsafeBytes { String(decoding: $0.dropLast(), as: UTF8.self) })
-        } catch {
-            if named { unlink(path) }
-            throw error
-        }
+        try file.write(contentsOf: bytes)
+        try file.seek(toOffset: 0)
+        return file
     }
 
-    /// Blocking reads stay off Swift's cooperative pool. Split at byte boundaries
-    /// before decoding so multi-byte characters and partial lines survive.
-    private static func drain(_ pipe: Pipe, isError: Bool, stream: Output?, meter: ScanMeter? = nil) async -> String {
-        var meter = meter
-        var offset = 0
-        let handle = pipe.fileHandleForReading
-        var pending = Data()
-        while true {
-            let chunk: Data = await withCheckedContinuation { done in
-                DispatchQueue.global(qos: .utility).async { done.resume(returning: handle.availableData) }
+    /// Drain both pipes concurrently off Swift's cooperative pool. Decode only
+    /// after EOF so a read boundary cannot split a multibyte character.
+    private static func drain(_ pipe: Pipe) async -> String {
+        await withCheckedContinuation { done in
+            DispatchQueue.global(qos: .utility).async {
+                let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
+                done.resume(returning: String(decoding: bytes, as: UTF8.self))
             }
-            if chunk.isEmpty { break }
-            pending.append(chunk)
-            if meter != nil, chunk.contains(10), let end = pending.lastIndex(of: 10) {
-                let rows = pending[offset..<end].split(separator: 10)
-                await meter?.observe(rows)
-                offset = end + 1
-            }
-            // rsync redraws a single line with carriage returns during a large
-            // file. Captured commands must still return the original bytes.
-            guard let stream, let end = pending.lastIndex(where: { $0 == 10 || $0 == 13 }) else { continue }
-            let lines = pending[..<end].split { $0 == 10 || $0 == 13 }.map { String(decoding: $0, as: UTF8.self) }
-            pending.removeSubrange(...end)
-            if !lines.isEmpty { await stream(lines, isError) }
         }
-        if offset < pending.count { await meter?.observe([pending[offset...]]) }
-        let text = String(decoding: pending, as: UTF8.self)
-        guard let stream else { return text }
-        if !text.isEmpty { await stream([text], isError) }
-        return ""
     }
 }
 

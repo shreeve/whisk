@@ -1,0 +1,4 @@
+module CWhisk [system] {
+    header "bridge.h"
+    export *
+}

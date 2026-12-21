@@ -59,12 +59,14 @@ extension Int64 {
 struct FileItem: Identifiable, Hashable, Sendable {
     let path: String
     let name: String
-    /// Symlinks to folders count as folders, so they can be opened.
+    /// Only local browsing follows symlinks to folders.
     let isDirectory: Bool
     /// Dot files, plus local files flagged hidden (like ~/Library).
     let isHidden: Bool
     let size: Int64
     let modified: Date?
+    /// The exact Whisk listing version. Remote links and special files have no preview.
+    var remoteVersion: String?
 
     var id: String { path }
 

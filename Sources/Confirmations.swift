@@ -49,6 +49,99 @@ struct SheetFooter<Content: View>: View {
     }
 }
 
+struct InspectionSheet: View {
+    @Environment(Workspace.self) private var workspace
+    let prompt: InspectionPrompt
+    @State private var input = ""
+    @FocusState private var editing: Bool
+
+    var body: some View {
+        let id = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Inspect job by ID").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                Text("Destination: \(prompt.target.label.displayPath)").textSelection(.enabled)
+                Text("Enter the job ID from the receiver’s message or the sync log. Inspection leaves the lock in place.")
+                TextField("32-digit hexadecimal job ID", text: $input)
+                    .monospaced().focused($editing).controlFocus()
+                    .accessibilityIdentifier("inspection.id")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(26)
+            SheetFooter {
+                Spacer()
+                Button("Cancel", action: workspace.dismissInspection)
+                    .keyboardShortcut(.cancelAction).buttonStyle(ActionStyle(.secondary))
+                Button("Inspect") { workspace.inspectJob(id: id, prompt: prompt) }
+                    .keyboardShortcut(.defaultAction).buttonStyle(ActionStyle())
+                    .disabled(!WhiskRecord.validID(id)).accessibilityIdentifier("inspection.submit")
+            }
+        }
+        .frame(width: 500).foregroundStyle(Ink.text).background(Ink.canvas)
+        .onAppear { editing = true }
+    }
+}
+
+struct InterruptionSheet: View {
+    @Environment(Workspace.self) private var workspace
+    let review: InterruptionReview
+    @State private var confirmed = false
+
+    var body: some View {
+        let receipt = review.receipt
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Review interrupted transfer").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Job: \(review.record.id)").monospaced()
+                        Text("Destination: \(review.target.label.displayPath)")
+                        Text("Recovery: \(review.target.machine):\(review.record.recovery.displayPath)")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                }
+                .frame(height: 112)
+                Hairline()
+                Text("\(receipt.published) of \(receipt.planned) published · \(receipt.publishedBytes.exactFileSize) of \(receipt.bytes.exactFileSize)")
+                HStack {
+                    Text("\(receipt.staged) staged · \(receipt.uncertain) uncertain")
+                    SkippedItemsButton(paths: receipt.skipped, total: receipt.skippedCount, job: review.job)
+                }
+                if review.canAcknowledge {
+                    Text("Acknowledging lets new transfers use this recovery folder. The job stays incomplete. All private files and visible changes stay in place. Nothing will resume or roll back.")
+                    Toggle("I reviewed the destination and want to release this job’s lock.", isOn: $confirmed)
+                        .toggleStyle(.checkbox).controlFocus()
+                        .accessibilityIdentifier("interruption.confirm")
+                } else {
+                    Text(receipt.uncertain > 0
+                         ? "Some entries are uncertain. Preserve the recovery folder and check the destination. Acknowledgment is blocked."
+                         : "This job has no pending lock to release. Keep the recovery files.")
+                        .foregroundStyle(Ink.caution)
+                        .accessibilityIdentifier("interruption.blocked")
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .font(.system(size: 14))
+            .padding(26)
+            SheetFooter {
+                Spacer()
+                Button(review.canAcknowledge ? "Cancel" : "Close", action: workspace.dismissInterruption)
+                    .keyboardShortcut(.defaultAction).buttonStyle(ActionStyle(.secondary))
+                    .accessibilityIdentifier("interruption.cancel")
+                if review.canAcknowledge {
+                    Button("Acknowledge Interruption") { workspace.acknowledge(review, confirmed: confirmed) }
+                        .buttonStyle(ActionStyle(.destructive)).disabled(!confirmed)
+                        .accessibilityIdentifier("interruption.acknowledge")
+                }
+            }
+        }
+        .frame(width: 600)
+        .foregroundStyle(Ink.text).background(Ink.canvas)
+        .onExitCommand(perform: workspace.dismissInterruption)
+    }
+}
+
 struct FolderPromptView: View {
     @Environment(Workspace.self) private var workspace
     let prompt: FolderPrompt
@@ -104,10 +197,11 @@ struct FolderPromptView: View {
 
     private var warning: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Sync can overwrite matching files. Extra items stay unless you choose to delete them in the preview.")
+            Text(plan.mode == .mirror
+                 ? "Delete Extras is on. Review destination-only items before deleting them."
+                 : "Sync can overwrite matching files. Extra items stay unless you choose to delete them.")
             if quick {
-                Text("Overwrites can start immediately. You’ll still need to approve deletions and type replacements.")
-                    .fontWeight(.semibold)
+                Text("Additions can start immediately. Changes to existing items require review.").fontWeight(.semibold)
             } else {
                 Text("You’ll review the changes first.").foregroundStyle(Ink.secondary)
             }

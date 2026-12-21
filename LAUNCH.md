@@ -2,7 +2,7 @@
 
 ## Local build
 
-Use an Apple silicon Mac with Swift 6, the macOS 27 SDK, stable Rust with Cargo, and CMake. Follow [the source setup](README.md#build-from-source) for Whisk 0.3.0 at `../whisk` or set `WHISK_SOURCE` to the absolute checkout path. Every packaged build compiles the CLI with its locked dependencies, signs it inside `Contents/MacOS`, and verifies the version and protocol. The DMG check compares the mounted helper to the signed original. When updating Whisk, update the source revision in the README and handoff, the version and protocol checks in `Scripts/build-app.sh`, and the protocol check in `Sources/WhiskTransfer.swift`. Test both directions. From the repository root, run the following commands.
+Use an Apple silicon Mac with Swift 6, the macOS 27 SDK, stable Rust with Cargo, and CMake. Follow [the source setup](README.md#build-from-source) for Whisk 0.4.0 at `../whisk` or set `WHISK_SOURCE` to the absolute checkout path. `Scripts/build-whisk.sh` builds the library and helper from one Cargo lockfile and checks the exact private protocol against the library. Packaging signs the helper inside `Contents/MacOS` and validates the signed copy. Test both directions. From the repository root, run the following commands.
 
 ```sh
 ./Scripts/test-remote.sh -c release -Xswiftc -warnings-as-errors
@@ -10,11 +10,11 @@ env -u CODESIGN_IDENTITY ./Scripts/build-app.sh --dmg
 ./Scripts/test-window.swift
 ```
 
-The optional [window test](HANDOFF.md#test-the-packaged-window) requires a logged-in desktop and Accessibility access for your terminal. Run `open dist/PairSync.app` to try the app manually. Verify the packaged helper with `dist/PairSync.app/Contents/MacOS/whisk --version` and `dist/PairSync.app/Contents/MacOS/whisk --whisk-protocol`. Expect `whisk 0.3.0` and `WHISK-8`. Also check that `dist/PairSync.app/Contents/MacOS/whisk --whisk-stage-protocol` returns `pairsync/0.3.0/stage-v4`.
+The optional [window test](HANDOFF.md#test-the-packaged-window) requires a logged-in desktop and Accessibility access for your terminal. Run `open dist/PairSync.app` to try the app manually. Verify the packaged peer with `dist/PairSync.app/Contents/MacOS/whisk --version` and `dist/PairSync.app/Contents/MacOS/whisk --whisk-engine-protocol`. Expect `whisk 0.4.0` and the exact library protocol from `Scripts/build-whisk.sh`. The private `whisk-engine` binary rejects `--help`, `--whisk-protocol`, and copy operands.
 
 Omit `--dmg` for an app-only build. With no identity set, the script signs the complete app ad hoc for local use. It checks the arm64 executable, validates the property list and signature, and verifies the image checksum. It also mounts the DMG read-only, checks the enclosed app's signature, compares its executable with the built copy, and verifies the Applications link. It ejects the image before placing the outputs under `dist/` and writing the SHA-256 checksum to a companion `.dmg.sha256` file.
 
-The DMG contains `PairSync.app` and a link to `/Applications`. Local rsync 3 must be installed separately. The app uses your existing SSH configuration.
+The DMG contains `PairSync.app` and a link to `/Applications`. The app includes Whisk and uses your existing SSH configuration.
 
 SwiftPM resolves the pinned [Sparkle](https://sparkle-project.org/documentation/) framework. The packaging script embeds its arm64 runtime and license and signs each nested executable before the app. Local apps use the same signed feed and public key as releases. Their displayed version and disk image name end in `-dev`. The internal build number ends in `d1` so **Check for Updates…** offers the corresponding official release. Run the app from a writable folder after copying it out of the disk image.
 
@@ -72,12 +72,12 @@ spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg
 syspolicy_check distribution dist/PairSync.app
 ```
 
-Transfer the final image to a Mac with no previous PairSync installation. Check its SHA-256 and ticket, open it with Gatekeeper enabled and copy the app to Applications. Eject the image and verify the installed signature, version, and executable. Launch the installed app and try a preview, a small transfer, and Undo Last Sync with disposable files. Distribute the verified image and its final checksum together. The build script does not publish releases or update the Homebrew cask.
+Transfer the final image to a Mac with no previous PairSync installation. Check its SHA-256 and ticket, open it with Gatekeeper enabled and copy the app to Applications. Eject the image and verify the installed signature, version, and executable. Launch the installed app and try a preview, a small transfer, and receipt inspection with disposable files. Distribute the verified image and its final checksum together. The build script does not publish releases or update the Homebrew cask.
 
 ## Publish to GitHub and Homebrew
 
 1. Check that the release commit on `main` matches the tested build inputs. Tag that commit `v<version>` and push the tag.
 2. Draft a [GitHub release](https://github.com/shreeve/pairsync/releases) for that tag. Attach `PairSync-<version>.dmg`, `PairSync-<version>.dmg.sha256`, and `appcast.xml` from `dist/`. Compare all three uploaded files with the originals before publishing. Make the release latest. Download the public assets again and verify that [the stable update URL](https://github.com/shreeve/pairsync/releases/latest/download/appcast.xml) serves the exact signed feed. Use **PairSync → Check for Updates…** on a disposable installation.
-3. Update [the Homebrew cask](https://github.com/shreeve/homebrew-tap/blob/main/Casks/pairsync.rb) with the same version and final DMG hash. Keep `auto_updates true`, Sparkle livecheck by short version, and the macOS, architecture, and rsync requirements aligned with the app. Preserve Gatekeeper quarantine and leave recovery files out of `zap`.
+3. Update [the Homebrew cask](https://github.com/shreeve/homebrew-tap/blob/main/Casks/pairsync.rb) with the same version and final DMG hash. Keep `auto_updates true`, Sparkle livecheck by short version, and the macOS and architecture requirements aligned with the app. Remove external transfer dependencies for the bundled engine. Preserve Gatekeeper quarantine and leave recovery files out of `zap`.
 4. After publishing the tap, refresh it and run `brew audit --cask --strict --online shreeve/tap/pairsync` and `brew fetch --cask shreeve/tap/pairsync`. Verify a fresh cask install, its signature, and the embedded CLI on a Mac without an existing PairSync installation. The cask uses the same DMG as Sparkle and GitHub.
 5. Confirm that the [README](README.md), [handoff](HANDOFF.md), and [website FAQ](website/app/routes/index.rip) describe the published version and its Whisk requirements. [Rebuild the website](website/README.md) for any FAQ change. Verify Pages after the source push.

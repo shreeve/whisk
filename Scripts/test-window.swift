@@ -163,7 +163,7 @@ struct Window {
         let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1_000
         var info = proc_taskinfo()
         proc_pidinfo(process.processIdentifier, PROC_PIDTASKINFO, 0, &info, Int32(MemoryLayout.size(ofValue: info)))
-        print(String(format: "%7.0f ms  %4lld MiB RSS  %@", elapsed, info.pti_resident_size / 1_048_576, label))
+        print(String(format: "%7.0f ms  %4lld MB RSS  %@", elapsed, info.pti_resident_size / 1_000_000, label))
     }
 }
 
@@ -243,7 +243,7 @@ struct Fixture {
         let commandOption: CGEventFlags = [.maskCommand, .maskAlternate]
         let from = peer.map { "\($0.name):\(peerPath ?? "")" } ?? "This Mac:\(source.path)"
         let to = "This Mac:\(target.path)"
-        let recovery = "This Mac:\(home.path)/Library/Application Support/PairSync/Recovery/"
+        let recovery = home.appendingPathComponent("Library/Application Support/PairSync/Recovery")
         ui.process.activate()
         try wait("activation") { ui.active }
         for side in ["left", "right"] {
@@ -251,7 +251,11 @@ struct Fixture {
                 ui.main?.find("\(side).host")?.help == "This Mac:\(home.path)"
             }
         }
-        try require(ui.main?.find("undo") == nil, "Recovery is not isolated")
+        try require(!FileManager.default.fileExists(atPath: recovery.path), "Recovery is not isolated")
+        try require(try ui.element("review.quickMode").attribute(kAXValueAttribute) as? Bool == true,
+                    "Quick Mode should default on")
+        try require(try ui.element("review.deleteExtras").attribute(kAXValueAttribute) as? Bool == false,
+                    "Delete Extras should default off")
         if !large {
             try ui.measure("Update menu and automatic checks") {
                 func updateCommand() -> AXUIElement? {
@@ -287,7 +291,8 @@ struct Fixture {
                 try require(confirm.attribute(kAXValueAttribute) as? Bool == true, "Copy confirmation should default on")
                 _ = try ui.element("settings.viewSize")
                 try ui.element("settings.tab.Sync").press()
-                _ = try ui.element("settings.sparseFiles")
+                _ = try ui.element("settings.quickMode")
+                _ = try ui.element("settings.verifyContents")
                 _ = try ui.element("settings.keepSelection")
                 try ui.element("settings.tab.Shortcuts").press()
                 try ui.element("settings.tab.About").press()
@@ -456,7 +461,7 @@ struct Fixture {
                 try require(ui.main?.find("review.filter") == nil, "The prompt was bypassed")
                 try ui.key(kVK_Return, focus: "sync.preview")
                 try require(ui.main?.find("review.filter") == nil, "Return confirmed the entire folder")
-                try ui.key(kVK_ANSI_F, commandOption)
+                try ui.key(kVK_ANSI_S, commandOption)
                 _ = try ui.element("folder.warning", containing: "Extra items stay")
                 try require(try ui.element("folder.from").help == to && ui.element("folder.to").help == from,
                             "The prompt swapped the reverse endpoints")
@@ -477,17 +482,17 @@ struct Fixture {
                             "Refusing to quick sync unexpected endpoints")
                 try ui.key(kVK_Escape, focus: "sync.preview")
                 try check(target, before)
-                try require(ui.main?.find("undo") == nil, "Quick sync bypassed whole-folder consent")
+                try require(!FileManager.default.fileExists(atPath: recovery.path), "Quick sync bypassed consent")
             }
         }
 
         let totalBytes = files.values.reduce(Int64(0)) { $0 + Int64($1.utf8.count) }
         // The small fixture is measured in bytes and the large one in whole kB.
         let size = large ? "\(Int((Double(totalBytes) / 1000).rounded()))kB" : "\(totalBytes)B"
-        func review() throws {
-            try ui.key(kVK_ANSI_F, commandShift)
+        func review(deleting: Bool = false) throws {
+            try ui.key(kVK_ANSI_S, commandShift)
             if !large {
-                _ = try ui.element("folder.warning", containing: "Extra items stay")
+                _ = try ui.element("folder.warning", containing: deleting ? "Delete Extras is on" : "Extra items stay")
                 try require(try ui.element("folder.from").help == from && ui.element("folder.to").help == to,
                             "Refusing to preview unexpected endpoints")
                 try ui.element("folder.preview").press()
@@ -495,7 +500,7 @@ struct Fixture {
             try wait("focus on review.filter", seconds: 30) { ui.focus == "review.filter" }
             let title = try ui.element("review.title", containing: "Left to right")
             try require(title.text.contains("Sync preview"), "Missing Sync heading")
-            let tally = try ui.element("review.size", containing: "\(size) in \(files.count.formatted()) files")
+            let tally = try ui.element("review.size", containing: "\(size)  ·  \((files.count + (deleting ? 1 : 0)).formatted()) changes")
             try require(tally.help.contains("\(totalBytes.formatted()) bytes"), "Missing exact preview size")
             try require(try ui.element("review.from").help == from && ui.element("review.to").help == to,
                         "Refusing to confirm unexpected endpoints")
@@ -506,22 +511,30 @@ struct Fixture {
                     }
                     return try [sheet, ui.element("review.cancel"), ui.element("review.apply")].map { try $0.boundsOnScreen() }
                 }
-                let checkbox = try ui.element("review.deleteExtras", containing: "Delete 1 extra item")
-                try require(checkbox.attribute(kAXValueAttribute) as? Int == 0, "Extras must start unchecked")
-                _ = try ui.element("review.warning", containing: "Other items stay")
-                let initial = try layout()
-                for deleting in [true, false, true] {
-                    try checkbox.press()
-                    _ = try ui.element("review.apply", containing: deleting ? "Sync & delete 1 item" : "Other items stay")
-                    _ = try ui.element("review.warning", containing: deleting ? "bypass the Trash" : "Other items stay")
-                    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.25))
-                    let current = try layout()
-                    try require(initial == current, "Toggling Delete extras moved the sheet or buttons. \(initial) → \(current)")
+                let quiet = try ui.element("review.quiescent")
+                let apply = try ui.element("review.apply")
+                try require(apply.attribute(kAXEnabledAttribute) as? Bool == false, "Missing no-writers confirmation")
+                _ = try ui.element("review.warning", containing: "bypass the Trash")
+                try quiet.press()
+                if !deleting {
+                    try require(ui.main?.find("review.deletions") == nil, "Unexpected deletion approval")
+                    try check(target, before)
+                    return
                 }
-                _ = try ui.element("review.title", containing: "Delete 1")
+                let checkbox = try ui.element("review.deletions", containing: "Delete 1 reviewed")
+                try require(checkbox.attribute(kAXValueAttribute) as? Bool == false, "Deletion approval must start unchecked")
+                try require(apply.attribute(kAXEnabledAttribute) as? Bool == false, "Missing deletion approval")
+                let initial = try layout()
+                for approved in [true, false, true] {
+                    try checkbox.press()
+                    try wait("deletion approval") { apply.attribute(kAXEnabledAttribute) as? Bool == approved }
+                    let current = try layout()
+                    try require(initial == current, "Deletion approval moved the sheet or buttons. \(initial) → \(current)")
+                }
+                _ = try ui.element("review.apply", containing: "Sync & Delete 1")
                 try check(target, before)
             } else {
-                try require(ui.main?.find("review.deleteExtras") == nil, "Off-scope extras were offered for deletion")
+                try require(ui.main?.find("review.deletions") == nil, "Off-scope extras were offered for deletion")
             }
         }
         try ui.measure("Sync preview and fixed checkbox layout") { try review() }
@@ -539,7 +552,7 @@ struct Fixture {
                     let start = ProcessInfo.processInfo.systemUptime
                     try field.fill(query)
                     try wait("filter \(query)") {
-                        ui.main?.find("review.matches")?.text == "\(total.formatted()) shown"
+                        ui.main?.find("review.matches")?.text.contains("\(min(total, 256).formatted()) shown · Page 1") == true
                     }
                     timings.append((ProcessInfo.processInfo.systemUptime - start) * 1_000)
                 }
@@ -550,73 +563,76 @@ struct Fixture {
             }
             _ = try ui.element("review.matches", containing: "1 shown")
             _ = try ui.element("review.scopeNotice", containing: "changes will apply")
-            let tally = try ui.element("review.size", containing: "\(size) in \(files.count.formatted()) files")
+            let tally = try ui.element("review.size", containing: "\(size)  ·  \(files.count.formatted()) changes")
             try require(tally.help.contains("\(totalBytes.formatted()) bytes"), "Missing exact preview size")
         }
         try ui.key(kVK_Escape, focus: "sync.preview")
         try check(source, files)
         try peer?.verify()
         try check(target, before)
-        try require(ui.main?.find("undo") == nil, "Cancelling created an undo record")
+        try require(!FileManager.default.fileExists(atPath: recovery.path), "Cancelling created recovery files")
         print("Cancel left both folders unchanged and returned focus to Sync")
 
         try ui.element("toggleLog", containing: "Show Log").press()
         _ = try ui.element("log.follow")
-        try review()
+        if !large {
+            try review()
+            try ui.element("review.deleteExtras").press()
+            try wait("invalidating review") { ui.main?.find("review.filter") == nil }
+            try check(target, before)
+        }
+        try review(deleting: !large)
         try ui.measure("Sync with live log") {
             try ui.element("review.apply").press()
             _ = try ui.element("status", containing: "Sync completed", seconds: 180)
             _ = try ui.element("result.title", containing: "Sync completed")
             _ = try ui.element("result.detail", containing: target.lastPathComponent)
             _ = try ui.element("toggleLog", containing: "Hide Log")
-            _ = try ui.element("undo")
+            try require(try FileManager.default.contentsOfDirectory(atPath: recovery.path).contains {
+                $0.hasPrefix(".whisk-complete-")
+            }, "No completed Whisk receipt in isolated recovery")
             try require(ui.main?.find("left.selected") == nil, "Successful sync left source items checked")
         }
         try check(target, large ? files.merging(before) { _, old in old } : files)
-        if !large {
-            try ui.key(kVK_ANSI_Z, commandOption, focus: "review.filter")
-            try ui.key(kVK_Escape, focus: "undo")
-            try check(target, files)
-        }
         try ui.element("toggleLog", containing: "Hide Log").press()
         _ = try ui.element("toggleLog", containing: "Show Log")
-        try ui.measure("Undo preview and restore") {
-            try ui.key(kVK_ANSI_Z, commandOption, focus: "review.filter")
-            _ = try ui.element("review.title", containing: "Undo Last Sync")
-            try require(try ui.element("review.to").help == to && ui.element("review.from").help.hasPrefix(recovery),
-                        "Refusing to restore from outside this run")
-            try ui.element("review.apply", containing: "Undo Sync").press()
-            _ = try ui.element("status", containing: "Last sync undone", seconds: 180)
-            _ = try ui.element("result.title", containing: "Restore verified")
-            _ = try ui.element("toggleLog", containing: "Show Log")
-        }
-        try check(target, before)
         try check(source, files)
         try peer?.verify()
-        try require(ui.main?.find("undo") == nil, "Undo remained enabled")
         if !large {
-            try ui.measure("Quick sync and undo its verified changes") {
+            func resetTarget(_ expected: [String: String]) throws {
+                // Rebuild only this run's local fixture after verifying every entry.
+                try check(target, expected)
+                try require(ui.main?.find("right.host")?.help == to, "Unexpected target")
                 try ui.element("result.close").press()
+                try FileManager.default.removeItem(at: target.appendingPathComponent("Add.txt"))
+                for (name, value) in before {
+                    try value.write(to: target.appendingPathComponent(name), atomically: true, encoding: .utf8)
+                }
+                try ui.element("right.arrow.clockwise").press()
+                _ = try ui.element("right.item.Trash")
+                try wait("refreshing fixture") { ui.main?.find("right.item.Add.txt") == nil }
+                try check(target, before)
+            }
+            try ui.measure("Quick sync requires review of occupied items") {
+                try resetTarget(files)
+                try ui.element("review.deleteExtras").press()
                 try ui.key(kVK_ANSI_A, commandShift)
                 _ = try ui.element("left.selected", containing: "2 selected")
                 try require(ui.main?.find("left.host")?.help == from && ui.main?.find("right.host")?.help == to,
                             "Refusing to quick sync unexpected folders")
                 try ui.quickSync("Sync", title: "Sync 2 items")
+                try ui.element("review.quiescent").press()
+                try require(ui.main?.find("review.deletions") == nil, "Unexpected deletion approval")
+                try ui.element("review.apply").press()
                 _ = try ui.element("result.title", containing: "Sync completed", seconds: 60)
                 _ = try ui.element("toggleLog", containing: "Show Log")
                 try check(target, files.merging(before) { new, _ in new })
                 try require(ui.main?.find("left.selected") == nil, "Quick sync left copied items checked")
-                try ui.element("undo").press()
-                try require(try ui.element("review.to").help == to && ui.element("review.from").help.hasPrefix(recovery),
-                            "Refusing to restore from outside this run")
-                try ui.element("review.apply", containing: "Undo Sync").press()
-                _ = try ui.element("status", containing: "Last sync undone", seconds: 60)
-                try check(target, before)
+                try resetTarget(files.merging(before) { new, _ in new })
                 try check(source, files)
                 try peer?.verify()
             }
             try ui.measure("Confirm Copy and restore confirmation in Settings") {
-                try ui.element("result.close").press()
                 try ui.key(kVK_ANSI_1, .maskCommand, focus: "left.files")
                 try ui.key(kVK_Home)
                 try ui.key(kVK_Space)
@@ -627,12 +643,6 @@ struct Fixture {
                 try ui.element("copy.apply").press()
                 _ = try ui.element("result.title", containing: "Sync completed", seconds: 60)
                 try check(target, before.merging(["Add.txt": "added"]) { _, value in value })
-                try ui.element("undo").press()
-                try require(try ui.element("review.to").help == to && ui.element("review.from").help.hasPrefix(recovery),
-                            "Unexpected copy recovery folder")
-                try ui.element("review.apply", containing: "Undo Sync").press()
-                _ = try ui.element("result.title", containing: "Restore verified", seconds: 60)
-                try check(target, before)
                 try ui.element("settings").press()
                 let confirm = try ui.element("settings.confirmNewCopies")
                 try require(confirm.attribute(kAXValueAttribute) as? Bool == false, "Copy opt-out wasn't saved")
@@ -710,7 +720,7 @@ func run() async throws {
     print("Testing PairSync pid \(process.processIdentifier)")
     let ui = Window(process: process, app: AXUIElementCreateApplication(process.processIdentifier))
     try fixture.exercise(ui, files: files, peerPath: remotePath)
-    print("PASS • Cancel, sync and Undo Last Sync verified byte for byte")
+    print("PASS • Cancellation, Whisk sync, and receiver receipt verified")
 }
 
 do {

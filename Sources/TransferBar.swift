@@ -9,30 +9,25 @@ struct TransferBar: View {
     private var target: String { (workspace.transferTarget ?? workspace.destination.displayedEndpoint).folderName }
 
     private var title: String {
-        if let scan = workspace.scanProgress { return scan.phase }
         return switch activity {
         case .planning, .previewing: "Comparing files"
         case .transferring:
-            if workspace.updatingExisting { "Updating existing files" }
-            else if let rate = workspace.progress?.stagingRate { "Copying new files  ·  \(rate)" }
-            else if workspace.progress?.total == 0 && workspace.transferEngine == .rsync { "Applying changes" }
+            if workspace.transferProgress?.phase == .publishing { "Publishing changes" }
+            else if workspace.transferProgress?.phase == .verifying { "Checking the destination" }
+            else if workspace.updatingExisting { "Updating existing files" }
+            else if workspace.transferBytes == 0 { "Applying changes" }
             else { "Copying new files" }
-        case .restoring: "Restoring \(target)"
-        case .finishing: "Finalizing changes"
         default: activity.rawValue
         }
     }
 
     private var detail: String {
-        if let scan = workspace.scanProgress { return scan.path ?? "" }
         return switch activity {
-        case .saving: "Saving affected destination items on this Mac."
-        case .transferring, .restoring: workspace.progress?.item ?? ""
-        case .finishing: "Checking the transfer and preparing Undo."
+        case .transferring: ""
         case .planning: "Checking for deletions and type replacements."
-        case .previewing: workspace.checksum ? "Comparing files by checksum." : "Checking for differences."
+        case .previewing: workspace.checksum ? "Comparing file contents." : "Checking for differences."
         case .stopping: "Waiting for the current operation to stop."
-        case .inspecting, .deleting, .idle: ""
+        case .inspecting, .inspectingJob, .acknowledging, .deleting, .idle: ""
         }
     }
 
@@ -44,14 +39,19 @@ struct TransferBar: View {
                         .font(.system(size: 15, weight: .semibold))
                         .accessibilityIdentifier("activity")
                     HStack(spacing: 7) {
-                        if let scan = workspace.scanProgress {
-                            Text(scan.label).monospacedDigit().layoutPriority(1)
-                                .accessibilityIdentifier("scan.progress")
-                        } else if let progress = workspace.progress, progress.total > 0 || progress.completed != nil {
-                            Text(progress.label)
+                        if let progress = workspace.transferProgress, progress.phase == .publishing {
+                            Text("\(progress.published.formatted()) of \(progress.entries.formatted()) published")
+                                .monospacedDigit()
+                        } else if let progress = workspace.transferProgress, progress.phase == .staging, progress.bytes > 0 {
+                            Text("\(progress.processed.formattedFileSize) of \(progress.bytes.formattedFileSize)")
+                                .monospacedDigit()
+                                .help("\(progress.processed.exactFileSize) of \(progress.bytes.exactFileSize)")
+                                .accessibilityIdentifier("transfer.bytes")
+                        } else if let bytes = workspace.transferBytes, bytes > 0 {
+                            Text("\(bytes.formattedFileSize) total")
                                 .monospacedDigit()
                                 .layoutPriority(1)
-                                .help(progress.completed?.exactFileSize ?? progress.total.exactFileSize)
+                                .help(bytes.exactFileSize)
                                 .accessibilityIdentifier("transfer.bytes")
                         }
                         if !detail.isEmpty {
@@ -63,8 +63,8 @@ struct TransferBar: View {
                 }
                 .lineLimit(1).truncationMode(.middle)
                 .frame(width: bounds.size.width * 0.38, alignment: .leading)
-                if let engine = workspace.transferEngine, activity == .transferring || activity == .restoring {
-                    Label(engine.rawValue, systemImage: engine == .whisk ? "bolt.fill" : "arrow.left.arrow.right")
+                if let engine = workspace.transferEngine, activity == .transferring {
+                    Label(engine.rawValue, systemImage: "bolt.fill")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Ink.link)
                         .padding(.horizontal, 10).padding(.vertical, 5)
@@ -72,7 +72,7 @@ struct TransferBar: View {
                         .fixedSize()
                         .accessibilityIdentifier("transfer.engine")
                 }
-                ProgressView(value: workspace.scanProgress?.fraction ?? workspace.progress?.fraction)
+                ProgressView(value: activity == .transferring ? workspace.transferProgress?.fraction : nil)
                     .tint(Ink.accent)
                     .progressViewStyle(.linear)
                     .accessibilityLabel(title)
@@ -96,27 +96,74 @@ struct TransferBar: View {
 
 struct SkippedItemsButton: View {
     let paths: [SkippedItem]
+    let total: Int
+    let job: WhiskJob?
     @State private var showing = false
 
     var body: some View {
         if !paths.isEmpty {
-            Button(paths.count == 1 ? "1 item skipped" : "\(paths.count.formatted()) items skipped") {
+            Button(total == 1 ? "1 item skipped" : "\(total.formatted()) items skipped") {
                 showing = true
             }
             .buttonStyle(.link)
             .accessibilityIdentifier("result.skippedItems")
             .popover(isPresented: $showing) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Skipped special files").font(.headline)
-                    ScrollView {
-                        Text(verbatim: paths.map(\.description).joined(separator: "\n"))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(maxHeight: 260)
+                SkippedItemsList(paths: paths, total: total, job: job)
+            }
+        }
+    }
+}
+
+private struct SkippedItemsList: View {
+    let paths: [SkippedItem]
+    let total: Int
+    let job: WhiskJob?
+    @State private var offset = 0
+    @State private var page: [SkippedItem]?
+    @State private var failure: String?
+
+    var body: some View {
+        let limit = WhiskReview.pageSize
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Skipped items").font(.headline)
+            if total > paths.count {
+                HStack {
+                    Button("Previous") { offset -= limit }.disabled(offset == 0)
+                    Spacer()
+                    Text("\(offset + 1)–\(min(offset + limit, total)) of \(total)")
+                    Spacer()
+                    Button("Next") { offset += limit }.disabled(offset + limit >= total)
                 }
-                .frame(width: 380, alignment: .leading)
-                .padding()
+                .controlFocus()
+            }
+            if let failure {
+                Text(failure).foregroundStyle(Ink.danger)
+            } else if let rows = total == paths.count ? paths : page {
+                ScrollView {
+                    Text(verbatim: rows.map(\.description).joined(separator: "\n"))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .id(offset)
+                .frame(maxHeight: 260)
+            } else {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .frame(width: 380, alignment: .leading)
+        .padding()
+        .task(id: offset) { [offset] in
+            guard total > paths.count else { return }
+            page = nil
+            failure = nil
+            do {
+                guard let rows = try await job?.skippedPage(offset: offset, limit: limit),
+                      rows.count == min(limit, total - offset) else {
+                    throw UserError("Inspect the job again to read the skipped items.")
+                }
+                if !Task.isCancelled { page = rows }
+            } catch {
+                if !Task.isCancelled { failure = error.localizedDescription }
             }
         }
     }
@@ -125,7 +172,6 @@ struct SkippedItemsButton: View {
 struct TransferResultBar: View {
     @Environment(Workspace.self) private var workspace
     let result: TransferResult
-    let focus: WorkspaceFocusBinding
 
     var body: some View {
         HStack(spacing: 14) {
@@ -136,7 +182,7 @@ struct TransferResultBar: View {
                     Text(result.title)
                         .font(.system(size: 15, weight: .semibold))
                         .accessibilityIdentifier("result.title")
-                    SkippedItemsButton(paths: result.skippedItems)
+                    SkippedItemsButton(paths: result.skippedItems, total: result.skippedCount, job: result.skippedJob)
                 }
                 Text(result.detail)
                     .font(.system(size: 13))
@@ -146,20 +192,18 @@ struct TransferResultBar: View {
                     .accessibilityIdentifier("result.detail")
             }
             Spacer(minLength: 8)
-            Button(action: workspace.showRecoveryFiles) {
-                Label("Show Recovery Files", systemImage: "folder")
-            }
-            .buttonStyle(ActionStyle(.secondary))
-            .accessibilityIdentifier("result.recovery")
-            if result.verified && !result.undo && workspace.hasUndo {
-                Button(action: workspace.undoLastSync) {
-                    Label("Undo Last Sync…", systemImage: "arrow.uturn.backward")
+            if result.destination.host == nil && result.verified {
+                Button(action: workspace.showRecoveryFiles) {
+                    Label("Show Recovery Files", systemImage: "folder")
                 }
-                .focused(focus, equals: .undo)
-                .buttonStyle(ActionStyle())
-                .help("Preview the changes needed to undo the last sync")
-                .accessibilityIdentifier("undo")
-            } else if !result.verified && !result.undo {
+                .buttonStyle(ActionStyle(.secondary))
+                .accessibilityIdentifier("result.recovery")
+            } else {
+                Button("Inspect Last Job", action: workspace.inspectLastJob)
+                    .buttonStyle(ActionStyle(.secondary))
+                    .accessibilityIdentifier("result.inspect")
+            }
+            if !result.verified {
                 Button { workspace.preview() } label: {
                     Label("Preview Again", systemImage: "arrow.clockwise")
                 }

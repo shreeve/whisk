@@ -2,6 +2,14 @@
 
 Dates use Mountain Time. Development builds use the date the version first appeared in Git.
 
+## Unreleased
+
+- PairSync links Whisk 0.4.0 for local, SSH, and verified Thunderbolt jobs. The app includes a private SSH peer. Copying one new folder with owner write permission and no hard-link groups publishes the checked selection in one step.
+- Quick Mode trusts matching sizes and precise modification times. Turn it off to detect same-size edits with restored timestamps. Delete Extras requires a reviewed deletion count. Both controls invalidate an open preview.
+- Filter a large preview by action without loading every row into the app. Applying the review still covers the full approved selection.
+- Show transfer phases, adjusted totals, and skipped paths and types. Inspect interrupted jobs by ID and confirm before releasing a recovery lock.
+- Synchronization requires neither rsync nor SFTP. New jobs have no Undo or automatic preimage archive. Existing archives remain available. Keep a separate backup before replacing or removing items.
+
 ## 0.15.3 · December 20, 2026
 
 - Large Whisk copies finish faster on deeply nested folders. PairSync checks for late changes in parallel before publishing the files and keeps the same Undo protections.
@@ -46,7 +54,7 @@ Dates use Mountain Time. Development builds use the date the version first appea
 - Moved **Copy** and **Sync** to the top of the window between the direction arrows. **To** marks the receiving Mac.
 - Gave folder names more room. Hover over the transfer button to see the full destination path.
 - Added **Check for Updates** to packaged development builds.
-- For Thunderbolt transfers of files 8 GiB or larger, use [Whisk 0.2.1](https://github.com/shreeve/whisk/releases/tag/v0.2.1) or later on the sending Mac.
+- For Thunderbolt transfers of files 8.589934592 GB or larger, use [Whisk 0.2.1](https://github.com/shreeve/whisk/releases/tag/v0.2.1) or later on the sending Mac.
 
 ## 0.12.2 · December 17, 2026
 
@@ -77,7 +85,7 @@ Dates use Mountain Time. Development builds use the date the version first appea
 
 ## 0.10.0 · December 16, 2026
 
-- Added parallel SFTP for eligible new files of 256 MiB or more. Existing files use rsync for delta transfers.
+- Added parallel SFTP for eligible new files of 268.435456 MB or more. Existing files use rsync for delta transfers.
 - Sped up remote folder listings and used APFS clones for eligible local recovery copies.
 - Added checks to prevent staged files from overwriting items created after review.
 

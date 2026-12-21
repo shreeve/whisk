@@ -1,14 +1,14 @@
 import XCTest
 @testable import PairSync
 
-/// Exercise both rsync implementations and the real SSH transport against a
+/// Exercise native transfers and the real SSH transport against a
 /// throwaway loopback host. Never run destructive fixtures on a different Mac.
 @MainActor
 final class RemoteTests: XCTestCase {
     private func connect() async throws -> RemoteHost {
         let env = ProcessInfo.processInfo.environment
         guard let name = env["PAIRSYNC_TEST_HOST"] else { throw XCTSkip("Run Scripts/test-remote.sh for SSH tests.") }
-        let ssh = SSH(config: env["PAIRSYNC_TEST_SSH_CONFIG"])
+        let ssh = SSH(config: env["PAIRSYNC_TEST_SSH_CONFIG"], helper: try XCTUnwrap(env["PAIRSYNC_TEST_ENGINE"]))
         var host = try XCTUnwrap(RemoteHost(name, ssh: ssh))
         let home = try await host.connect()
         guard host.isThisMac, home == env["PAIRSYNC_TEST_HOME"] else {
@@ -17,226 +17,41 @@ final class RemoteTests: XCTestCase {
         return host
     }
 
-    private func parallelFixture(upload: Bool = false, selected: Bool = true) async throws -> (SyncPlan, RecoveryStore) {
+    func testMixedTransferRequiresReviewAndLeavesLateArrivalsAlone() async throws {
         let host = try await connect()
-        let root = try temporaryDirectory()
-        let source = root + "/source", target = root + "/target"
-        try createFolder(source)
-        try createFolder(target)
-        var data = Data(count: (3 << 20) + 19)
-        data.withUnsafeMutableBytes { arc4random_buf($0.baseAddress!, $0.count) }
-        try data.write(to: URL(fileURLWithPath: source + "/new"))
-        let plan = try SyncPlan(from: .init(host: upload ? nil : host, dir: source),
-                                to: .init(host: upload ? host : nil, dir: target), mode: .update,
-                                scope: selected ? .selection(["new"]) : .folder)
-        return (plan, RecoveryStore(root: URL(fileURLWithPath: root + "/history")))
-    }
-
-    func testParallelMixedTransfersAndUndo() async throws {
-        for upload in [true, false] {
-            let (plan, store) = try await parallelFixture(upload: upload, selected: false)
-            let source = plan.source.dir, target = plan.destination.dir
-            try createFolder(source + "/sub")
-            let odd = "/sub/#a'[?]\n.bin"
-            try FileManager.default.copyItem(atPath: source + "/new", toPath: source + odd)
-            XCTAssertEqual(chmod(source + odd, 0o640), 0)
-            try write(source + "/edit", "new content")
-            try write(target + "/edit", "old")
-            try write(target + "/untouched", "keep me")
-            let preview = try await store.preview(plan)
-            XCTAssertTrue(preview.parallelCandidates(minimum: 256 << 20).isEmpty)
-            XCTAssertEqual(Set(preview.parallelCandidates(minimum: 1).map(\.name)), ["new", String(odd.dropFirst())])
-            do {
-                let prepared = try await store.prepare(preview)
-                let result = try await prepared.runTransfer(accelerated: true, minimum: 1, willApply: { _, count in
-                    XCTAssertEqual(count, 2 * ((3 << 20) + 19))
-                })
-                XCTAssertEqual(result.status, 0, result.err)
-                try await prepared.finish()
+        for push in [true, false] {
+            let pair = try localPlan()
+            let src = SyncEndpoint(host: push ? nil : host, dir: pair.source.dir)
+            let dst = SyncEndpoint(host: push ? host : nil, dir: pair.destination.dir)
+            try write(src.dir + "/new", "incoming")
+            try write(src.dir + "/existing", "changed")
+            try write(dst.dir + "/existing", "old")
+            try write(dst.dir + "/unrelated", "stay")
+            let plan = try SyncPlan(from: src, to: dst, mode: .update, scope: .selection(["new", "existing"]))
+            let copy = try await plan.preview(intent: .copy)
+            XCTAssertEqual(copy.summary.conflicts, 1)
+            XCTAssertEqual(copy.rows.first { $0.path == "existing" }?.reason, "Occupied")
+            await assertStale(copy)
+            let review = try await plan.preview()
+            XCTAssertTrue(review.summary.requiresQuiet)
+            XCTAssertEqual(review.rows.map(\.action), ["Replace", "Add"])
+            _ = try await review.approve()
+            try write(dst.dir + "/new", "late")
+            await assertStale(review, approved: true)
+            XCTAssertEqual(try String(contentsOfFile: dst.dir + "/new", encoding: .utf8), "late")
+            XCTAssertEqual(try String(contentsOfFile: dst.dir + "/existing", encoding: .utf8), "old")
+            try await apply(plan.preview())
+            for name in ["new", "existing", "unrelated"] {
+                let value = try String(contentsOfFile: dst.dir + "/" + name, encoding: .utf8)
+                XCTAssertEqual(value, name == "new" ? "incoming" : name == "existing" ? "changed" : "stay")
             }
-            for path in ["/new", odd, "/edit"] {
-                XCTAssertTrue(FileManager.default.contentsEqual(atPath: source + path, andPath: target + path))
-                var s = stat()
-                XCTAssertEqual(lstat(target + path, &s), 0)
-                XCTAssertEqual(s.st_nlink, 1)
-                if path == odd { XCTAssertEqual(s.st_mode & 0o777, 0o640) }
-            }
-            let unchanged = try await store.preview(plan)
-            XCTAssertTrue(unchanged.changes.isEmpty)
-            let (point, review) = try await store.undoPreview(using: [plan.source.host ?? plan.destination.host!])
-            XCTAssertTrue(review.parallelCandidates(minimum: 1).isEmpty)
-            _ = try await transfer(review, store: store, undoing: point)
-            XCTAssertEqual(try String(contentsOfFile: target + "/edit", encoding: .utf8), "old")
-            XCTAssertEqual(try Set(FileManager.default.contentsOfDirectory(atPath: target)), ["edit", "untouched"])
+            let finished = try await plan.preview()
+            XCTAssertEqual(finished.summary.changes, 0)
         }
-    }
-
-    func testParallelExclusivePublishAndLateArrival() async throws {
-        for upload in [true, false] {
-            let (plan, store) = try await parallelFixture(upload: upload)
-            let target = plan.destination.dir + "/new"
-            let prepared = try await store.prepare(plan.preview())
-            do {
-                _ = try await prepared.runTransfer(accelerated: true, minimum: 1, willApply: { _, count in
-                    XCTAssertGreaterThan(count, 0)
-                    try Data("late".utf8).write(to: URL(fileURLWithPath: target))
-                })
-                XCTFail("Must never replace an unapproved occupant")
-            } catch { XCTAssertTrue(error is UserError) }
-            XCTAssertEqual(try String(contentsOfFile: target, encoding: .utf8), "late")
-            XCTAssertFalse(store.hasLatest)
-        }
-    }
-
-    func testParallelCancelAndStaleApprovalPreserveUndo() async throws {
-        for cancel in [true, false] {
-            let (plan, store) = try await parallelFixture()
-            let source = plan.source.dir + "/new"
-            try write(plan.source.dir + "/first", "a")
-            let first = try SyncPlan(from: plan.source, to: plan.destination, mode: .update, scope: .selection(["first"]))
-            _ = try await transfer(first.preview(), store: store)
-            let prepared = try await store.prepare(plan.preview())
-            let job = Task {
-                try await prepared.runTransfer(accelerated: true, minimum: 1, willApply: { _, _ in
-                    XCTFail("Must recheck after staging")
-                }, progress: { bytes, _ in
-                    if bytes == (3 << 20) + 19 {
-                        if cancel { withUnsafeCurrentTask { $0?.cancel() } }
-                        else { try? Data("changed".utf8).write(to: URL(fileURLWithPath: source)) }
-                    }
-                })
-            }
-            do {
-                _ = try await job.value
-                XCTFail("Should have stopped before publication")
-            } catch {
-                if cancel { XCTAssertTrue(error is CancellationError) }
-                else { XCTAssertTrue(error is UserError) }
-            }
-            XCTAssertTrue(store.hasLatest)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: plan.destination.dir + "/new"))
-        }
-    }
-
-    func testParallelSkipsCompressibleSparseMirrorAndDisabled() async throws {
-        let (plan, store) = try await parallelFixture(selected: false)
-        let path = plan.source.dir + "/new"
-        try Data(repeating: 65, count: 1 << 20).write(to: URL(fileURLWithPath: path))
-        try write(plan.source.dir + "/sparse")
-        XCTAssertEqual(truncate(plan.source.dir + "/sparse", 2 << 20), 0)
-        let mirror = try SyncPlan(from: plan.source, to: plan.destination, mode: .mirror, scope: .folder)
-        let mirrorReview = try await store.preview(mirror)
-        XCTAssertTrue(mirrorReview.parallelCandidates(minimum: 1).isEmpty)
-        let prepared = try await store.prepare(plan.preview())
-        let compression = expectation(description: "Compression decision is logged")
-        let sparse = expectation(description: "Sparse decision is logged")
-        _ = try await prepared.runTransfer(accelerated: true, minimum: 1, willApply: { _, count in
-            XCTAssertEqual(count, 0)
-        }, notice: { line in
-            if line.contains("new • All samples compress") { compression.fulfill() }
-            if line.contains("sparse • Sparse file") { sparse.fulfill() }
-        }).output()
-        await fulfillment(of: [compression, sparse], timeout: 1)
-        try await prepared.finish()
-        let (manual, other) = try await parallelFixture()
-        let ordinary = try await other.prepare(manual.preview())
-        _ = try await ordinary.runTransfer(accelerated: false, minimum: 1, willApply: { _, count in
-            XCTAssertEqual(count, 0)
-        }).output()
-        try await ordinary.finish()
-    }
-
-
-    func testParallelArchiveUsesSFTPWithoutWhisk() async throws {
-        let (plan, store) = try await parallelFixture()
-        let path = plan.source.dir + "/new"
-        var data = try Data(contentsOf: URL(fileURLWithPath: path))
-        data.resetBytes(in: 0..<65536)
-        data.resetBytes(in: (data.count - 65536)..<data.count)
-        try data.write(to: URL(fileURLWithPath: path))
-        let size = Int64(data.count)
-        let prepared = try await store.prepare(plan.preview())
-        _ = try await prepared.runTransfer(accelerated: true, minimum: 1, willApply: { _, count in
-            XCTAssertEqual(count, size)
-        }, engineChanged: { engine in XCTAssertEqual(engine, .sftp) }).output()
-        try await prepared.finish()
-        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: plan.destination.dir + "/new")), data)
-    }
-
-    func testParallelFallbackWithUnavailableSFTP() async throws {
-        let (plan, store) = try await parallelFixture()
-        let dir = try XCTUnwrap(ProcessInfo.processInfo.environment["PAIRSYNC_TEST_HOME"])
-        let sentinel = dir + "/../no-sftp"
-        try write(sentinel)
-        defer { try? FileManager.default.removeItem(atPath: sentinel) }
-        let prepared = try await store.prepare(plan.preview())
-        let fallback = expectation(description: "SFTP failure starts a fresh preflight")
-        _ = try await prepared.runTransfer(accelerated: true, minimum: 1, willApply: { _, count in
-            XCTAssertEqual(count, 0)
-        }, notice: { message in
-            if message.contains("Rechecking") { fallback.fulfill() }
-        }).output()
-        await fulfillment(of: [fallback], timeout: 2)
-        try await prepared.finish()
-        XCTAssertFalse(FileManager.default.fileExists(atPath: prepared.stageJournal.path))
-        XCTAssertTrue(store.hasLatest)
-    }
-
-    func testParallelSelectedFileRetiresInterruptedStage() async throws {
-        let (plan, store) = try await parallelFixture()
-        let prepared = try await store.prepare(plan.preview())
-        let uuid = UUID().uuidString
-        let stage = "/private/tmp/pairsync-stage-" + uuid
-        try FileManager.default.createDirectory(atPath: stage, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(atPath: stage) }
-        try write(stage + "/" + UUID().uuidString, "partial")
-        let interrupted = stage + "/.whisk-aB3456"
-        try FileManager.default.createDirectory(atPath: interrupted, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        try write(interrupted + "/root", "incomplete")
-        try write(prepared.stageJournal.path, uuid)
-        try write(plan.source.dir + "/unselected", "must never transfer")
-        _ = try await prepared.runTransfer(accelerated: true, minimum: 1, willApply: { _, count in
-            XCTAssertEqual(count, (3 << 20) + 19)
-        }).output()
-        try await prepared.finish()
-        XCTAssertFalse(FileManager.default.fileExists(atPath: stage))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: prepared.stageJournal.path))
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: plan.destination.dir), ["new"])
-    }
-
-
-    func testParallelRejectsEditedStageBeforePublication() async throws {
-        let (plan, store) = try await parallelFixture()
-        let prepared = try await store.prepare(plan.preview())
-        do {
-            _ = try await prepared.runTransfer(accelerated: true, minimum: 1, willApply: { _, count in
-                XCTAssertGreaterThan(count, 0)
-                let uuid = try String(contentsOf: prepared.stageJournal, encoding: .utf8)
-                let folder = URL(fileURLWithPath: "/private/tmp/pairsync-stage-" + uuid)
-                let item = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first)
-                let handle = try FileHandle(forWritingTo: item)
-                try handle.write(contentsOf: Data(repeating: 0, count: 512))
-                try handle.close()
-            })
-            XCTFail("An edited stage must never be published")
-        } catch { XCTAssertTrue(error is UserError) }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: plan.destination.dir + "/new"))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: prepared.stageJournal.path))
-    }
-
-
-    func testConnectFindsRsync3() async throws {
-        let host = try await connect()
-        let rsync = try XCTUnwrap(host.rsyncPath)
-        XCTAssertTrue(FileManager.default.isExecutableFile(atPath: rsync))
-        XCTAssertTrue(host.rsyncOptions(in: "/tmp").contains { $0.hasSuffix(" " + rsync) })
-        XCTAssertNotEqual(host.ssh, SSH())
     }
 
     func testQuickLookDownloadsOnlyOnePrivateFileAndRemovesIt() async throws {
-        var host = try await connect()
+        let host = try await connect()
         let root = try temporaryDirectory()
         let name = "#' odd\n[?]*.bin"
         let original = URL(fileURLWithPath: root).appendingPathComponent(name)
@@ -245,8 +60,7 @@ final class RemoteTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: original.path)
         try write(root + "/unrelated")
         try FileManager.default.createSymbolicLink(atPath: root + "/link", withDestinationPath: name)
-        for binary in [host.rsync, .system] {
-            host.rsync = binary
+        for discardExplicitly in [true, false] {
             let items = try await host.list(root)
             let endpoint = SyncEndpoint(host: host, dir: root)
             let file = try XCTUnwrap(items.first { $0.name == name })
@@ -259,7 +73,7 @@ final class RemoteTests: XCTestCase {
                 XCTAssertEqual(try Data(contentsOf: result.url), bytes)
                 XCTAssertFalse(FileManager.default.isExecutableFile(atPath: result.url.path))
                 XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [name])
-                if binary != .system {
+                if discardExplicitly {
                     result.discardTemporaryCopy()
                     XCTAssertFalse(FileManager.default.fileExists(atPath: result.url.path))
                 }
@@ -280,33 +94,49 @@ final class RemoteTests: XCTestCase {
         }
     }
 
-    func testCancelInFlightSSHPushPreservesOriginalBytes() async throws {
-        var host = try await connect()
-        let root = try temporaryDirectory()
-        let source = root + "/large"
-        try Data(repeating: 0x42, count: 2_000_000).write(to: URL(fileURLWithPath: source))
-        for binary in [host.rsync, .system] {
-            host.rsync = binary
-            let target = root + "/target-\(UUID())"
-            try createFolder(target)
-            try write(target + "/large", "previous document")
-            let args = ["-ai", "--outbuf=L", "--bwlimit=128"] + host.rsyncOptions(in: target)
-            let command = Command(rsyncTool, args + [source, host.rsyncTarget])
-            let log = TransferLog()
-            let task = Task {
-                try await command.run { lines, isError in
-                    await log.append(lines, isError: isError)
-                }
-            }
-            defer { task.cancel() }
-            try await waitFor { log.entries.contains { !$0.isError && $0.message.contains("large") } }
-            task.cancel()
-            do { _ = try await task.value; XCTFail("The push was not cancelled") }
-            catch is CancellationError {}
-            XCTAssertEqual(try String(contentsOfFile: target + "/large", encoding: .utf8), "previous document")
-            let again = try await host.list(target)
-            XCTAssertTrue(again.contains { $0.name == "large" })
+    func testRemotePreviewRejectsSameSizeReplacementAndLiteralLinks() async throws {
+        let host = try await connect()
+        let dir = try temporaryDirectory()
+        try write(dir + "/item", "old")
+        try createFolder(dir + "/folder")
+        try FileManager.default.createSymbolicLink(atPath: dir + "/alias", withDestinationPath: "folder")
+        XCTAssertEqual(mkfifo(dir + "/pipe", 0o600), 0)
+        let items = try await host.list(dir)
+        XCTAssertEqual(items.filter(\.isDirectory).map(\.name), ["folder"])
+        try FileManager.default.removeItem(atPath: dir + "/item")
+        try write(dir + "/item", "new")
+        for name in ["item", "pipe", "alias"] {
+            let item = try XCTUnwrap(items.first { $0.name == name })
+            let request = FilePreview(item: item, side: .right, endpoint: .init(host: host, dir: dir))
+            do {
+                _ = try await request.load()
+                XCTFail("Preview accepted a replaced or non-regular file: \(name)")
+            } catch { XCTAssertTrue(error is UserError) }
         }
+    }
+
+    func testCancelInFlightSSHPushPreservesOriginalBytes() async throws {
+        let host = try await connect()
+        let pair = try localPlan()
+        let source = pair.source.dir + "/large"
+        let target = pair.destination.dir + "/large"
+        try write(target, "original")
+        try Data(repeating: 0x42, count: 64 << 20).write(to: URL(fileURLWithPath: source))
+        let plan = try SyncPlan(from: pair.source, to: .init(host: host, dir: pair.destination.dir),
+                                mode: .update, scope: .folder)
+        let review = try await plan.preview()
+        let id = try await review.approve()
+        let storage = try privateStore()
+        let task = Task { try await review.job.execute(review.request, recovery: storage) }
+        defer { task.cancel() }
+        try await waitFor { FileManager.default.fileExists(atPath: storage + "/.whisk-preparing-" + id) }
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Cancelled transfer completed")
+        } catch is CancellationError {}
+        XCTAssertEqual(try String(contentsOfFile: target, encoding: .utf8), "original")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: pair.destination.dir), ["large"])
     }
 
     func testPaneConnectNavigateAndDisconnect() async throws {
@@ -400,17 +230,13 @@ final class RemoteTests: XCTestCase {
         for i in 0..<2000 { try Data().write(to: URL(fileURLWithPath: "\(dir)/file-with-a-longish-name-\(i).txt")) }
         let items = try await host.list(dir)
         XCTAssertEqual(items.count, 2000)
-        var fallback = host
-        fallback.supportsBatchMetadata = false
-        let standard = try await fallback.list(dir)
-        XCTAssertEqual(standard, items)
+        let again = try await host.list(dir)
+        XCTAssertEqual(again, items)
+        XCTAssertTrue(items.allSatisfy { $0.remoteVersion != nil })
     }
 
-    func testBatchMetadataMatchesStatAndProtectsReviewedItems() async throws {
+    func testRemoteListingDetectsAnEditWithRestoredModificationTime() async throws {
         let host = try await connect()
-        XCTAssertTrue(host.supportsBatchMetadata)
-        var fallback = host
-        fallback.supportsBatchMetadata = false
         let root = try temporaryDirectory()
         let dir = root + "/source"
         try createFolder(dir)
@@ -419,14 +245,14 @@ final class RemoteTests: XCTestCase {
         for name in names { try write(dir + "/" + name, "before") }
         try FileManager.default.createSymbolicLink(atPath: dir + "/broken", withDestinationPath: "missing")
         let paths = [".", "broken"] + names.reversed() + ["name0"]
-        let legacy = try await fallback.versions(paths, in: dir, includeFolderAccess: true)
-        let batch = try await host.versions(paths, in: dir, includeFolderAccess: true)
-        XCTAssertEqual(batch, legacy, "Undo receipts must survive the switch to batched reads")
+        let stamps = try await host.versions(paths, in: dir).components(separatedBy: "\n")
+        XCTAssertEqual(stamps.count, paths.count)
+        XCTAssertEqual(stamps.last, stamps[paths.firstIndex(of: "name0")!])
         do {
             _ = try await host.versions(paths + ["missing"], in: dir)
             XCTFail("A partial metadata read was accepted")
         } catch { XCTAssertTrue(error is UserError) }
-        let before = try await fallback.list(dir)
+        let before = try await host.list(dir)
         let after = try await host.list(dir)
         XCTAssertEqual(after, before)
         let plan = try SyncPlan(from: .init(host: host, dir: dir), to: .init(dir: root + "/target"),
@@ -443,10 +269,19 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(prior.id, changed.id)
         XCTAssertEqual(prior.size, changed.size)
         XCTAssertEqual(prior.modifiedNanos, changed.modifiedNanos)
+        let listed = try XCTUnwrap(before.first { $0.name == "name39" })
+        let refreshed = try await host.list(dir)
+        let edited = try XCTUnwrap(refreshed.first { $0.name == listed.name })
+        XCTAssertEqual(listed.modified, edited.modified)
+        XCTAssertNotEqual(listed.remoteVersion, edited.remoteVersion)
+        do {
+            _ = try await FilePreview(item: listed, side: .left, endpoint: plan.source).load()
+            XCTFail("Restoring mtime cannot authorize a changed preview")
+        } catch { XCTAssertTrue(error is UserError) }
         await assertStale(preview)
     }
 
-    func testTransientLockReportsItsChangedDirectoryBeforeWriting() async throws {
+    func testTransientLockCannotExpandScopeAndChangedDirectoryBlocksWrites() async throws {
         let host = try await connect()
         for upload in [true, false] {
             let base = try temporaryDirectory()
@@ -463,35 +298,24 @@ final class RemoteTests: XCTestCase {
             let lock = source + "/Code/.git/index.lock"
             try write(lock, "temporary")
             try FileManager.default.removeItem(atPath: lock)
-            do {
-                _ = try await preview.verifiedCommand()
-                XCTFail("A changed directory must invalidate the plan")
-            } catch {
-                let message = "Source item changed: Code/.git (\(plan.source.machine))"
-                XCTAssertTrue(error.localizedDescription.contains(message), error.localizedDescription)
-            }
+            try write(lock, "late")
+            let original = source + "/Code/.git"
+            try FileManager.default.moveItem(atPath: original, toPath: source + "/moved")
+            try createFolder(original)
+            try write(original + "/index", "changed")
+            await assertStale(preview)
             XCTAssertFalse(FileManager.default.fileExists(atPath: target + "/Code"))
+            try FileManager.default.removeItem(atPath: original)
+            try FileManager.default.moveItem(atPath: source + "/moved", toPath: original)
+            try FileManager.default.removeItem(atPath: lock)
+            let fresh = try await plan.preview()
+            try write(lock, "temporary")
+            try FileManager.default.removeItem(atPath: lock)
+            try write(original + "/late", "unreviewed")
+            try await apply(fresh)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target + "/Code/.git"), ["index"])
+            XCTAssertEqual(try String(contentsOfFile: target + "/Code/.git/index", encoding: .utf8), "unchanged")
         }
-    }
-
-    func testRemoteUndoAcrossMetadataReaders() async throws {
-        let host = try await connect()
-        var legacy = host
-        legacy.supportsBatchMetadata = false
-        let root = try temporaryDirectory()
-        let source = root + "/source", target = root + "/target"
-        try createFolder(source)
-        try createFolder(target)
-        for i in 0..<36 { try write(source + "/file\(i)", "incoming") }
-        try write(target + "/file1", "old")
-        let store = RecoveryStore(root: URL(fileURLWithPath: root + "/history"))
-        let plan = try SyncPlan(from: .init(dir: source), to: .init(host: legacy, dir: target),
-                                mode: .update, scope: .folder)
-        _ = try await transfer(plan.preview(), store: store)
-        let (record, review) = try await store.undoPreview(using: [host])
-        _ = try await transfer(review, store: store, undoing: record)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target), ["file1"])
-        XCTAssertEqual(try String(contentsOfFile: target + "/file1", encoding: .utf8), "old")
     }
 
     func testListsAndDeletesOddNames() async throws {
@@ -504,7 +328,8 @@ final class RemoteTests: XCTestCase {
 
         let items = try await host.list(dir)
         XCTAssertEqual(Set(items.map(\.name)), Set(names + ["sub dir", "link"]))
-        XCTAssertEqual(Set(items.filter(\.isDirectory).map(\.name)), ["sub dir", "link"])
+        XCTAssertEqual(Set(items.filter(\.isDirectory).map(\.name)), ["sub dir"])
+        XCTAssertNil(try XCTUnwrap(items.first { $0.name == "link" }).remoteVersion)
         XCTAssertEqual(items.first { $0.name == "café" }?.path, dir + "/café")
 
         for name in ["it's", "new\nline", "$HOME", "sub dir"] {
@@ -540,37 +365,34 @@ final class RemoteTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root + "/back"), ["star*"])
     }
 
-    func testLiteralRemoteFolderPathsWithBothRsyncServers() async throws {
-        var host = try await connect()
+    func testLiteralRemoteFolderPaths() async throws {
+        let host = try await connect()
         let root = try temporaryDirectory()
         try createFolder(root + "/src")
         try write(root + "/src/new", "contents")
-        for binary in [host.rsync, .system] {
-            host.rsync = binary
-            let paths = ["x[1]", "star*", "what?", "back\\slash", "apostrophe's  dir", "$data", "café",
-                         "line\nbreak", " ends\\", "tab\tname", "a'b\\[*]?"]
-            for name in paths {
-                let base = root + "/test-\(UUID())"
-                let dir = base + "/" + name
-                try createFolder(dir)
-                try createFolder(base + "/x1")
-                try createFolder(base + "/starfish")
-                try createFolder(base + "/whats")
-                try createFolder(base + "/linebreak")
-                try write(base + "/x1/keep")
-                try write(base + "/starfish/keep")
-                try write(base + "/whats/keep")
-                try write(base + "/linebreak/keep")
-                let source = SyncEndpoint(dir: root + "/src")
-                let peer = SyncEndpoint(host: host, dir: dir)
-                let listed = try await host.list(dir)
-                XCTAssertTrue(listed.isEmpty, name)
-                let push = try SyncPlan(from: source, to: peer, mode: .mirror, scope: .folder)
-                try await apply(push.preview())
-                XCTAssertEqual(try String(contentsOfFile: dir + "/new", encoding: .utf8), "contents")
-                for sibling in ["x1", "starfish", "whats", "linebreak"] {
-                    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: base + "/" + sibling), ["keep"])
-                }
+        let paths = ["x[1]", "star*", "what?", "back\\slash", "apostrophe's  dir", "$data", "café",
+                     "line\nbreak", " ends\\", "tab\tname", "a'b\\[*]?"]
+        for name in paths {
+            let base = root + "/test-\(UUID())"
+            let dir = base + "/" + name
+            try createFolder(dir)
+            try createFolder(base + "/x1")
+            try createFolder(base + "/starfish")
+            try createFolder(base + "/whats")
+            try createFolder(base + "/linebreak")
+            try write(base + "/x1/keep")
+            try write(base + "/starfish/keep")
+            try write(base + "/whats/keep")
+            try write(base + "/linebreak/keep")
+            let source = SyncEndpoint(dir: root + "/src")
+            let peer = SyncEndpoint(host: host, dir: dir)
+            let listed = try await host.list(dir)
+            XCTAssertTrue(listed.isEmpty, name)
+            let push = try SyncPlan(from: source, to: peer, mode: .mirror, scope: .folder)
+            try await apply(push.preview())
+            XCTAssertEqual(try String(contentsOfFile: dir + "/new", encoding: .utf8), "contents")
+            for sibling in ["x1", "starfish", "whats", "linebreak"] {
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: base + "/" + sibling), ["keep"])
             }
         }
     }
@@ -612,7 +434,7 @@ final class RemoteTests: XCTestCase {
         }
     }
 
-    func testRemoteFolderSwapAfterVerificationCannotRedirectRsync() async throws {
+    func testRemoteFolderSwapAfterApprovalCannotRedirectPublication() async throws {
         let host = try await connect()
         let root = try temporaryDirectory()
         let source = SyncEndpoint(dir: root + "/source")
@@ -622,13 +444,12 @@ final class RemoteTests: XCTestCase {
         try write(source.dir + "/file", "new")
         try write(remote.dir + "/old")
         let plan = try SyncPlan(from: source, to: remote, mode: .mirror, scope: .folder)
-        let command = try await plan.preview().verifiedCommand()
+        let review = try await plan.preview()
+        _ = try await review.approve()
         try FileManager.default.moveItem(atPath: remote.dir, toPath: root + "/original")
         try createFolder(remote.dir)
         try write(remote.dir + "/important", "keep")
-        let result = try await command.run()
-        XCTAssertNotEqual(result.status, 0)
-        XCTAssertTrue(result.err.contains("Remote folder changed"), result.err)
+        await assertStale(review, approved: true)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: remote.dir), ["important"])
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root + "/original"), ["old"])
     }
@@ -697,11 +518,15 @@ final class RemoteTests: XCTestCase {
             let source = SyncEndpoint(host: upload ? nil : host, dir: src)
             let plan = try SyncPlan(from: source, to: target, mode: .update, scope: .folder)
             let preview = try await plan.preview()
-            XCTAssertEqual(preview.skippedItems, [.init(path: "endpoint", kind: .socket), .init(path: "pipe", kind: .pipe)])
-            XCTAssertEqual(preview.changes.filter { $0.name != "." }.map(\.name), ["broken"])
+            XCTAssertEqual(preview.summary.skipped, 2)
+            XCTAssertEqual(preview.changes.map(\.path), ["broken"])
+            let receipt = try await apply(preview)
+            XCTAssertEqual(receipt.skipped, [.init(path: "endpoint", kind: .socket), .init(path: "pipe", kind: .pipe)])
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: dst + "/broken"), "/missing")
             let devices = try SyncPlan(from: .init(host: source.host, dir: "/dev"), to: target, mode: .update, scope: .selection(["null"]))
             let check = try await devices.preview()
-            XCTAssertEqual(check.skippedItems, [.init(path: "null", kind: .character)])
+            XCTAssertEqual(check.summary.skipped, 1)
+            XCTAssertEqual(check.rows.first?.reason, "Special")
             XCTAssertTrue(check.changes.isEmpty)
         }
     }
@@ -727,7 +552,7 @@ final class RemoteTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: root + "/back/sub dir/café's.txt"))
     }
 
-    func testKeepExtrasUsesReviewedStampsAcrossSSHAndPreservesRequiredReplacement() async throws {
+    func testKeepExtrasAcrossSSHStillBlocksTypeConflicts() async throws {
         let host = try await connect()
         for push in [true, false] {
             let root = try temporaryDirectory()
@@ -740,72 +565,66 @@ final class RemoteTests: XCTestCase {
             let destination = SyncEndpoint(host: push ? host : nil, dir: root + "/dst")
             let plan = try SyncPlan(from: source, to: destination, mode: .mirror, scope: .selection(["photos"]))
             let full = try await plan.preview()
-            let kept = try await full.keepingExtras()
-            XCTAssertEqual(full.deletions, 41)
-            XCTAssertEqual(kept.paths.removed, ["photos/conflict/old"])
-            XCTAssertEqual(kept.replacements, 1)
-            try await apply(kept)
-            XCTAssertEqual(try String(contentsOfFile: destination.dir + "/photos/conflict", encoding: .utf8), "incoming")
+            let kept = try await SyncPlan(from: source, to: destination, mode: .update, scope: plan.scope).preview()
+            XCTAssertEqual(full.summary.conflicts, 1)
+            XCTAssertEqual(full.deletions, 40)
+            XCTAssertEqual(kept.deletions, 0)
+            XCTAssertEqual(kept.summary.conflicts, 1)
+            await assertStale(kept)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: destination.dir + "/photos/conflict/old"))
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.dir + "/photos").count, 41)
         }
     }
 
-    func testRemoteMirrorOnlyAppliesReviewedNamesWithBothServers() async throws {
-        var host = try await connect()
-        for binary in [host.rsync, .system] {
-            host.rsync = binary
-            for push in [true, false] {
-                let root = try temporaryDirectory()
-                try createFolder(root + "/src/photos/trip")
-                try createFolder(root + "/dst/photos/trip")
-                try write(root + "/src/photos/trip/new*", "approved")
-                try write(root + "/dst/photos/trip/old?")
-                let source = SyncEndpoint(host: push ? nil : host, dir: root + "/src")
-                let destination = SyncEndpoint(host: push ? host : nil, dir: root + "/dst")
-                let plan = try SyncPlan(from: source, to: destination, mode: .mirror, scope: .selection(["photos"]))
-                let preview = try await plan.preview()
-                XCTAssertEqual(preview.deletions, 1)
-                let command = try await preview.verifiedCommand()
-                try write(root + "/src/photos/trip/newer")
-                try write(root + "/dst/photos/trip/old2", "keep")
-                try write(root + "/dst/photos/.hidden", "keep")
-                _ = try await command.run().output()
-                let target = destination.dir + "/photos"
-                XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: target + "/trip")), ["new*", "old2"])
-                XCTAssertEqual(try String(contentsOfFile: target + "/trip/new*", encoding: .utf8), "approved")
-                XCTAssertEqual(try String(contentsOfFile: target + "/trip/old2", encoding: .utf8), "keep")
-                XCTAssertEqual(try String(contentsOfFile: target + "/.hidden", encoding: .utf8), "keep")
-            }
+    func testRemoteMirrorOnlyAppliesReviewedNames() async throws {
+        let host = try await connect()
+        for push in [true, false] {
+            let root = try temporaryDirectory()
+            try createFolder(root + "/src/photos/trip")
+            try createFolder(root + "/dst/photos/trip")
+            try write(root + "/src/photos/trip/new*", "approved")
+            try write(root + "/dst/photos/trip/old?")
+            let source = SyncEndpoint(host: push ? nil : host, dir: root + "/src")
+            let destination = SyncEndpoint(host: push ? host : nil, dir: root + "/dst")
+            let plan = try SyncPlan(from: source, to: destination, mode: .mirror, scope: .selection(["photos"]))
+            let preview = try await plan.preview()
+            XCTAssertEqual(preview.deletions, 1)
+            _ = try await preview.approve()
+            try write(root + "/src/photos/trip/newer")
+            try write(root + "/dst/photos/trip/old2", "keep")
+            try write(root + "/dst/photos/.hidden", "keep")
+            await assertStale(preview, approved: true)
+            let target = destination.dir + "/photos"
+            XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: target + "/trip")), ["old?", "old2"])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: target + "/trip/new*"))
+            XCTAssertEqual(try String(contentsOfFile: target + "/trip/old2", encoding: .utf8), "keep")
+            XCTAssertEqual(try String(contentsOfFile: target + "/.hidden", encoding: .utf8), "keep")
         }
     }
 
-    func testSelectedMirrorScopesAndReplacementsWithBothServers() async throws {
-        var host = try await connect()
-        for binary in [host.rsync, .system] {
-            host.rsync = binary
-            for push in [true, false] {
-                let root = try temporaryDirectory()
-                try createFolder(root + "/src/dir")
-                try createFolder(root + "/dst/dir")
-                try createFolder(root + "/dst/conflict")
-                let names = ["#x", ";x", "dir", "conflict", " leading", "line\nbreak", "-x", "file*"]
-                for name in names where name != "dir" { try write(root + "/src/" + name, name) }
-                try write(root + "/src/file-sibling")
-                try write(root + "/src/dir/new")
-                try write(root + "/dst/dir/.hidden")
-                try write(root + "/dst/other")
-                try write(root + "/dst/conflict/old")
-                let source = SyncEndpoint(host: push ? nil : host, dir: root + "/src")
-                let destination = SyncEndpoint(host: push ? host : nil, dir: root + "/dst")
-                let plan = try SyncPlan(from: source, to: destination, mode: .mirror, scope: .selection(names))
-                let preview = try await plan.preview()
-                XCTAssertEqual(preview.replacements, 1)
-                XCTAssertEqual(preview.deletions, 2)
-                try await apply(preview)
-                XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: destination.dir)), Set(names + ["other"]))
-                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.dir + "/dir"), ["new"])
-                XCTAssertEqual(try String(contentsOfFile: destination.dir + "/conflict", encoding: .utf8), "conflict")
-            }
+    func testSelectedMirrorScopesAndReplacements() async throws {
+        let host = try await connect()
+        for push in [true, false] {
+            let root = try temporaryDirectory()
+            try createFolder(root + "/src/dir")
+            try createFolder(root + "/dst/dir")
+            try write(root + "/dst/conflict", "previous entry")
+            let names = ["#x", ";x", "dir", "conflict", " leading", "line\nbreak", "-x", "file*"]
+            for name in names where name != "dir" { try write(root + "/src/" + name, name) }
+            try write(root + "/src/file-sibling")
+            try write(root + "/src/dir/new")
+            try write(root + "/dst/dir/.hidden")
+            try write(root + "/dst/other")
+            let source = SyncEndpoint(host: push ? nil : host, dir: root + "/src")
+            let destination = SyncEndpoint(host: push ? host : nil, dir: root + "/dst")
+            let plan = try SyncPlan(from: source, to: destination, mode: .mirror, scope: .selection(names))
+            let preview = try await plan.preview()
+            XCTAssertEqual(preview.summary.counts["Replace"], 1)
+            XCTAssertEqual(preview.deletions, 1)
+            try await apply(preview)
+            XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: destination.dir)), Set(names + ["other"]))
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.dir + "/dir"), ["new"])
+            XCTAssertEqual(try String(contentsOfFile: destination.dir + "/conflict", encoding: .utf8), "conflict")
         }
     }
 }

@@ -9,7 +9,7 @@
 
 ## Development checks
 
-Use a logged-in Apple silicon Mac with the macOS 27 SDK, Swift 6, and rsync 3. The Swift tests can run without Whisk. Packaging needs the [matching Whisk source](README.md#build-from-source) and Rust. Keep the build script, Swift protocol check, and Whisk CLI in agreement.
+Use a logged-in Apple silicon Mac with the macOS 27 SDK, Swift 6, Rust, Cargo, CMake, and the [matching Whisk source](README.md#build-from-source). Run `bash Scripts/build-whisk.sh` before direct SwiftPM checks. The loopback and packaging scripts build the library and helper together. Derive the expected private protocol from the linked library.
 
 Run `./Scripts/test-remote.sh -c release -Xswiftc -warnings-as-errors` for transfer changes. On shared build Macs, serialize heavy work through Ripsaw, e.g. `~/.local/bin/ripsaw run -j pairsync:check --max-job 1 -t 20m -- ./Scripts/test-remote.sh -c release -Xswiftc -warnings-as-errors`. Use only disposable fixtures and isolated recovery stores. Physical peer and foreground checks need a trusted test Mac or a quiet desktop respectively. See [test instructions](HANDOFF.md#run-the-checks).
 
@@ -17,7 +17,7 @@ Run `./Scripts/test-remote.sh -c release -Xswiftc -warnings-as-errors` for trans
 
 - Keep direction separate from the action. An empty selection always requires whole-folder confirmation. Copy authorizes additions only. Keep extras by default and require review for deletions and type replacements.
 - Preserve symlink text, including dangling links. Skip and report source FIFOs, Unix sockets, character devices, and block devices. Protect the corresponding destination paths and their children.
-- Keep the approved scope, identity checks, private staging, recovery lock, staging and metadata checks, and Undo receipt intact across engines. Require checksum verification for recovery copies and Undo. Keep the optional post-transfer reread independent of checksum comparison during planning. Never authorize a deletion from a cached comparison. Stop on ambiguity. Never retry a write on another route after publication starts.
+- Keep the approved scope, identity checks, private staging, recovery lock, staging and metadata checks, and receiver receipt intact. Preserve existing recovery archives and private slots. Require fresh inspection and explicit confirmation to acknowledge an interruption. Keep the optional post-transfer reread independent of checksum comparison during planning. Never authorize a deletion from a cached comparison. Stop on ambiguity. Never retry a write on another route after publication starts.
 
 ## Keyboard focus
 

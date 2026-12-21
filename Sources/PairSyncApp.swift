@@ -81,9 +81,20 @@ struct PairSyncCommands: Commands {
             sync(.leftToRight)
             sync(.rightToLeft)
             Divider()
-            Button("Undo Last Sync…") { workspace.undoLastSync() }
-                .keyboardShortcut("z", modifiers: [.command, .option])
-                .disabled(workspace.locked || !workspace.hasUndo)
+            Button("Inspect Last Job") { workspace.inspectLastJob() }
+                .disabled(workspace.locked)
+            Button("Inspect Job by ID…") { workspace.requestInspection() }
+                .disabled(workspace.locked || !workspace.destination.isReady)
+            if !workspace.outstandingJobs.isEmpty {
+                Menu("Inspect Unresolved Job") {
+                    ForEach(workspace.outstandingJobs) { record in
+                        Button("\(record.host ?? "This Mac"):\(record.destination.displayPath) · \(record.id)") {
+                            workspace.inspectJob(record)
+                        }
+                    }
+                }
+                .disabled(workspace.locked)
+            }
             Button("Show Recovery Files") { workspace.showRecoveryFiles() }
                 .disabled(workspace.locked)
         }

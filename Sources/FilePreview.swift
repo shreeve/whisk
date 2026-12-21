@@ -7,7 +7,6 @@ struct FilePreview: Identifiable, Sendable {
     let item: FileItem
     let side: Side
     let endpoint: SyncEndpoint
-    var sparseFiles = true
 
     var needsConsent: Bool { endpoint.host != nil && item.size > 25_000_000 }
 
@@ -27,9 +26,9 @@ struct FilePreview: Identifiable, Sendable {
         guard !needsConsent || allowLargeDownload else {
             throw UserError("Confirm the download before previewing this file.")
         }
-        try requireRsync()
-        let folder = try await host.identity(in: endpoint.dir)
-        let version = try await host.versions([item.name], in: endpoint.dir)
+        guard let version = item.remoteVersion else {
+            throw UserError("Quick Look needs a regular file. Refresh the folder and try again.")
+        }
         let temp = FileManager.default.temporaryDirectory
         if let free = try temp.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
             .volumeAvailableCapacityForImportantUsage, item.size > free {
@@ -39,21 +38,20 @@ struct FilePreview: Identifiable, Sendable {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         let file = PreviewFile(url: dir.appendingPathComponent(item.name, isDirectory: false), temporaryFolder: dir)
-        // No recursion, links, executable bits or remote path interpolation.
-        // Cap the receiver too, in case a small file grew since listing.
-        var options = ["--from0", "--files-from=-", "--no-relative", "--no-dirs",
-                       "--max-size=\(item.size)", "--chmod=Fu=r,Fgo="]
-        if sparseFiles { options.append("-S") }
-        let arguments = options + host.rsyncOptions(in: endpoint.dir, matching: folder)
-            + [host.rsyncTarget, dir.path.withSlash]
-        let command = Command(rsyncTool, arguments, input: ["./" + item.name].nulDelimited)
-        _ = try await command.run().sshOutput(for: host.name)
-        guard Self.regularFile(file.url), try FileVersion(file.url.path).size == item.size,
-              try await host.versions([item.name], in: endpoint.dir) == version else {
-            throw UserError("The file changed or isn’t a regular file. Refresh the folder and try again.")
+        do {
+            try await host.preview(item, version: version, in: endpoint.dir, output: dir.path,
+                                   allowLarge: allowLargeDownload)
+            var info = stat()
+            guard lstat(file.url.path, &info) == 0, info.st_mode == S_IFREG | 0o400,
+                  info.st_nlink == 1, info.st_size == item.size else {
+                throw UserError("The preview file changed. Refresh the folder and try again.")
+            }
+            try Task.checkCancellation()
+            return file
+        } catch {
+            file.discardTemporaryCopy()
+            throw error
         }
-        try Task.checkCancellation()
-        return file
     }
 
     private static func regularFile(_ url: URL) -> Bool {

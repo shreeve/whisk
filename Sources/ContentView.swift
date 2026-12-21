@@ -2,7 +2,7 @@ import Accessibility
 import SwiftUI
 
 enum WorkspaceFocus: Hashable {
-    case files(Side), address(Side), action, undo, settings
+    case files(Side), address(Side), action, settings
 }
 
 typealias WorkspaceFocusBinding = FocusState<WorkspaceFocus?>.Binding
@@ -20,6 +20,7 @@ struct ContentView: View {
     @FocusState private var focus: WorkspaceFocus?
     @State private var returnFocus: WorkspaceFocus?
     @State private var checkAfterSettings = false
+    private var reviewID: UUID? { workspace.review?.id }
 
     @ViewBuilder private var mainWindow: some View {
         VStack(spacing: 0) {
@@ -35,7 +36,7 @@ struct ContentView: View {
             if workspace.isWorking {
                 TransferBar()
             } else if let result = workspace.transferResult {
-                TransferResultBar(result: result, focus: $focus)
+                TransferResultBar(result: result)
             }
             statusBar
             if workspace.log.isVisible {
@@ -68,20 +69,24 @@ struct ContentView: View {
         .onChange(of: workspace.filePreview?.id) {
             if let preview = workspace.filePreview { returnFocus = .files(preview.side) }
         }
-        .onChange(of: workspace.review?.id) {
-            if let review = workspace.review {
-                returnFocus = review.undo == nil ? .action : .undo
-            }
+        .onChange(of: reviewID) {
+            if reviewID != nil { returnFocus = .action }
+        }
+        .onChange(of: workspace.interruption?.id) {
+            if workspace.interruption != nil { returnFocus = focus ?? .action }
+        }
+        .onChange(of: workspace.inspectionPrompt?.id) {
+            if workspace.inspectionPrompt != nil { returnFocus = focus ?? .action }
         }
         .onChange(of: workspace.deletion?.id) {
             if let deletion = workspace.deletion { returnFocus = .files(deletion.side) }
         }
         .onChange(of: workspace.activity) {
-            if !workspace.isWorking && workspace.review == nil { returnFocus = nil }
+            if !workspace.isWorking && reviewID == nil && workspace.interruption == nil { returnFocus = nil }
             // Announce milestones once, never a stream of filenames.
             switch workspace.activity {
             case .idle where !workspace.locked: announce(workspace.status)
-            case .transferring, .restoring, .stopping: announce(workspace.activity.rawValue)
+            case .transferring, .stopping: announce(workspace.activity.rawValue)
             default: break
             }
         }
@@ -122,7 +127,15 @@ struct ContentView: View {
             }
             .sheet(item: Binding(get: { workspace.review }, set: { _ in workspace.dismissReview() }),
                    onDismiss: restoreFocus) { review in
-                PreviewSheet(review: review)
+                WhiskReviewSheet(review: review)
+            }
+            .sheet(item: Binding(get: { workspace.inspectionPrompt }, set: { _ in workspace.dismissInspection() }),
+                   onDismiss: restoreFocus) { prompt in
+                InspectionSheet(prompt: prompt)
+            }
+            .sheet(item: Binding(get: { workspace.interruption }, set: { _ in workspace.dismissInterruption() }),
+                   onDismiss: restoreFocus) { review in
+                InterruptionSheet(review: review)
             }
             .sheet(item: Binding(get: { workspace.deletion }, set: { _ in workspace.dismissDeletion() }),
                    onDismiss: restoreFocus) { deletion in
@@ -137,7 +150,7 @@ struct ContentView: View {
 
     private func restoreFocus() {
         // The folder prompt can lead directly to a review on the same button.
-        guard !workspace.isWorking, workspace.review == nil else { return }
+        guard !workspace.isWorking, reviewID == nil else { return }
         if !workspace.locked { focus = returnFocus }
         returnFocus = nil
     }
@@ -194,14 +207,8 @@ struct ContentView: View {
                 }
                 Spacer()
             }
-            if workspace.hasUndo && !workspace.isWorking && workspace.transferResult == nil {
-                Button { workspace.undoLastSync() } label: {
-                    Label("Undo Last Sync…", systemImage: "arrow.uturn.backward")
-                }
-                .disabled(workspace.locked)
-                .accessibilityIdentifier("undo")
-                .focused($focus, equals: .undo)
-                .help("Preview the changes needed to undo the last sync")
+            if !workspace.isWorking {
+                SyncOptions().disabled(workspace.locked)
             }
             Button { workspace.log.isVisible.toggle() } label: {
                 Label(workspace.log.isVisible ? "Hide Log" : "Show Log", systemImage: "sidebar.right")

@@ -86,14 +86,24 @@ final class ViewTests: XCTestCase {
         }
     }
 
-    func testOnlyMirroringCanDeleteExtras() {
-        XCTAssertTrue(SyncMode.mirror.rsyncFlags.contains("--delete"))
-        XCTAssertFalse(SyncMode.update.rsyncFlags.contains("--delete"))
+    func testOnlyMirroringCanDeleteExtras() async throws {
+        let plan = try localPlan()
+        try write(plan.destination.dir + "/extra")
+        for mode in SyncMode.allCases {
+            let request = try SyncPlan(from: plan.source, to: plan.destination, mode: mode, scope: .folder)
+            let preview = try await request.preview()
+            XCTAssertEqual(preview.summary.deletions, mode == .mirror ? 1 : 0)
+            XCTAssertEqual(preview.rows.map(\.action), [mode == .mirror ? "Delete" : "Keep"])
+        }
     }
 
     private func clickToolbar(_ window: NSWindow, size: BrowserSize, offset: CGFloat = 0, quick: Bool = false) async throws {
         let bounds = try XCTUnwrap(window.contentView).bounds
         let center = NSPoint(x: bounds.midX + offset, y: bounds.height - size.points(54, 62, 72) / 2)
+        try await click(window, at: center, quick: quick)
+    }
+
+    private func click(_ window: NSWindow, at center: NSPoint, quick: Bool = false) async throws {
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             let click = try XCTUnwrap(NSEvent.mouseEvent(
                 with: type, location: center, modifierFlags: quick ? .option : [],
@@ -246,7 +256,7 @@ final class ViewTests: XCTestCase {
                     let prompt = try XCTUnwrap(ws.folderPrompt)
                     XCTAssertEqual(prompt.intent, quick ? .syncNow : .preview)
                     XCTAssertEqual(prompt.plan.direction, direction)
-                    XCTAssertEqual(prompt.plan.mode, quick ? .update : .mirror)
+                    XCTAssertEqual(prompt.plan.mode, .update)
                     XCTAssertNil(ws.review)
                     XCTAssertFalse(ws.isWorking)
                     ws.dismissFolderPrompt()
@@ -256,16 +266,21 @@ final class ViewTests: XCTestCase {
     }
 
     func testReviewCountsAndFilterLeaveApprovedScopeIntact() async throws {
-        try requireTools()
         let ws = try await fixtures()
         defer { ws.stop() }
-        ws.left.selectAll()
+        try FileManager.default.removeItem(atPath: ws.right.path + "/report")
+        try write(ws.right.path + "/report", "previous")
+        try write(ws.right.path + "/old")
+        ws.right.refresh()
+        try await waitFor { ws.canPreview }
+        ws.deleteExtras = true
         ws.preview()
+        ws.confirmFolder(try XCTUnwrap(ws.folderPrompt))
         try await waitFor { !ws.isWorking }
         let review = try XCTUnwrap(ws.review, ws.error ?? "")
-        XCTAssertEqual(review.extras, 0, "Replacement children must not become optional extras")
-        let content = PreviewSheet(review: review).environment(ws)
-        try await withView(content, size: NSSize(width: 730, height: 594)) { view in
+        XCTAssertEqual(review.summary.deletions, 1)
+        let content = WhiskReviewSheet(review: review).environment(ws)
+        try await withView(content, size: NSSize(width: 840, height: 680)) { view in
             let picker = try XCTUnwrap(view.firstControl(NSSegmentedControl.self))
             let table = try XCTUnwrap(view.firstControl(NSTableView.self))
             XCTAssertNotNil(view.firstControl(NSTextField.self))
@@ -275,14 +290,91 @@ final class ViewTests: XCTestCase {
             picker.selectedSegment = 1
             XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
             try await waitFor { table.numberOfRows == 1 }
-            XCTAssertEqual(ws.review?.preview, review.preview)
-            XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/report/old"))
+            XCTAssertEqual(ws.review?.id, review.id)
+            XCTAssertEqual(ws.review?.summary.changes, 3)
+            XCTAssertEqual(ws.review?.summary.deletions, 1)
+            XCTAssertFalse(review.permits(WhiskConsent(quiescent: true)))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/old"))
         }
         ws.dismissReview()
     }
 
+    func testInterruptionSheetRequiresSeparateConfirmation() async throws {
+        let ws = try await fixtures()
+        defer { ws.stop() }
+        ws.left.toggle(try XCTUnwrap(ws.left.items.first { $0.name == "notes" }))
+        ws.copySelection(skippingConfirmation: true)
+        try await waitFor { !ws.isWorking && ws.right.isReady }
+        let fm = FileManager.default
+        let root = ws.recovery.root.path
+        let complete = try XCTUnwrap(fm.contentsOfDirectory(atPath: root).first { $0.hasPrefix(".whisk-complete-") })
+        let pending = root + "/.whisk-transaction"
+        try fm.moveItem(atPath: root + "/" + complete, toPath: pending)
+        ws.inspectLastJob()
+        try await waitFor { !ws.isWorking }
+        let review = try XCTUnwrap(ws.interruption, ws.error ?? ws.status)
+        XCTAssertTrue(review.canAcknowledge)
+        let sheet = InterruptionSheet(review: review).environment(ws).frame(height: 510, alignment: .bottom)
+        try await withView(sheet, size: NSSize(width: 600, height: 510)) { view in
+            let window = try XCTUnwrap(view.window)
+            window.alphaValue = 0
+            window.ignoresMouseEvents = true
+            window.orderBack(nil)
+            defer { window.orderOut(nil) }
+            try await Task.sleep(for: .milliseconds(100))
+            let button = NSPoint(x: 484, y: 37)
+            try await click(window, at: button)
+            XCTAssertEqual(ws.interruption?.id, review.id)
+            try await click(window, at: NSPoint(x: 34, y: 109))
+            XCTAssertTrue(fm.fileExists(atPath: pending))
+            try await click(window, at: button)
+            try await waitFor { !ws.isWorking && ws.interruption == nil }
+        }
+        XCTAssertNil(ws.error)
+        XCTAssertFalse(fm.fileExists(atPath: pending))
+        XCTAssertTrue(fm.fileExists(atPath: root + "/.whisk-interrupted-" + review.record.id))
+        XCTAssertNil(ws.transferResult)
+    }
+
+    func testInspectByIDRequiresValidInputAndOpensASeparateReview() async throws {
+        let ws = try await fixtures()
+        defer { ws.stop() }
+        ws.left.toggle(try XCTUnwrap(ws.left.items.first { $0.name == "notes" }))
+        ws.copySelection(skippingConfirmation: true)
+        try await waitFor { !ws.isWorking && ws.right.isReady }
+        let root = ws.recovery.root.path, fm = FileManager.default
+        let complete = try XCTUnwrap(fm.contentsOfDirectory(atPath: root).first { $0.hasPrefix(".whisk-complete-") })
+        let id = String(complete.suffix(32))
+        let pending = root + "/.whisk-transaction"
+        try fm.moveItem(atPath: root + "/" + complete, toPath: pending)
+        ws.requestInspection()
+        let prompt = try XCTUnwrap(ws.inspectionPrompt)
+        let sheet = InspectionSheet(prompt: prompt).environment(ws).frame(height: 340, alignment: .bottom)
+        try await withView(sheet, size: NSSize(width: 500, height: 340)) { view in
+            let window = try XCTUnwrap(view.window)
+            window.alphaValue = 0
+            window.ignoresMouseEvents = true
+            window.orderBack(nil)
+            defer { window.orderOut(nil) }
+            try await Task.sleep(for: .milliseconds(100))
+            let inspect = NSPoint(x: 434, y: 37)
+            try await click(window, at: inspect)
+            XCTAssertEqual(ws.inspectionPrompt?.id, prompt.id)
+            let field = try XCTUnwrap(view.firstControl(NSTextField.self))
+            field.stringValue = "  " + id.uppercased() + "  "
+            NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: field)
+            try await Task.sleep(for: .milliseconds(60))
+            try await click(window, at: inspect)
+            try await waitFor { ws.inspectionPrompt == nil && !ws.isWorking }
+        }
+        XCTAssertNil(ws.error)
+        XCTAssertEqual(ws.interruption?.record.id, id)
+        XCTAssertTrue(try XCTUnwrap(ws.interruption).canAcknowledge)
+        ws.dismissInterruption()
+        XCTAssertTrue(fm.fileExists(atPath: pending))
+    }
+
     func testEmptyReviewHasNoChangesToApply() async throws {
-        try requireTools()
         let ws = try await fixtures()
         defer { ws.stop() }
         let item = try XCTUnwrap(ws.left.items.first { $0.name == "notes" })
@@ -291,10 +383,11 @@ final class ViewTests: XCTestCase {
         ws.preview()
         try await waitFor { !ws.isWorking }
         let review = try XCTUnwrap(ws.review, ws.error ?? "")
-        XCTAssertTrue(review.preview.changes.isEmpty)
-        try await withView(PreviewSheet(review: review).environment(ws), size: NSSize(width: 730, height: 594)) { view in
-            XCTAssertNil(view.firstControl(NSTableView.self))
-            XCTAssertNil(view.firstControl(NSSegmentedControl.self))
+        XCTAssertEqual(review.summary.changes, 0)
+        XCTAssertEqual(review.firstPage.map(\.action), ["Skip"])
+        try await withView(WhiskReviewSheet(review: review).environment(ws), size: NSSize(width: 820, height: 650)) { view in
+            XCTAssertEqual(view.firstControl(NSTableView.self)?.numberOfRows, 1)
+            XCTAssertEqual(view.firstControl(NSSegmentedControl.self)?.segmentCount, 2)
             ws.apply(review)
             XCTAssertFalse(ws.isWorking)
             XCTAssertEqual(ws.review?.id, review.id)
@@ -302,36 +395,35 @@ final class ViewTests: XCTestCase {
         ws.dismissReview()
     }
 
-    func testUndoSheetShowsOnlyTheRestoreAndWaitsForConfirmation() async throws {
-        try requireTools()
+    func testNativeSheetShowsConflictsAndBlocksAllWrites() async throws {
         let ws = try await fixtures()
         defer { ws.stop() }
         ws.left.selectAll()
         ws.preview()
         try await waitFor { !ws.isWorking }
-        ws.apply(try XCTUnwrap(ws.review))
-        try await waitFor { !ws.isWorking && ws.right.isReady }
-        XCTAssertTrue(ws.hasUndo)
-        ws.undoLastSync()
-        try await waitFor { !ws.isWorking }
         let review = try XCTUnwrap(ws.review, ws.error ?? "")
-        XCTAssertNotNil(review.undo)
-        XCTAssertEqual(review.preview.plan.title, "Undo Last Sync")
-        let visible = PreviewSheet(review: review).environment(ws)
-        try await withView(visible, size: NSSize(width: 730, height: 594)) { view in
+        XCTAssertEqual(review.summary.conflicts, 1)
+        XCTAssertEqual(review.firstPage.map(\.action), ["Add", "Conflict"])
+        let visible = WhiskReviewSheet(review: review).environment(ws)
+        try await withView(visible, size: NSSize(width: 820, height: 650)) { view in
             let picker = try XCTUnwrap(view.firstControl(NSSegmentedControl.self))
             let table = try XCTUnwrap(view.firstControl(NSTableView.self))
             let labels = (0..<picker.segmentCount).compactMap(picker.label(forSegment:))
-            XCTAssertEqual(table.numberOfRows, review.preview.changes.count)
-            for label in ["Delete 1", "Replace 1", "Add 1"] { XCTAssertTrue(labels.contains(label)) }
-            XCTAssertEqual(try String(contentsOfFile: ws.right.path + "/report", encoding: .utf8), "new contents")
+            XCTAssertEqual(table.numberOfRows, review.summary.rows)
+            XCTAssertEqual(labels, ["All 2", "Conflict 1", "Add 1"])
+            picker.selectedSegment = 1
+            XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
+            try await waitFor { table.numberOfRows == 1 }
+            XCTAssertEqual(ws.review?.id, review.id)
+            XCTAssertEqual(try String(contentsOfFile: ws.left.path + "/report", encoding: .utf8), "new contents")
         }
-        ws.apply(review)
-        try await waitFor { !ws.isWorking && ws.right.isReady }
+        ws.apply(review, consent: WhiskConsent(quiescent: true))
+        XCTAssertFalse(ws.isWorking)
+        XCTAssertEqual(ws.review?.id, review.id)
         XCTAssertNil(ws.error)
         XCTAssertEqual(ws.right.items.map(\.name), ["report"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/report/old"))
-        XCTAssertFalse(ws.hasUndo)
+        XCTAssertNil(try FileID.read(ws.recovery.root.path))
     }
 
     func testAppearancePickerUsesTheSelectedPreferenceDomain() async throws {

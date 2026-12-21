@@ -161,9 +161,9 @@ struct SettingsSheet: View {
         return VStack(alignment: .leading, spacing: 15) {
             heading("File comparison")
             card {
-                option("Compare file contents by checksum",
-                       "Read both files to detect edits even when the size and modification time match.",
-                       $workspace.checksum, id: "checksum")
+                option("Quick Mode",
+                       "Trust matching sizes and modification times where supported. Turn off to compare contents, including edits with restored timestamps.",
+                       $workspace.quickMode, id: "quickMode")
                 Hairline()
                 option("Verify contents after transfer",
                        "Reread copied files on both sides to compare checksums. This can take time on large transfers.",
@@ -171,24 +171,15 @@ struct SettingsSheet: View {
             }
             heading("Transfers")
             card {
-                option("Accelerate additions over SSH",
-                       "Use parallel SFTP for eligible new files. Turn off to use rsync for every file.",
-                       $workspace.parallelTransfers, id: "parallelTransfers")
-                Hairline()
-                option("Use Whisk on Thunderbolt",
-                       "PairSync includes Whisk for fast copies over a verified cable. It can install a private helper in ~/.local/lib/pairsync on the other Mac.",
+                option("Use a verified Thunderbolt data connection",
+                       "Whisk uses your SSH login for authentication and control. It can install a private helper in ~/.local/lib/pairsync on the other Mac.",
                        $workspace.useWhisk, id: "useWhisk")
-                    .disabled(!workspace.parallelTransfers)
-                Hairline()
-                option("Use sparse files",
-                       "Save disk space on long runs of zeros during sync, recovery, and undo. Turn off for files that need space reserved in advance.",
-                       $workspace.sparseFiles, id: "sparseFiles")
                 Hairline()
                 option("Keep source items selected after a successful sync",
                        "Checks normally clear after a successful transfer. Interrupted transfers always keep them.",
                        $workspace.keepSelection, id: "keepSelection")
             }
-            Label("PairSync saves affected destination items on this Mac, including those from SSH. Dated copies stay until you remove them. Manual deletions outside a sync aren’t saved.",
+            Label("Whisk stores recovery data on the destination Mac. Deletions bypass the Trash. Keep a separate backup. You can open existing local archives in Finder.",
                   systemImage: "info.circle")
                 .foregroundStyle(Ink.secondary).fixedSize(horizontal: false, vertical: true)
         }
@@ -225,10 +216,9 @@ struct SettingsSheet: View {
                 }
             }
             if updates.available {
-                Text("Installation waits for active previews, transfers, and restores to finish.")
+                Text("Installation waits for active previews and transfers to finish.")
                     .foregroundStyle(Ink.secondary)
             }
-            Text("Update rsync separately through Homebrew or MacPorts.").foregroundStyle(Ink.secondary)
         }
     }
 
@@ -252,10 +242,9 @@ struct SettingsSheet: View {
                 shortcut("Go to the enclosing folder", "", "⌘↑")
                 shortcut("Quick Look", "", "⌘Y")
                 shortcut("Filter preview", "", "⌘F")
-                shortcut("Undo last sync", "", "⌥⌘Z")
                 shortcut("Cancel or dismiss", "", "Esc")
             }
-            Text("Option-click skips review for ordinary copies. Matching files can be overwritten immediately. Deletions and type replacements still require approval.")
+            Text("Option-click skips review for additions. Local changes to existing items require confirmation. SSH can overwrite matching files immediately.")
             Text("Shift-click or use ⇧↑ and ⇧↓ for a range. Hold ⌘ with Shift to add another range. ⌘A selects all visible items in the focused pane.")
         }
         .fixedSize(horizontal: false, vertical: true)
@@ -278,12 +267,9 @@ struct SettingsSheet: View {
             Text("Version \(version)").foregroundStyle(Ink.secondary)
             card {
                 HStack {
-                    Text("Installed rsync").fontWeight(.semibold)
+                    Text("Whisk engine").fontWeight(.semibold)
                     Spacer()
-                    Text(rsyncTool).foregroundStyle(Ink.secondary).textSelection(.enabled)
-                }
-                if rsyncTool == "/usr/bin/rsync" {
-                    Text("Install rsync 3 with Homebrew or MacPorts.").foregroundStyle(Ink.caution)
+                    Text(WhiskJob.engineProtocol).foregroundStyle(Ink.secondary).textSelection(.enabled)
                 }
             }
             .padding(.top, 12)
