@@ -1,13 +1,13 @@
-# PairSync browser
+# Mac app layout
 
-These are 2× SwiftUI renders from version 0.13.0, with synthetic Studio and Archive folders.
+These are 2× SwiftUI renders with synthetic Studio and Archive folders.
 
 | State | Light | Dark |
 | --- | --- | --- |
-| Four selected items, including existing names | [Sync](../site/sync-light.webp) | [Sync](../site/sync-dark.webp) |
-| Three new items | [Copy](../site/copy-light.webp) | [Copy](../site/copy-dark.webp) |
-| Seven changes with two extra files kept | [Preview](../site/preview-light.webp) | [Preview](../site/preview-dark.webp) |
-| Nine changes including two deletions | [Delete extras](../site/delete-extras-light.webp) | [Delete extras](../site/delete-extras-dark.webp) |
+| Four selected items, including existing names | [Sync](site/sync-light.webp) | [Sync](site/sync-dark.webp) |
+| Three new items | [Copy](site/copy-light.webp) | [Copy](site/copy-dark.webp) |
+| Seven changes with two extra files kept | [Preview](site/preview-light.webp) | [Preview](site/preview-dark.webp) |
+| Nine changes including two deletions | [Delete extras](site/delete-extras-light.webp) | [Delete extras](site/delete-extras-dark.webp) |
 
 ## Layout
 
@@ -19,9 +19,9 @@ When both panes display the same local folder, show **Choose Destination…**. O
 | Medium | 29 pt | 13 pt | 62 pt |
 | Large (default) | 35 pt | 14 pt | 72 pt |
 
-Use [`BrowserSize`](../../Sources/Theme.swift) for measurements. Row pitch includes the one-point gap. The [toolbar](../../Sources/ContentView.swift) stays in place when the transfer bar, result, or log changes the available list height. Size changes preserve selection in both panes. Reviews, confirmation sheets, and warnings keep their text size. Check the browser at its 920 × 520 minimum and at the default 1224 × 760 size in light and dark appearances.
+Use [`BrowserSize`](../macos/Sources/Theme.swift) for measurements. Row pitch includes the one-point gap. The [toolbar](../macos/Sources/ContentView.swift) stays in place when the transfer bar, result, or log changes the available list height. Size changes preserve selection in both panes. Reviews, confirmation sheets, and warnings keep their text size. Check the browser at its 920 × 520 minimum and at the default 1224 × 760 size in light and dark appearances.
 
-The ignored local design exports are historical studies. Use this file and the tracked screenshots for the implemented layout.
+Use this file and the tracked screenshots for the implemented layout.
 
 ## Navigation
 

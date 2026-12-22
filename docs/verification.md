@@ -172,7 +172,7 @@ different permissions must still produce a metadata action.
 
 Run `python3 -B scripts/check-ssh.py` after building the release binary. The [test server](../scripts/ssh_fixture.py) uses temporary host and client keys, a pinned host key, a high loopback port, and a forced command that confines helper installation and relative test paths to its temporary home. It requires no changes to the system SSH service.
 
-The [integration suite](../scripts/check-ssh.py) checks installation in both directions, helper reuse, isolated pinned PairSync helpers, upgrades, alias resolution, host-key rejection, file and directory contents, links, metadata, unusual names, conflict handling, invalid members and fallback under a session limit. Rust protocol tests inject short reads, truncated channels and count mismatches. The [benchmark matrix](benchmarks.md#ssh-performance) covers compression, latency, channel counts and a bandwidth limit.
+The [integration suite](../scripts/check-ssh.py) checks installation in both directions, helper reuse, isolated pinned app helpers, upgrades, alias resolution, host-key rejection, file and directory contents, links, metadata, unusual names, conflict handling, invalid members and fallback under a session limit. Rust protocol tests inject short reads, truncated channels and count mismatches. The [benchmark matrix](benchmarks.md#ssh-performance) covers compression, latency, channel counts and a bandwidth limit.
 
 The same suite forces direct TLS on loopback and checks the selected transport. Rust tests reject a substituted certificate, an unexpected IP address, a mismatched session binding, and a complete archive missing TLS closure. Check `-v` for the transport and validate the network interface separately on hardware.
 
@@ -180,7 +180,7 @@ If a push loses its final acknowledgment, inspect the requested target before re
 
 ## Check progress and Thunderbolt routing
 
-Use the PairSync window script with its disposable bundle identifier.
+Use the app window script with its disposable bundle identifier.
 A temporary home alone can share macOS preferences with the installed app.
 Run the ordinary, `--large`, and `--stream` fixtures separately. Verify that
 the installed preference domain, saved job locations, and development

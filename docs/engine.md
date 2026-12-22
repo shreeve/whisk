@@ -1,6 +1,6 @@
 # Whisk 0.4 · unified synchronization engine
 
-**Development status.** Whisk is the Rust engine. PairSync is its SwiftUI client. The [C interface](../include/whisk.h) holds the review and single-use authorization inside Rust. Swift presents decisions, gathers consent, and requests execution. A new CLI, terminal UI, website, and second GUI are outside this work.
+**Development status.** Whisk is the Rust engine. The Mac app is its SwiftUI client. The [C interface](../include/whisk.h) holds the review and single-use authorization inside Rust. Swift presents decisions, gathers consent, and requests execution. A new CLI, terminal UI, website, and second GUI are outside this work.
 
 The 0.4.0 library provides [comparison](#local-comparison-in-the-development-library), [Copy](#reviewed-local-file-additions), and [Update and Mirror](#update-mirror-and-remote-jobs). The destination runs the same writer for local storage, SSH, and verified Thunderbolt. The [standalone CLI](../README.md) implements addition-only copy. [Physical measurements](benchmarks.md#whisk-04-reviewed-engine-physical-thunderbolt) include both paths.
 
@@ -87,7 +87,7 @@ Save the approved ID and receiver location before execution. Under the private l
 
 Detailed inspection walks the reserved private tree with checked directory listings. Count each retained name, count the logical bytes of a hard-linked file once, and count literal link text without following it. These measurements describe private storage at inspection. The unfinished source inventory has no known total. A receipt-only lookup skips this walk. Preserve the private folder and its locator for manual review.
 
-For an incomplete receipt with uncertain entries and zero planned bytes, PairSync shows just the confirmed publication count and bytes in the inspection sheet and log. The same conservative display applies to an uncertain all-empty job. The display has no effect on recovery permissions.
+For an incomplete receipt with uncertain entries and zero planned bytes, the app shows just the confirmed publication count and bytes in the inspection sheet and log. The same conservative display applies to an uncertain all-empty job. The display has no effect on recovery permissions.
 
 After discovery the receiver rechecks the private location, reservation descriptor, and name and writes the ordinary complete intent from offset zero. The file and both directory syncs apply to this complete intent before activation. A partial rewrite or failed preparation sync bars publication. Only process interruption is covered; loss of power can also lose the provisional record.
 
@@ -99,7 +99,7 @@ The worker hands off the first partial page with a nonempty, independently reada
 
 The [receiver](../src/sync/apply/stream.rs) checks scope, parent order, device, mode, and type while feeding the shared staging workers. A macOS receiver checks remote sibling spellings across pages, including protected special names. Checksummed stores preserve directories, files, links, skipped special files, and optional digests until the journal counts are known. A late conflict stops the entire addition. A disappearing or unstable file follows the normal withdrawal rules. Reconcile every journal row, omitting source queries for withdrawn rows. A source can change between listings; stop writers for a point-in-time copy.
 
-`Streaming` reports logical bytes processed and provisional counts. The first nonzero byte budget goes to the sender before the first payload. During a long file the sender advances even when the latest receiver count covers only the preceding page. The `Staging` transition supplies the full totals, subject to any last withdrawals. PairSync shows those totals and keeps the progress bar indeterminate through validation and placement: all bytes have been staged, and the folder appears in a single rename. Receiver confirmation still determines completion.
+`Streaming` reports logical bytes processed and provisional counts. The first nonzero byte budget goes to the sender before the first payload. During a long file the sender advances even when the latest receiver count covers only the preceding page. The `Staging` transition supplies the full totals, subject to any last withdrawals. The app shows those totals and keeps the progress bar indeterminate through validation and placement: all bytes have been staged, and the folder appears in a single rename. Receiver confirmation still determines completion.
 
 During an early stop, check pending slots and hard-link groups separately.
 Remove literal links before regular files. From 256 regular-file records,
@@ -169,7 +169,7 @@ During private staging, a detected in-place edit to a single-link regular file p
 
 If a reviewed file or link disappears before publication, skip that name, leave its destination alone, and continue. `execute_with_totals` reports the initial `CopyTotals` and subtracts one entry and its logical file bytes once per disappearance. A link contributes zero bytes. `CopyOutcome.planned` and `bytes_to_copy` reflect the adjusted work; `published` and `published_bytes` count verified additions. The journal records `missing source` in the skip list. If the source disappears after publication, keep counting the verified copy. A vanished name never authorizes deletion. Initial scans still require a complete listing and valid selection.
 
-Use an owner-only recovery directory on the destination volume, outside both trees. Only that directory has an advisory lock, to serialize access to the journal. For an approved PairSync upload, `whisk_remote_recovery` prepares storage on the existing channel. The receiver uses `~/.pairsync-recovery` on the home volume and `.pairsync-recovery-<uid>` at the mount root otherwise. Select a directory below that root. Persist the returned path and job ID before execution. Lookup on a fresh handle never creates a directory. The receiver reports `pending` under the same lock as inspection.
+Use an owner-only recovery directory on the destination volume, outside both trees. Only that directory has an advisory lock, to serialize access to the journal. For an approved app upload, `whisk_remote_recovery` prepares storage on the existing channel. The receiver uses `~/.pairsync-recovery` on the home volume and `.pairsync-recovery-<uid>` at the mount root otherwise. Select a directory below that root. Persist the returned path and job ID before execution. Lookup on a fresh handle never creates a directory. The receiver reports `pending` under the same lock as inspection.
 
 **Interruption handling.** The [journal](../src/sync/journal.rs) records slot identities before publication. Chained checksums detect damaged records. Each encoded line must fit in 32,768 bytes, checked before activation for paths and link targets. `inspect_copy(destination, recovery_dir, job_id)` checks the recorded names, destination identity, and installed versions without retrying the copy. The result counts published, staged, and uncertain entries. Only a committed job whose live entries check out returns `complete()`.
 
@@ -202,7 +202,7 @@ Within a `DATA` reply, announce a span after reading its first block. Each furth
 ## One job from selection to acknowledgment
 
 ```text
-PairSync: panes, selection, direction, Quick Mode, Delete Extras, review
+The app: panes, selection, direction, Quick Mode, Delete Extras, review
                             │
                      Whisk library
                   session + job handle
@@ -220,7 +220,7 @@ PairSync: panes, selection, direction, Quick Mode, Delete Extras, review
 Endpoint I/O: local descriptors | authenticated SSH | verified Thunderbolt TLS
 ```
 
-The same code decides what changes on every route. Each endpoint opens its own files. The remote peer runs the same Rust endpoint implementation. Whisk owns error handling, progress, cancellation, and the final result. PairSync owns UI consent, security-scoped bookmarks, pane revisions, window state, Quick Look presentation, and local Trash integration.
+The same code decides what changes on every route. Each endpoint opens its own files. The remote peer runs the same Rust endpoint implementation. Whisk owns error handling, progress, cancellation, and the final result. The app owns UI consent, security-scoped bookmarks, pane revisions, window state, Quick Look presentation, and local Trash integration.
 
 `whisk_job_progress` reads the active job without waiting on its execution lock. During `Preparing`, entries count comparison decisions, then start again for preflight checks against the approved review. The byte count measures staging work, including partial writes. Logical totals adjust at batch boundaries for sparse holes, clones, aliases, retries, and skips. The receiver sends an SSH update between requests when the phase changes or at least 100 ms have elapsed. Publication reports installed entries. The final check is indeterminate until the receiver returns its verified receipt.
 
@@ -315,14 +315,14 @@ Run `cargo test --locked --test compare` for [local integration fixtures](../tes
 
 ## Peer and packaging boundary
 
-The 0.4.0 source build reports `WHISK-8` for standalone copy and `pairsync/0.4.0/engine-13` for the private reviewed engine. Query the latter with `--whisk-engine-protocol`. Its helper lives at `~/.local/lib/pairsync/0.4.0/engine-13/whisk`. PairSync builds `--lib --bin whisk-engine` and packages that peer as `whisk`. It accepts only `--version`, `--whisk-engine-protocol`, and `--whisk-engine`. Use a matching peer and library. Complete or inspect development journals with the build that created them.
+The 0.4.0 source build reports `WHISK-8` for standalone copy and `pairsync/0.4.0/engine-13` for the private reviewed engine. Query the latter with `--whisk-engine-protocol`. Its helper lives at `~/.local/lib/pairsync/0.4.0/engine-13/whisk`. The app builds `--lib --bin whisk-engine` and packages that peer as `whisk-engine`. It accepts only `--version`, `--whisk-engine-protocol`, and `--whisk-engine`. Use a matching peer and library. Complete or inspect development journals with the build that created them.
 
-PairSync builds the static library and helper together. A linked library's `current_exe()` is the GUI process: pass the matching peer artifact explicitly to `ssh::bootstrap`. Verify the package, protocol capabilities, and job binding before mutation. Keep the standalone installation independent of the app.
+The app builds the static library and helper together. A linked library's `current_exe()` is the GUI process: pass the matching peer artifact explicitly to `ssh::bootstrap`. Verify the package, protocol capabilities, and job binding before mutation. Keep the standalone installation independent of the app.
 
 ## Removal and acceptance
 
-PairSync uses the library, a matching private peer, job-local cancellation, and Rust plan pages. The engine owns SSH browsing, preview downloads, comparison, verification, recovery, and reviewed writes. PairSync has no rsync, SFTP, or Undo transfer path. Preserve dated archives. The standalone CLI has separate process-level cancellation.
+The app uses the library, a matching private peer, job-local cancellation, and Rust plan pages. The engine owns SSH browsing, preview downloads, comparison, verification, recovery, and reviewed writes. The app has no rsync, SFTP, or Undo transfer path. Preserve dated archives. The standalone CLI has separate process-level cancellation.
 
-Run the [repository checks](../HANDOFF.md#run-the-checks), the PairSync release-mode disposable SSH suite with warnings as errors, and `Scripts/test-volume.sh` on macOS. Check both sides of 268.435456 MB with SFTP unavailable, no standalone helper installed, and rsync invocation forbidden. Check child processes, file contents, metadata, protected siblings, and recovery after cancellation. Evaluate compression on constrained SSH links separately.
+Run the [repository checks](../HANDOFF.md#run-the-checks), the app’s release-mode disposable SSH suite with warnings as errors, and `macos/Scripts/test-volume.sh` on macOS. Check both sides of 268.435456 MB with SFTP unavailable, no standalone helper installed, and rsync invocation forbidden. Check child processes, file contents, metadata, protected siblings, and recovery after cancellation. Evaluate compression on constrained SSH links separately.
 
 Measure invocation through the visible, acknowledged outcome. Record comparison bytes, probe rejections, file opens, waits, peak memory, publication, verification, and cleanup separately. Use disposable mixed trees and unique bulk data, including equal trees, timestamp-only changes, 1% and 10% updates, and 400 GB transfers in both directions. Separate warm and cold results. Compare direct full checksums, the proposed rounds, and combined ends. For speed optimizations seek at least 10% median gain, at most 5% control regression, and zero correctness discrepancies. Do not extrapolate a two-Mac result from loopback. Physical tests require an approved peer.

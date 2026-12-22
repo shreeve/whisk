@@ -30,6 +30,27 @@ extension WhiskRow {
         default: return reason
         }
     }
+
+    var symbol: String {
+        switch action {
+        case "Add": "plus.circle"
+        case "Replace": "arrow.triangle.2.circlepath"
+        case "Delete": "minus.circle"
+        case "Conflict": "exclamationmark.triangle"
+        case "Metadata": "info.circle"
+        case "Protect": "lock"
+        default: "equal.circle"
+        }
+    }
+
+    var tint: Color {
+        switch action {
+        case "Add": Ink.positive
+        case "Replace": Ink.link
+        case "Delete", "Conflict": Ink.danger
+        default: Ink.secondary
+        }
+    }
 }
 
 struct SyncOptions: View {
@@ -39,7 +60,7 @@ struct SyncOptions: View {
         @Bindable var workspace = workspace
         HStack(spacing: 15) {
             Toggle("Quick Mode", isOn: $workspace.quickMode)
-                .help("Trust matching sizes and precise modification times where supported. Turn off to compare contents.")
+                .help("Trust matching sizes and precise modification times where supported. This can miss edits with restored timestamps. Turn off to compare contents.")
                 .accessibilityIdentifier("review.quickMode")
             Toggle("Delete Extras", isOn: $workspace.deleteExtras)
                 .foregroundStyle(workspace.deleteExtras ? Ink.danger : Ink.text)
@@ -82,15 +103,19 @@ struct WhiskReviewSheet: View {
         summary.conflicts == 0 && summary.skippedConflicts == 0 && summary.deletions == 0 &&
             summary.changes > 0 && summary.counts["Metadata"] == summary.changes
     }
+    // Choosing the action accepts responsibility for other writers. The engine
+    // still checks each item's identity and stops if one changed.
     private var applyConsent: WhiskConsent {
-        detailsOnly ? WhiskConsent(quiescent: true) : consent
+        var approved = consent
+        approved.quiescent = true
+        return approved
     }
     private var applyTitle: String {
         if detailsOnly { return "Update Details" }
         if summary.deletions > 0 { return "Sync & Delete \(summary.deletions.formatted())" }
         return review.intent == .copy ? "Copy" : "Sync"
     }
-    private let detailsConfirmation = "Choosing Update Details confirms that no one else will write to either folder during the update."
+    private let quietNotice = "Avoid changing either folder until it finishes."
     private var warning: String {
         if let failure { return failure }
         if summary.conflicts > 0 {
@@ -98,13 +123,14 @@ struct WhiskReviewSheet: View {
                 "Skip conflicts to review the remaining changes. Conflicting folders and affected hard links stay untouched."
         }
         if detailsOnly {
-            return "Only details such as dates or permissions will change. File contents stay intact.\n\(detailsConfirmation)"
+            return "Only details such as dates or permissions will change. File contents stay intact. \(quietNotice)"
         }
         if summary.requiresQuiet {
             if summary.deletions == 0 && summary.counts["Replace", default: 0] == 0 {
-                return "Whisk will update file or folder details in place. Existing file contents stay intact."
+                return "Whisk will update file or folder details in place. Existing file contents stay intact. \(quietNotice)"
             }
-            return "Replacements and deletions bypass the Trash. Keep a separate backup."
+            let changes = summary.deletions == 0 ? "Replaced files" : "Replacements and deletions"
+            return "\(changes) bypass the Trash. \(quietNotice)"
         }
         if summary.skippedConflicts > 0 && summary.changes == 0 { return "No changes remain after skipping conflicts." }
         if summary.changes == 0 { return "No changes needed." }
@@ -113,39 +139,19 @@ struct WhiskReviewSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text("\(title) · \(plan.direction.label)")
-                        .font(.title2.bold()).accessibilityIdentifier("review.title")
-                    Spacer()
-                    Text(plan.scope.label)
-                }
-                Text("\(summary.bytes.formattedFileSize)  ·  \(changeCount)  ·  \(summary.skipped.formatted()) skipped")
-                    .help(summary.bytes.exactFileSize)
-                    .accessibilityIdentifier("review.size")
-                endpoint("From", plan.source, id: "review.from")
-                endpoint("To", plan.destination, id: "review.to")
-                if !plan.checksum && !summary.quickAvailable {
-                    Text("Precise timestamps unavailable. Whisk compared file contents.")
-                } else if summary.quickMatches > 0 {
-                    Text("\(summary.quickMatches.formatted()) matched by size and timestamp. Quick Mode can miss edits with restored timestamps.")
-                }
-                HStack {
-                    SyncOptions()
-                    Text("Changing either option closes this preview.").foregroundStyle(Ink.secondary)
-                }
-                Hairline()
-                if summary.rows > 0 {
-                    filters
-                    rows
-                    pager
-                }
-                confirmations
+            header
+            endpoints
+            if summary.rows > 0 {
+                filters
+                rows
+                if summary.rows > WhiskReview.pageSize { pager }
+            } else {
+                Spacer(minLength: 0)
             }
-            .padding(24)
+            confirmations
             SheetFooter {
                 Text(summary.conflicts > 0 ? "No changes can be applied yet." : summary.changes == 0 ? "" :
-                        "\(changeCount) will apply across all pages and filters.")
+                        "\(changeCount) will apply\(filtered || summary.rows > WhiskReview.pageSize ? " across all pages and filters" : "").")
                     .foregroundStyle(Ink.secondary).accessibilityIdentifier("review.scopeNotice")
                 Spacer()
                 Button(summary.changes == 0 ? "Close" : "Cancel") { workspace.dismissSheet(id: review.id) }
@@ -160,9 +166,9 @@ struct WhiskReviewSheet: View {
                     Button(applyTitle) {
                         workspace.apply(review, consent: applyConsent)
                     }
-                    .buttonStyle(ActionStyle(summary.requiresQuiet && !detailsOnly ? .destructive : .primary))
+                    .buttonStyle(ActionStyle(summary.deletions > 0 ? .destructive : .primary))
                     .disabled(loading || failure != nil || !review.permits(applyConsent))
-                    .accessibilityHint(detailsOnly ? detailsConfirmation : "")
+                    .accessibilityHint(summary.requiresQuiet ? quietNotice : "")
                     .accessibilityIdentifier("review.apply")
                 }
             }
@@ -188,9 +194,64 @@ struct WhiskReviewSheet: View {
         .onExitCommand { workspace.dismissSheet(id: review.id) }
     }
 
-    private func endpoint(_ role: String, _ endpoint: SyncEndpoint, id: String) -> some View {
-        Text("\(role): \(endpoint.label.displayPath)").lineLimit(1).truncationMode(.middle)
-            .textSelection(.enabled).help(endpoint.label.displayPath).accessibilityIdentifier(id)
+    private var header: some View {
+        HStack(spacing: 14) {
+            SheetIcon(symbol: review.intent == .copy ? "doc.on.doc" : "arrow.left.arrow.right",
+                      tone: summary.deletions > 0 || summary.conflicts > 0 ? .warning : .neutral, size: 42)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title)
+                    .font(.system(size: 21, weight: .semibold))
+                    .accessibilityLabel("\(title) · \(plan.direction.label)")
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("review.title")
+                Text("\(summary.bytes.formattedFileSize)  ·  \(changeCount)\(summary.skipped > 0 ? "  ·  \(summary.skipped.formatted()) skipped" : "")")
+                    .font(.system(size: 13)).foregroundStyle(Ink.secondary)
+                    .help(summary.bytes.exactFileSize)
+                    .accessibilityIdentifier("review.size")
+            }
+            Spacer()
+            Label(plan.scope.label, systemImage: plan.scope == .folder ? "folder" : "square.3.layers.3d")
+                .padding(.horizontal, 16).frame(height: 34).raisedCapsule()
+        }
+        .padding(.horizontal, 26)
+        .frame(height: 87)
+        .background(ChromeBar())
+        .overlay(alignment: .bottom) { Hairline() }
+    }
+
+    // Keep the panes in their browser positions. The arrow shows direction.
+    private var endpoints: some View {
+        let forward = plan.direction == .leftToRight
+        return HStack(spacing: 26) {
+            endpoint(source: forward)
+            Image(systemName: forward ? "arrow.right" : "arrow.left")
+                .font(.system(size: 19, weight: .semibold)).foregroundStyle(Ink.link)
+                .accessibilityHidden(true)
+            endpoint(source: !forward)
+        }
+        .padding(.horizontal, 26)
+        .frame(height: 70)
+        .overlay(alignment: .bottom) { Hairline().padding(.horizontal, 26) }
+    }
+
+    private func endpoint(source: Bool) -> some View {
+        let endpoint = source ? plan.source : plan.destination
+        let role = source ? "From" : "To"
+        return HStack(spacing: 12) {
+            FileIcon(size: 36)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("\(role) · \(endpoint.machine.displayPath)")
+                    .font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.secondary)
+                Text(endpoint.dir.displayPath).font(.system(size: 14, weight: .semibold))
+                    .textSelection(.enabled)
+            }
+            .lineLimit(1).truncationMode(.middle)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(role): \(endpoint.label.displayPath)")
+            .accessibilityIdentifier(source ? "review.from" : "review.to")
+            .help(endpoint.label.displayPath)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var kinds: some View {
@@ -201,16 +262,38 @@ struct WhiskReviewSheet: View {
         .labelsHidden().controlFocus().accessibilityIdentifier("review.kinds")
     }
 
+    private var filtered: Bool { !action.isEmpty || !search.isEmpty }
+
     private var filters: some View {
-        HStack {
+        HStack(spacing: 14) {
             ViewThatFits(in: .horizontal) {
                 kinds.pickerStyle(.segmented).fixedSize(horizontal: true, vertical: false)
                 kinds.pickerStyle(.menu)
             }
             Spacer(minLength: 0)
-            TextField("Filter paths", text: $search)
-                .focused($searching).controlFocus().frame(width: 185).accessibilityIdentifier("review.filter")
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").accessibilityHidden(true)
+                TextField("Filter paths", text: $search)
+                    .textFieldStyle(.plain).focused($searching)
+                    .accessibilityIdentifier("review.filter")
+                if filtered {
+                    Text(loading ? "Filtering…" : "\((page ?? review.firstPage).count.formatted()) shown")
+                        .font(.system(size: 12).monospacedDigit())
+                        .accessibilityIdentifier("review.matches")
+                } else {
+                    Text("⌘F").font(.caption).accessibilityHidden(true)
+                }
+            }
+            .lineLimit(1)
+            .padding(.horizontal, 12)
+            .frame(width: 190, height: 32)
+            .foregroundStyle(Ink.secondary)
+            .background(Ink.surface, in: .capsule)
+            .overlay { Capsule(style: .circular).strokeBorder(Ink.edge) }
+            .overlay { FocusOutline(active: searching, radius: 16, inset: 0) }
         }
+        .padding(.horizontal, 26)
+        .frame(height: 58)
         .onChange(of: action) { offsets = [0] }
         .onChange(of: search) { offsets = [0] }
     }
@@ -218,39 +301,55 @@ struct WhiskReviewSheet: View {
     private var rows: some View {
         let visible = page ?? review.firstPage
         return List(visible.indices, id: \.self) { index in
-            let row = visible[index]
-            HStack {
-                Text(row.action).fontWeight(.semibold).frame(width: 76, alignment: .leading)
-                    .foregroundStyle(["Conflict", "Delete", "Replace"].contains(row.action) ? Ink.danger : Ink.text)
-                Text(row.path.displayPath).lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(row.path.displayPath)
-                Spacer()
-                Text(row.explanation).foregroundStyle(Ink.secondary).lineLimit(1)
-                if row.bytes > 0 { Text(row.bytes.formattedFileSize).monospacedDigit() }
-            }
+            ReviewRow(row: visible[index], alternate: !index.isMultiple(of: 2))
+                .listRowInsets(EdgeInsets())
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
         }
-        .listStyle(.plain).controlFocus().accessibilityIdentifier("review.changes")
+        .environment(\.defaultMinListRowHeight, 33)
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .padding(.horizontal, 24)
+        .controlFocus().accessibilityIdentifier("review.changes")
         .overlay {
             if loading && showSpinner { ProgressView() }
-            else if !loading && visible.isEmpty { Text("No matching paths") }
+            else if !loading && visible.isEmpty { Text("No matching paths").foregroundStyle(Ink.secondary) }
         }
     }
 
     private var pager: some View {
         HStack {
-            Text(loading ? "Filtering…" : "\((page ?? review.firstPage).count.formatted()) shown · Page \(offsets.count.formatted())")
-                .accessibilityIdentifier("review.matches")
+            Text("Page \(offsets.count.formatted())")
             Spacer()
             Button("Previous") { offsets.removeLast() }.disabled(loading || offsets.count == 1)
             Button("Next") { if let next { offsets.append(next) } }.disabled(loading || next == nil)
         }
         .buttonStyle(ToolStyle()).foregroundStyle(Ink.secondary)
+        .padding(.horizontal, 26)
+        .overlay(alignment: .top) { Hairline().padding(.horizontal, 26) }
+    }
+
+    private var danger: Bool {
+        summary.deletions > 0 || summary.conflicts > 0 || failure != nil
     }
 
     private var confirmations: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(warning).foregroundStyle((summary.requiresQuiet && !detailsOnly) || summary.conflicts > 0 || failure != nil ? Ink.danger : Ink.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("review.warning")
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 15) {
+                SyncOptions()
+                Text("Changing either option closes this preview.").foregroundStyle(Ink.secondary)
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: danger ? "exclamationmark.triangle" : "info.circle").accessibilityHidden(true)
+                Text(warning)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("review.warning")
+            }
+            .fontWeight(danger ? .semibold : .regular)
+            .foregroundStyle(danger ? Ink.danger : Ink.secondary)
+            if !plan.checksum && !summary.quickAvailable {
+                Text("Precise timestamps unavailable. Whisk compared file contents.").foregroundStyle(Ink.secondary)
+            }
             if summary.skippedConflicts > 0 && summary.changes > 0 {
                 Toggle(summary.skippedConflicts == 1 ? "Skip the conflicting item and its contents." :
                        "Skip \(summary.skippedConflicts.formatted()) conflicting items and affected hard links, including folder contents.", isOn: Binding(
@@ -258,9 +357,7 @@ struct WhiskReviewSheet: View {
                     set: { consent.skippedConflicts = $0 ? summary.skippedConflicts : 0 }
                 )).accessibilityIdentifier("review.confirmSkipped")
             }
-            if summary.requiresQuiet && summary.conflicts == 0 && !detailsOnly {
-                Toggle("I confirm no one else will write to either folder during this sync.", isOn: $consent.quiescent)
-                    .accessibilityIdentifier("review.quiescent")
+            if summary.conflicts == 0 {
                 if summary.deletions > 0 {
                     Toggle(summary.deletions == 1 ? "Delete the reviewed item, even if hidden." :
                            "Delete \(summary.deletions.formatted()) reviewed items, including hidden items.", isOn: Binding(
@@ -275,6 +372,10 @@ struct WhiskReviewSheet: View {
             }
         }
         .toggleStyle(.checkbox).controlFocus()
+        .font(.system(size: 13))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 26)
+        .padding(.vertical, 14)
     }
 
     private struct Query: Equatable { let action, search: String; let offset: Int }
@@ -294,6 +395,32 @@ struct WhiskReviewSheet: View {
         } catch {
             if !Task.isCancelled { failure = error.localizedDescription }
         }
+    }
+}
+
+private struct ReviewRow: View {
+    let row: WhiskRow
+    let alternate: Bool
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Label(row.action, systemImage: row.symbol)
+                .fontWeight(.semibold).foregroundStyle(row.tint)
+                .frame(width: 108, alignment: .leading)
+            Text(row.path.displayPath)
+                .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(row.path.displayPath)
+            Spacer(minLength: 5)
+            Text(row.explanation).foregroundStyle(Ink.secondary).lineLimit(1)
+            Text(row.bytes > 0 ? row.bytes.formattedFileSize : "—")
+                .monospacedDigit().foregroundStyle(row.bytes > 0 ? Ink.text : Ink.muted)
+                .help(row.bytes.exactFileSize)
+                .frame(width: 66, alignment: .trailing)
+        }
+        .font(.system(size: 13))
+        .padding(.horizontal, 12)
+        .frame(height: 32)
+        .background(["Delete", "Conflict"].contains(row.action) ? Ink.riskFill : alternate ? Ink.surface : Ink.canvas,
+                    in: .rect(cornerRadius: 7))
     }
 }
 

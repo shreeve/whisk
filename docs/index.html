@@ -3,52 +3,70 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Whisk — Fast file transfers for macOS and Linux</title>
-  <meta name="description" content="A native Mac app and a command line for Mac and Linux. Copy files and folders locally, over SSH, or via Thunderbolt without overwriting existing targets.">
+  <title>Whisk — Preview and sync folders on Mac</title>
+  <meta name="description" content="See two folders side by side, preview every change, and copy or sync fast. A native Mac app and command for local drives, SSH, and Thunderbolt.">
   <link rel="canonical" href="https://shreeve.github.io/whisk/">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Whisk — Big folders. Light work.">
-  <meta property="og:description" content="Fast file transfers for macOS and Linux. Drag and drop on Mac or use the command line for local, SSH, and Thunderbolt transfers.">
+  <meta property="og:title" content="Whisk — Sync with confidence.">
+  <meta property="og:description" content="See what will change before you sync two folders on your Mac or over SSH.">
   <meta property="og:url" content="https://shreeve.github.io/whisk/">
-  <meta property="og:image" content="https://shreeve.github.io/whisk/assets/social-preview.png">
+  <meta property="og:image" content="https://shreeve.github.io/whisk/site/social.png">
+  <meta property="og:image:alt" content="Whisk on Mac showing Studio and Archive side by side.">
   <meta property="og:image:width" content="1280">
   <meta property="og:image:height" content="640">
-  <meta property="og:image:alt" content="Whisk. Fast file transfers.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="theme-color" content="#f7fbff">
-  <link rel="icon" type="image/png" href="assets/whisk.png">
+  <meta name="theme-color" content="#e8f5ff">
+  <link rel="icon" type="image/svg+xml" href="site/whisk.svg">
   <link rel="preload" as="font" href="site/inter.woff2" type="font/woff2" crossorigin>
-  <link rel="preload" as="image" href="site/flight.webp">
   <script>
-    const preference = matchMedia('(prefers-color-scheme: dark)')
-    function applyTheme(choice) {
-      const mode = choice || (preference.matches ? 'dark' : 'light')
+    const system = matchMedia('(prefers-color-scheme: dark)')
+    let chosen
+    try { chosen = localStorage.getItem('whisk.appearance') } catch {}
+    function setAppearance() {
+      const mode = chosen || (system.matches ? 'dark' : 'light')
       document.documentElement.dataset.theme = mode
-      document.querySelector('meta[name=theme-color]').content = mode === 'dark' ? '#081020' : '#f7fbff'
+      document.querySelector('meta[name=theme-color]').content = mode === 'dark' ? '#061229' : '#e8f5ff'
     }
-    let saved
-    try { saved = localStorage.getItem('whisk.appearance') } catch {}
-    applyTheme(saved)
-    preference.addEventListener('change', () => { if (!saved) applyTheme() })
-    window.toggleWhiskTheme = () => {
-      saved = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'
-      applyTheme(saved)
-      try { localStorage.setItem('whisk.appearance', saved) } catch {}
+    setAppearance()
+    system.addEventListener('change', setAppearance)
+    window.toggleTheme = () => {
+      chosen = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'
+      setAppearance()
+      try { localStorage.setItem('whisk.appearance', chosen) } catch {}
     }
+    const preload = document.createElement('link')
+    preload.rel = 'preload'
+    preload.as = 'image'
+    preload.href = 'site/sync-' + document.documentElement.dataset.theme + '.webp'
+    document.head.append(preload)
   </script>
   <link rel="stylesheet" href="site/whisk.css">
   <script src="site/tailwind.min.js"></script>
 </head>
 <body>
   <div id="app"></div>
-  <div id="fallback" class="shell">
-    <img src="site/mark.webp" width="90" alt="">
+  <div id="fallback" class="wrap">
+    <img src="site/whisk.svg" alt="" width="84">
     <h1>Whisk</h1>
-    <p>Copy files and folders locally or over SSH on macOS and Linux.</p>
-    <a href="https://github.com/shreeve/whisk#readme">Get Whisk on GitHub →</a>
+    <p>Compare and sync folders on your Mac or over SSH.</p>
+    <a href="https://github.com/shreeve/whisk/blob/main/docs/app.md#install-and-run">Get Whisk for Mac →</a>
   </div>
+  <dialog id="viewer" aria-label="Whisk screenshot">
+    <form method="dialog"><button aria-label="Close screenshot" autofocus>×</button></form>
+    <div tabindex="0" aria-label="Screenshot"><img alt=""></div>
+  </dialog>
   <script type="module">
     import { bootApp } from './site/rip.min.js'
+    const viewer = document.querySelector('#viewer')
+    const image = viewer.querySelector('img')
+    const viewport = viewer.querySelector('div')
+    window.inspectShot = (name, description) => {
+      image.alt = description
+      image.src = 'site/' + name + '-' + document.documentElement.dataset.theme + '.webp'
+      viewer.showModal()
+      viewport.scrollTo(0,0)
+    }
+    viewer.addEventListener('click', e => { if (e.target === viewer) viewer.close() })
     const base = location.pathname.startsWith('/whisk/') ? '/whisk' : ''
     await bootApp({ url: new URL('site/bundle.json', document.baseURI).href, base })
     document.getElementById('fallback').remove()

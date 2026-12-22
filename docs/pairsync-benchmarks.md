@@ -1,6 +1,6 @@
 # PairSync over Thunderbolt
 
-These measurements describe the December 2026 builds. The reproduction instructions use the [current source build](../README.md#build-from-source). Record both source revisions when comparing results.
+These measurements describe the December 2026 builds. The reproduction instructions use the [current source build](app.md#build-from-source). Record both source revisions when comparing results.
 
 ## Whisk 0.4.0 native API
 
@@ -143,7 +143,7 @@ On December 17, 2026, the M5 Pro (rsync 3.5.2) initiated transfers with the M5 (
 
 Each column is an independent median. Rates use decimal GB. The reviewed methods time the same workflow with acceleration disabled or enabled. Their copy interval includes rechecking, transferring, and publishing. Total time also includes preview, preparation, and final verification. Direct Copy starts at the destination check and ends its copy interval when Whisk confirms private staging. Its remaining time includes checksum verification, publication, and Undo preparation. The SSH session was connected before timing began.
 
-[Raw trials](whisk-archive.csv) include a separate control that repeats a single random 1.048576 MB block. Its rsync rates differ substantially, so the table uses only the fresh random payload. In the CSV, pull means M5 → M5 Pro, push means M5 Pro → M5, and copy means the direct Copy workflow.
+[Raw trials](pairsync-archive.csv) include a separate control that repeats a single random 1.048576 MB block. Its rsync rates differ substantially, so the table uses only the fresh random payload. In the CSV, pull means M5 → M5 Pro, push means M5 Pro → M5, and copy means the direct Copy workflow.
 
 To measure the random archive workload with Whisk Copy and reviewed Sync, run on the initiating Mac with the same peer and Whisk variables above, substituting `PAIRSYNC_ARCHIVE_BENCH=1 swift test -c release --filter WhiskPeerTests.testArchiveOverThunderbolt` for the tree benchmark.
 
@@ -198,7 +198,7 @@ On one Mac, 100 directories each held 1,000 empty files with identical modificat
 
 ### Repeat these measurements
 
-Use the [physical test setup](../HANDOFF.md#two-mac-whisk-check) with `PAIRSYNC_TEST_PEER` and `PAIRSYNC_TEST_WHISK` set. Run each test separately. The large fixture needs space for a million directory entries and allocated blocks on each volume. Allow several minutes for setup and cleanup.
+Use the [physical test setup](../macos/HANDOFF.md#two-mac-whisk-check) with `PAIRSYNC_TEST_PEER` and `PAIRSYNC_TEST_WHISK` set. Run each test separately. The large fixture needs space for a million directory entries and allocated blocks on each volume. Allow several minutes for setup and cleanup.
 
 ```sh
 PAIRSYNC_PROFILE=1 swift test -c release --filter PlannerTests.testMillionRows

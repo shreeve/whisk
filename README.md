@@ -1,10 +1,38 @@
 <p align="center">
-  <img src="docs/assets/whisk.png" alt="" width="200">
+  <img src="docs/assets/icon.svg" alt="" width="128">
 </p>
 
 <h1 align="center">Whisk</h1>
 
-<p align="center">Copy files and directories locally or between machines with SSH.</p>
+<p align="center">See two folders side by side, preview every change, and move your files fast.<br>On your Mac, over SSH, or through a Thunderbolt cable.</p>
+
+<p align="center"><a href="https://shreeve.github.io/whisk/">Website</a> · <a href="docs/app.md">App guide</a> · <a href="#copy-from-the-command-line">Command line</a> · <a href="CHANGELOG.md">What’s new</a></p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/site/sync-dark.webp">
+    <img src="docs/site/sync-light.webp" alt="Whisk on Mac with four items selected in Studio. The Sync button points to Archive." width="820">
+  </picture>
+</p>
+
+Whisk is a Mac app and a command. Both use the same Rust engine.
+
+- **Copy** adds new items and never replaces anything.
+- **Sync** previews additions, replacements, and details before it changes a file. Extra files stay unless you choose to delete them.
+- **SSH** uses your own keys and host names. Between two Macs joined by a Thunderbolt cable, Whisk finds the direct route and encrypts it.
+
+## Install on macOS
+
+On Apple silicon with macOS 27 or later, install the signed, notarized app and the `whisk` command together.
+
+```sh
+brew install --cask shreeve/tap/whisk-app
+whisk --version
+```
+
+Choose **Whisk → Check for Updates…** to update both. On macOS 13 to 26, use [Whisk 0.3.0](https://github.com/shreeve/whisk/releases/tag/v0.3.0). If you also have a standalone copy, `command -v whisk` shows which one your shell runs. The [app guide](docs/app.md) covers browsing, previews, SSH, shortcuts, interrupted transfers, and [moving from PairSync](docs/app.md#moving-from-pairsync).
+
+## Copy from the command line
 
 ```sh
 whisk photos backup/
@@ -34,36 +62,9 @@ With multiple sources, the destination is a directory. Each item keeps its last 
 
 Whisk rejects duplicate names and existing children before copying. It stages the whole batch before publication. A new directory appears in one rename. In an existing directory, each item appears in a separate no-replace rename. If publication is interrupted, some items may already be present.
 
-## Whisk 0.3.0
-
-[Whisk 0.3.0](https://github.com/shreeve/whisk/releases/tag/v0.3.0) preserves symbolic links as written, including absolute and broken links. A copied link can lead outside the destination. Remove `--unsafe-links` from scripts. Named pipes, Unix sockets, character devices, and block devices are skipped and reported.
-
-For standalone transfers, update managed Whisk installations on both Macs to protocol 8. Check `whisk --version` to see which copy your shell runs. PairSync uses a separate helper on the peer.
-
-## Install on macOS
-
-On Apple silicon with macOS 13 or later, install the signed, notarized release through Homebrew.
-
-```sh
-brew install --cask shreeve/tap/whisk
-whisk --version
-```
-
-The cask installs Whisk in Applications and links its command into Homebrew’s bin directory. Open **Whisk → Check for Updates…** to update both through Sparkle. Automatic checks run while the app is open. If you also have a standalone copy, `command -v whisk` shows which one your shell runs.
-
-### Copy with the Mac app
-
-Drag a file or folder onto **Source** and a folder onto **Destination**. Or choose **SSH** on either side and enter a known host and path. The app needs an SSH login that works without prompting. The command line still supports interactive SSH.
-
-SSH paths default to **Home**. Enter `Photos/` or `~/Photos/` for a folder under the remote account’s home. Select **Absolute** before entering a path like `/Volumes/Backup/`. A trailing slash copies into an existing folder. Without it, Whisk creates the exact name you entered.
-
-Click **Review** to check both machines and the full path Whisk will create. Whisk checks local paths at review time. It connects and checks remote paths only after you choose **Copy**. Existing targets are never replaced.
-
-**Options** accepts exact names to exclude. In 0.3.0, click the skipped count after a copy to see the path and type of each skipped file. **Copy Command** copies an equivalent shell command. The window shows the selected route, elapsed time and throughput, including after the copy completes.
-
 ## Build from source
 
-Build with current stable Rust, Cargo, a C compiler, and CMake on macOS or Linux. Whisk is one executable. Local copies require no external tools. Remote copies use the system SSH client.
+To build the Mac app, follow the [app guide](docs/app.md#build-from-source). Build the command with current stable Rust, Cargo, a C compiler, and CMake on macOS or Linux. It is one executable. Local copies require no external tools. Remote copies use the system SSH client.
 
 ```sh
 cargo build --release --locked --bin whisk
@@ -119,7 +120,7 @@ whisk report.pdf user@studio:/data/annual.pdf
 
 OpenSSH handles authentication, prompts and host-key verification. Put custom settings in `~/.ssh/config`. Whisk uses batch mode when stdin is not a terminal.
 
-Whisk installs or reuses `~/.local/bin/whisk` on the remote host. The 0.3.0 CLI requires a protocol 8 helper. Whisk can replace an incompatible standalone Whisk executable. It refuses to replace symlinks, so update a managed helper separately or use a matching client. The account must allow commands and execution of the helper. Matching systems reuse the local binary. For a different OS or CPU, provide a compatible build beside the local executable (for example, `whisk-linux-x86_64`) or install it on the host. See [SSH setup](docs/design.md#ssh-authentication-and-setup).
+Whisk installs or reuses `~/.local/bin/whisk` on the remote host. The command requires a protocol 8 helper. Whisk can replace an incompatible standalone Whisk executable. It refuses to replace symlinks, so update a managed helper separately or use a matching client. The account must allow commands and execution of the helper. Matching systems reuse the local binary. For a different OS or CPU, provide a compatible build beside the local executable (for example, `whisk-linux-x86_64`) or install it on the host. See [SSH setup](docs/design.md#ssh-authentication-and-setup).
 
 ### Direct transfers over Thunderbolt
 
@@ -131,13 +132,13 @@ whisk -v photos 169.254.10.20:backup/
 
 With `WHISK_TRANSPORT=auto` (the default), Whisk can fall back to SSH before sending data. Set `WHISK_TRANSPORT=ssh` for SSH only, or `WHISK_TRANSPORT=direct` to require direct TLS on a link-local, private or loopback IPv4 address. The remote host must allow an incoming TCP connection on a temporary port. See [benchmarks](docs/benchmarks.md#automatic-thunderbolt-selection-by-hostname) and [how it works](docs/design.md#direct-tls-data-path).
 
-If the Mac app reports SSH while the command uses Thunderbolt, check the transfer details. For a local network error, check **System Settings → Privacy & Security → Local Network** for the app that started the copy. macOS can apply different [local network permissions](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) to an app and to a Terminal command.
+If the app and command take different routes, check the transfer details. For a local network error, check **System Settings → Privacy & Security → Local Network** for the app that started the copy. macOS can apply different [local network permissions](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) to an app and to a Terminal command.
 
 Remote-to-remote copies and ignore files are planned.
 
 ## Development
 
-The [Whisk 0.4 Rust library](docs/engine.md) compares and executes reviewed Copy, Update, and Mirror jobs on local storage, SSH, and verified Thunderbolt. PairSync links the library and supplies a [matching private helper](docs/engine.md#peer-and-packaging-boundary). For one selected new writable folder, [streaming Copy](docs/engine.md#streaming-copy) stages files as the source scans and publishes the checked folder in one step. The development CLI supports addition-only copy.
+The [Whisk 0.4 Rust library](docs/engine.md) compares and executes reviewed Copy, Update, and Mirror jobs on local storage, SSH, and verified Thunderbolt. The Mac app links the library and supplies a [matching private helper](docs/engine.md#peer-and-packaging-boundary). For one selected new writable folder, [streaming Copy](docs/engine.md#streaming-copy) stages files as the source scans and publishes the checked folder in one step. The command supports addition-only copy.
 
 Start with [HANDOFF.md](HANDOFF.md) for the source map, integration contracts, and test matrix. See the [macOS release guide](docs/releasing.md) for packaging, signing and updating the Homebrew cask.
 

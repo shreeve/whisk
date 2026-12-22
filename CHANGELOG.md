@@ -4,6 +4,36 @@ Dates use Mountain Time.
 
 ## Unreleased
 
+### Mac app
+
+- PairSync is now the Whisk app. Browse two folders side by side, copy, sync, and mirror with a preview. The earlier copy window is retired. The app requires macOS 27; Whisk 0.3.0 remains available for macOS 13 to 26.
+- Import PairSync's settings and unresolved jobs on first launch. Keep using its recovery folders. Ask before the first direct Copy.
+- Drop Finder items on the source pane to select them, or a folder on the destination pane to open it.
+- Include the `whisk` command, the app, and the private helper in one signed bundle. New icon.
+- Start copying a single new writable folder as Whisk discovers files. Show the processed bytes and growing item count, then reveal the folder in one step after checks. Requires the matching engine-13 helper.
+- Check for the first copied bytes more frequently so short folder copies can show progress before final checks.
+- Speed up Update and Mirror previews on local APFS and remote folders by checking the first and last blocks of several large files concurrently. Each file that passes these checks still gets a full comparison.
+- Distinguish Copy from Sync in the result and log. Show the number of copied items on success and retain uncertainty counts for interrupted jobs.
+- Label Copy preparation **Scanning source**. Offer **Update Details** on a complete preview containing only metadata changes. Choosing **Sync** approves the reviewed replacements. Only deletions, skipped conflicts, and an empty source need another checkbox.
+- Keep Whisk open if an SSH upload stops when the receiver runs out of space. Preserve the selection and require receiver confirmation before reporting an unchanged destination.
+- If the Thunderbolt data connection reports an unreachable host or network, show the system error, what to check, and how to choose SSH manually.
+- Keep skipped-item history available after closing the inspection sheet or removing a completed receipt.
+- Inspect recovery evidence and logical sizes by path. Explicitly archive an eligible interruption, or remove a verified completed receipt.
+- Choose **Skip Conflicts & Review…** to compare again, protect affected items, and confirm the remaining changes.
+- Publish eligible new folders in one step each, even when you also select matching files during Update or Mirror.
+- Check a lost reply without downloading a detailed report. Keep recovery actions behind a fresh inspection.
+- Sample progress immediately and time the job from selection through the refreshed listing, pausing for confirmation and review.
+- Interrupt stalled network transfers on cancellation. Remove a failed attempt from unresolved jobs only after confirmed cleanup, and retain the diagnostic in the log.
+- Show comparison and preparation counts, distinguish skipped special files from source changes, and treat folder links as literal links in both panes.
+- The app links the Rust engine for local, SSH, and verified Thunderbolt jobs. The app includes a private SSH peer. A single new owner-writable folder appears in one step, including hard-linked files. An unselected source alias no longer causes a conflict on the next sync.
+- Preserve Hidden and No Dump while leaving document tracking and storage compression to macOS. Copy Desktop-style protected folders and verify short sparse gaps after APFS writeback.
+- Quick Mode trusts matching sizes and precise modification times. Turn it off to detect same-size edits with restored timestamps. Delete Extras requires a reviewed deletion count. Changing either setting, verification, or the data route dismisses pending transfer prompts and previews.
+- Filter a large preview by action without loading every row into the app. Applying the review still covers the full approved selection.
+- Show transfer phases, adjusted totals, and skipped paths and types. Inspect interrupted jobs by ID and confirm before releasing a recovery lock.
+- Synchronization requires neither rsync nor SFTP. New jobs have no Undo or automatic preimage archive. Existing archives remain available. Keep a separate backup before replacing or removing items.
+
+### Engine and command line
+
 - Return a broken SSH pipe as an error to native macOS clients. On a full disk or quota, check the open partial file before cleanup. Read a final job-specific receiver diagnostic even when the upload stops mid-file.
 - Explain unreachable Thunderbolt data routes in PairSync, retain the operating system error, and show how to choose SSH manually.
 - Reconcile both inodes after interrupted linked replacements. Keep skipped paths readable after cancellation and receipt disposal without retaining recovery permissions.

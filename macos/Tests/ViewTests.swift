@@ -415,8 +415,8 @@ final class ViewTests: XCTestCase {
         }
     }
 
-    func testDetailsOnlyReviewConfirmsInOneClickWithoutBypassingHiddenReplacements() async throws {
-        for replacing in [false, true] {
+    func testReviewAppliesInOneClickUnlessItDeletes() async throws {
+        for (replacing, deleting) in [(false, false), (true, false), (false, true)] {
             let ws = try await fixtures()
             defer { ws.stop() }
             let src = ws.left.path + "/folder", dst = ws.right.path + "/folder"
@@ -427,6 +427,8 @@ final class ViewTests: XCTestCase {
             try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: src)
             try fm.setAttributes([.posixPermissions: 0o750], ofItemAtPath: dst)
             if replacing { try write(ws.right.path + "/notes", "previous contents") }
+            if deleting { try write(dst + "/extra") }
+            ws.deleteExtras = deleting
             let original = try FileID.read(dst + "/same")
             ws.left.refresh()
             ws.right.refresh()
@@ -438,7 +440,7 @@ final class ViewTests: XCTestCase {
             try await waitFor { !ws.isWorking }
             let review = try XCTUnwrap(ws.review, ws.error ?? "")
             XCTAssertEqual(review.summary.counts["Metadata"], 1)
-            XCTAssertEqual(review.summary.changes, replacing ? 2 : 1)
+            XCTAssertEqual(review.summary.changes, replacing || deleting ? 2 : 1)
             XCTAssertFalse(review.permits(WhiskConsent()))
             try await withView(WhiskReviewSheet(review: review).environment(ws),
                                size: NSSize(width: 840, height: 680)) { view in
@@ -454,16 +456,20 @@ final class ViewTests: XCTestCase {
                 try await waitFor { table.numberOfRows == 1 }
                 try await click(window, at: NSPoint(x: 774, y: 37))
                 try await waitFor { !ws.isWorking && ws.right.isReady }
-                if replacing {
+                if deleting {
                     XCTAssertEqual(ws.review?.id, review.id)
                     XCTAssertNil(ws.transferResult)
-                    XCTAssertEqual(try String(contentsOfFile: ws.right.path + "/notes", encoding: .utf8), "previous contents")
+                    XCTAssertTrue(fm.fileExists(atPath: dst + "/extra"))
                     ws.dismissSheet(id: review.id)
                 } else {
                     XCTAssertNil(ws.sheet?.id)
                     XCTAssertEqual(ws.transferResult?.verified, true, ws.error ?? ws.status)
                 }
-                XCTAssertEqual(try fm.attributesOfItem(atPath: dst)[.posixPermissions] as? Int, replacing ? 0o750 : 0o700)
+                if replacing {
+                    XCTAssertEqual(try String(contentsOfFile: ws.right.path + "/notes", encoding: .utf8),
+                                   try String(contentsOfFile: ws.left.path + "/notes", encoding: .utf8))
+                }
+                XCTAssertEqual(try fm.attributesOfItem(atPath: dst)[.posixPermissions] as? Int, deleting ? 0o750 : 0o700)
                 XCTAssertEqual(try FileID.read(dst + "/same"), original)
                 XCTAssertEqual(try String(contentsOfFile: dst + "/same", encoding: .utf8), "unchanged")
             }

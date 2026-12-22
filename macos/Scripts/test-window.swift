@@ -579,11 +579,9 @@ struct Fixture {
                     }
                     return try [sheet, ui.element("review.cancel"), ui.element("review.apply")].map { try $0.boundsOnScreen() }
                 }
-                let quiet = try ui.element("review.quiescent")
                 let apply = try ui.element("review.apply")
-                try require(apply.attribute(kAXEnabledAttribute) as? Bool == false, "Missing no-writers confirmation")
+                try require(apply.attribute(kAXEnabledAttribute) as? Bool == !deleting, "Only deletions need another approval")
                 _ = try ui.element("review.warning", containing: "bypass the Trash")
-                try quiet.press()
                 if !deleting {
                     try require(ui.main?.find("review.deletions") == nil, "Unexpected deletion approval")
                     try check(target, before)
@@ -625,7 +623,7 @@ struct Fixture {
                     try field.fill(query)
                     try wait("filter \(query)") {
                         guard let text = ui.main?.find("review.matches")?.text else { return false }
-                        return text.trimmingCharacters(in: .whitespaces).hasPrefix("\(shown.formatted()) shown · Page 1")
+                        return text.trimmingCharacters(in: .whitespaces).hasPrefix("\(shown.formatted()) shown")
                     }
                     timings.append((ProcessInfo.processInfo.systemUptime - start) * 1_000)
                     previous = shown
@@ -700,7 +698,6 @@ struct Fixture {
                 try require(ui.main?.find("left.host")?.help == from && ui.main?.find("right.host")?.help == to,
                             "Refusing to quick sync unexpected folders")
                 try ui.quickSync("Sync", title: "Sync 2 items")
-                try ui.element("review.quiescent").press()
                 try require(ui.main?.find("review.deletions") == nil, "Unexpected deletion approval")
                 try ui.element("review.apply").press()
                 _ = try ui.element("result.title", containing: "Sync completed", seconds: 60)
