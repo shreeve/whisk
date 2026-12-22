@@ -417,8 +417,12 @@ impl<'a> Job<'a> {
         } else {
             AtFlags::empty()
         };
-        fs::unlinkat(dir, name, flags)?;
-        Ok(0)
+        let removed = fs::unlinkat(dir, name, flags).map_err(io::Error::from);
+        #[cfg(target_os = "macos")]
+        if directory && matches!(&removed, Err(e) if e.kind() == io::ErrorKind::PermissionDenied) {
+            return remove_protected(dir, name, &live).map(|()| 0);
+        }
+        removed.map(|()| 0)
     }
 
     /// Names that share one file at the source also share one in the copy.
@@ -658,4 +662,22 @@ pub(super) fn run(review: &Review, count: usize) -> io::Result<CopyOutcome> {
     }
     job.report();
     Ok(job.outcome())
+}
+
+/// A copy of a folder such as Documents keeps the macOS rule "everyone deny
+/// delete". Lift only that rule, and only once the reviewed contents are gone.
+#[cfg(target_os = "macos")]
+fn remove_protected(dir: &File, name: &OsStr, live: &Stamp) -> io::Result<()> {
+    use stage::metadata::darwin::Acl;
+    let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+    let folder = scan::open_directory(dir, name, (live.dev, live.ino))?;
+    let acl = Acl::read(&folder)?.ok_or_else(denied)?;
+    if !Acl::is_delete_guard(&acl.bytes()?) || super::tree::count_children(&folder)? != 0 {
+        return Err(denied());
+    }
+    Acl::install(None, &folder)?;
+    fs::unlinkat(dir, name, AtFlags::REMOVEDIR).map_err(|e| {
+        let _ = Acl::install(Some(&acl), &folder);
+        e.into()
+    })
 }

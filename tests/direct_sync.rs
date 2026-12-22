@@ -221,6 +221,38 @@ fn deletes_only_reviewed_items_that_are_still_extra() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn an_extra_copy_of_a_protected_folder_can_be_removed() -> io::Result<()> {
+    let p = Pair::new()?;
+    fs::write(p.src.join("keep"), b"keep")?;
+    let rule = |args: &[&str], name: &str| -> io::Result<()> {
+        let status = std::process::Command::new("/bin/chmod")
+            .args(args)
+            .arg(p.dst.join(name))
+            .status()?;
+        assert!(status.success());
+        Ok(())
+    };
+    for (name, acl) in [
+        ("Documents", "everyone deny delete"),
+        ("Other", "everyone deny delete,writeattr"),
+    ] {
+        fs::create_dir(p.dst.join(name))?;
+        fs::write(p.dst.join(name).join("file"), b"extra")?;
+        rule(&["+a", acl], name)?;
+    }
+    let outcome = p.apply(Mode::Mirror, p.review(Mode::Mirror)?);
+    let other = p.dst.join("Other").exists();
+    if other {
+        rule(&["-N"], "Other")?;
+    }
+    assert_eq!(skips(&outcome?).len(), 1);
+    assert!(other, "only the macOS rule is lifted");
+    assert!(!p.dst.join("Documents").exists());
+    Ok(())
+}
+
 #[test]
 fn a_missing_source_or_swapped_folder_never_reaches_other_files() -> io::Result<()> {
     let p = Pair::new()?;

@@ -255,16 +255,83 @@ struct Deletion: Identifiable, Sendable {
         return .local(folder: folder, entry: try FileVersion(item.path))
     }
 
-    func perform() async throws {
+    /// Returns the new location of a local item in the Trash.
+    @discardableResult
+    func perform(home: String = NSHomeDirectory()) async throws -> URL? {
         try Task.checkCancellation()
         if case .remote(let versions) = identity, let host = endpoint.host {
             try await host.remove(item.name, in: endpoint.dir, matching: versions)
+            return nil
         } else {
             guard try await Self.inspect(item, in: endpoint) == identity else {
                 throw UserError("The item changed after you selected it. Refresh the folder and try again.")
             }
             try Task.checkCancellation()
-            try FileManager.default.trashItem(at: URL(fileURLWithPath: item.path), resultingItemURL: nil)
+            do {
+                return try trash()
+            } catch let error as CocoaError where error.code == .fileWriteNoPermission {
+                guard let guarded = DeleteGuard(item.path), case .local(let folder, let entry) = identity,
+                      guarded.id == entry.id else { throw error }
+                // macOS sets this rule on the folders in a home folder. Leave those alone.
+                let system = try [home, home.withSlash + "Library"].contains { try FileID.read($0, follow: true) == folder }
+                guard !system else {
+                    throw UserError("macOS protects “\(item.name.displayPath)” in your home folder, so Whisk left it alone.")
+                }
+                return try guarded.lifted(trash)
+            }
+        }
+    }
+
+    private func trash() throws -> URL? {
+        var result: NSURL?
+        try FileManager.default.trashItem(at: URL(fileURLWithPath: item.path), resultingItemURL: &result)
+        return result as URL?
+    }
+}
+
+/// macOS sets "everyone deny delete" on folders such as Documents, and a backup
+/// keeps it. The rule also blocks a move to the Trash, even for the owner.
+private final class DeleteGuard {
+    let id: FileID
+    private let file: Int32
+    private let rule: acl_t
+
+    /// Nil unless this is the only rule on the item.
+    init?(_ path: String) {
+        let file = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard file >= 0 else { return nil }
+        var info = stat()
+        guard fstat(file, &info) == 0, let rule = acl_get_fd_np(file, ACL_TYPE_EXTENDED) else {
+            close(file)
+            return nil
+        }
+        let text = acl_to_text(rule, nil)
+        defer { acl_free(text) }
+        guard let text, String(cString: text) == "!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny:delete\n" else {
+            acl_free(UnsafeMutableRawPointer(rule))
+            close(file)
+            return nil
+        }
+        id = FileID(device: info.st_dev, inode: info.st_ino)
+        self.file = file
+        self.rule = rule
+    }
+
+    deinit {
+        acl_free(UnsafeMutableRawPointer(rule))
+        close(file)
+    }
+
+    /// Put the rule back if the operation fails.
+    func lifted<T>(_ operation: () throws -> T) throws -> T {
+        guard let empty = acl_init(0) else { throw UserError("Not enough memory.") }
+        defer { acl_free(UnsafeMutableRawPointer(empty)) }
+        guard acl_set_fd_np(file, empty, ACL_TYPE_EXTENDED) == 0 else {
+            throw UserError("macOS protects this item from being deleted, and Whisk couldn’t change that.")
+        }
+        do { return try operation() } catch {
+            acl_set_fd_np(file, rule, ACL_TYPE_EXTENDED)
+            throw error
         }
     }
 }

@@ -125,7 +125,7 @@ Use a POSIX shell and an SSH account that permits multiplexing. Reconnect if the
 
 Right-click a file and choose **Quick Look**, or double-click it. Previewing leaves its checkmark alone. Local files open in place. SSH previews use a temporary copy that Whisk removes when you close the preview. Files over 25 MB require your approval before downloading. Quick Look supports regular files and skips symbolic links. In both panes, select a symbolic link to copy the link itself. To browse a linked folder, open its actual location.
 
-Right-click an item to select or remove it. **Move to Trash** applies to individual local items. **Delete Permanently** on an SSH connection removes the remote item and its contents. Each requires confirmation.
+Right-click an item to select or remove it. **Move to Trash** applies to individual local items. **Delete Permanently** on an SSH connection removes the remote item and its contents. Each requires confirmation. macOS protects folders such as Documents from deletion, and a backup keeps that rule. After you confirm, Whisk lifts it to move the backup’s folder to the Trash. It never does this for the folders in your own home folder.
 
 ## Shortcuts
 

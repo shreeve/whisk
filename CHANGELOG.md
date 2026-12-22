@@ -14,6 +14,7 @@ Dates use Mountain Time.
 - Compare local folders with every core. In Quick Mode, a file with the same size and date needs no further check unless its original changed in some other way since the copy was made. Repeating a sync of 60,000 unchanged files takes 0.4 seconds, against 1.6 for `rsync -a`. A 60,000-file backup with changes went from 41.5 to 3.2 seconds, against 13.
 - Show progress and results in one bar that keeps its height, so the file lists no longer move. SSH jobs fill one progress bar from start to finish.
 - Open the preview of a whole folder without asking first. Option-click still asks. If items are checked only in the receiving folder, ask which was meant.
+- Move a backup of a protected folder, such as Documents, to the Trash. Leave the original in your home folder alone. **Delete Extras** can remove such a backup too.
 - Name what is being checked, and any folder that holds up a comparison for two seconds.
 - Say **Everything matches** when there is nothing to do, without opening a preview. Previews list only the differences, with a count of items already the same.
 - Describe results in plain words, such as items added, replaced, or given new dates. **Show in Finder** opens the destination.

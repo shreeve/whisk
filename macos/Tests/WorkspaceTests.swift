@@ -806,6 +806,49 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(ws.review?.summary.rows, 1)
     }
 
+    func testTrashLiftsOnlyTheMacOSDeleteRuleAndNeverInTheHomeFolder() async throws {
+        let ws = try await workspace()
+        defer { ws.stop() }
+        let dir = ws.right.path
+        func rule(_ arguments: String...) throws {
+            let process = try Process.run(URL(fileURLWithPath: "/bin/chmod"), arguments: arguments)
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0)
+        }
+        func deletion(_ name: String) async throws -> Deletion {
+            ws.right.refresh()
+            try await waitFor { ws.right.isReady && ws.right.items.contains { $0.name == name } }
+            return try await Deletion(item: try XCTUnwrap(ws.right.items.first { $0.name == name }), on: .right,
+                                      endpoint: ws.right.endpoint, revision: UUID())
+        }
+        for name in ["Documents", "Other"] {
+            try FileManager.default.createDirectory(atPath: dir + "/" + name, withIntermediateDirectories: false)
+            try write(dir + "/\(name)/file", "kept")
+        }
+        try rule("+a", "everyone deny delete", dir + "/Documents")
+        try rule("+a", "everyone deny delete,writeattr", dir + "/Other")
+        defer { try? rule("-N", dir + "/Other") }
+
+        let request = try await deletion("Documents")
+        do {
+            try await request.perform(home: dir)
+            XCTFail("A home folder moved to the Trash")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("macOS protects"), error.localizedDescription) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir + "/Documents/file"))
+
+        let trashed = try await request.perform()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir + "/Documents"))
+        // Remove only the item that this test put in the Trash.
+        try FileManager.default.removeItem(at: try XCTUnwrap(trashed))
+
+        let other = try await deletion("Other")
+        do {
+            try await other.perform()
+            XCTFail("Another rule was lifted")
+        } catch {}
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir + "/Other/file"))
+    }
+
     func testLostSelectionNeverExpandsToEntireFolder() async throws {
         let ws = try await workspace()
         ws.showHidden = true
