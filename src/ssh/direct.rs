@@ -350,8 +350,11 @@ fn connect(
         pinned.map(|(_, cancel)| cancel),
     );
     ssh.write_all(&[u8::from(result.is_ok())])?;
-    if let Ok((_, binding)) = &result {
-        ssh.write_all(binding)?;
+    match &result {
+        Ok((_, binding)) => ssh.write_all(binding)?,
+        // The peer keeps listening until its deadline. Don't wait for it.
+        Err(_) if pinned.is_some() => return result.map(|_| None),
+        Err(_) => {}
     }
     let accepted = wire::read::<1>(ssh)? == [1];
     match result {

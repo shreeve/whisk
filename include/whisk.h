@@ -19,7 +19,8 @@ extern "C" {
 typedef struct WhiskJob WhiskJob;
 WhiskJob *whisk_job_new_v1(void);
 /* Snapshot: {phase:Preparing|Streaming|Staging|Publishing|Verifying,entries,bytes,
- * processed,published}. Preparing entries count comparison rows, then rows
+ * processed,published,waiting}. waiting is null, or the relative folder that has
+ * held up a local comparison for two seconds. Preparing entries count comparison rows, then rows
  * checked for execution. Logical staging bytes can adjust on retry or skip.
  * Streaming counts work discovered so far. Do not display a percentage.
  * A snapshot never confirms completion. */
@@ -47,7 +48,8 @@ char *whisk_preview(const WhiskJob *job, const char *remote, const char *directo
  * direction:"push"|"pull"}}. Repeat the live request
  * at both approval and execution. All inputs are borrowed for the call.
  * Compare returns {rows,counts,bytes,deletions,conflicts,skipped,skippedConflicts,quickMatches,
- * quickAvailable,emptySource,streaming}. copyTree requires one selected name
+ * quickAvailable,emptySource,streaming,ssh}. ssh means file data uses SSH, including
+ * when a requested Thunderbolt connection could not be reached. copyTree requires one selected name
  * and no exclusions. With streaming=true only the absent root is reviewed.
  * Save the job ID and location before execute discovers and stages children.
  * Pages are arrays of {action,reason,path,bytes}.

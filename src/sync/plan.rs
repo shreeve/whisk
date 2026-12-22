@@ -506,6 +506,7 @@ impl<'a> Planner<'a> {
                 .slot
                 .take()
                 .unwrap_or_else(|| Arc::new(request_slot(&directory)));
+            self.cancel.reading(Some(&directory.path));
             let pair = match ahead.take(&slot, &mut comparator) {
                 Err(e)
                     if !exact
@@ -569,6 +570,7 @@ impl<'a> Planner<'a> {
             slots.reverse();
             ahead.request(slots);
         }
+        self.cancel.reading(None);
         Ok(())
     }
 

@@ -786,6 +786,26 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertTrue(ws.left.selection.isEmpty)
     }
 
+    func testChecksOnlyInTheReceivingFolderAskFirstAndCanMove() async throws {
+        let ws = try await workspace()
+        defer { ws.stop() }
+        try write(ws.right.path + "/café", "old")
+        ws.right.refresh()
+        try await waitFor { ws.canPreview }
+        ws.right.toggle(try XCTUnwrap(ws.right.items.first { $0.name == "café" }))
+        XCTAssertEqual(ws.sourceSummary, "all of left")
+        ws.preview()
+        XCTAssertFalse(ws.isWorking)
+        let prompt = try XCTUnwrap(ws.folderPrompt)
+        XCTAssertEqual(prompt.misplaced?.names, ["café"])
+        ws.moveChecks(prompt)
+        XCTAssertEqual(ws.sourceSummary, "café")
+        XCTAssertTrue(ws.right.selection.isEmpty)
+        try await waitFor { !ws.isWorking }
+        XCTAssertEqual(ws.review?.plan.scope, .selection(["café"]))
+        XCTAssertEqual(ws.review?.summary.rows, 1)
+    }
+
     func testLostSelectionNeverExpandsToEntireFolder() async throws {
         let ws = try await workspace()
         ws.showHidden = true
@@ -1490,7 +1510,8 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(ws.direction, .leftToRight)
         ws.left.selectAll()
         ws.preview(direction: .rightToLeft)
-        XCTAssertNil(ws.folderPrompt)
+        // Checks in the receiving folder ask first.
+        ws.confirm(try XCTUnwrap(ws.folderPrompt))
         XCTAssertTrue(ws.isWorking)
         ws.preview(direction: .leftToRight)
         try await waitFor { !ws.isWorking }

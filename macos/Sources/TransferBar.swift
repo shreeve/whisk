@@ -169,7 +169,7 @@ private struct WorkingStatus: View {
 
     private var title: String {
         switch activity {
-        case .preparingCopy, .planning, .previewing: return "Checking for changes"
+        case .preparingCopy, .planning, .previewing: return "Checking \(workspace.sourceSummary)"
         case .transferring:
             let folder = workspace.transfer?.plan.destination.folderName ?? "the destination"
             return "\(workspace.transfer?.intent == .copy ? "Copying" : "Syncing") to \(folder)"
@@ -182,7 +182,10 @@ private struct WorkingStatus: View {
             return activity == .stopping ? "Finishing the current file" : ""
         }
         let items = progress.entries == 1 ? "1 item" : "\(progress.entries.formatted()) items"
-        guard activity == .transferring else { return "\(items) checked" }
+        guard activity == .transferring else {
+            guard let folder = progress.waiting else { return "\(items) checked" }
+            return "Waiting for \(folder.isEmpty ? workspace.source.endpoint.folderName : folder.displayPath)"
+        }
         let data = progress.bytes == 0 ? "" :
             "\(progress.processed.formattedFileSize) of \(progress.bytes.formattedFileSize)"
         let done = "\(progress.published.formatted()) of \(items)"

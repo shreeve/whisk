@@ -39,6 +39,10 @@ struct SyncPrompt: Identifiable {
     let leftRevision: UUID
     let rightRevision: UUID
     let preparationTime: Duration
+    /// Items checked only in the receiving folder, by the names also in the source.
+    var misplaced: Misplaced? = nil
+
+    struct Misplaced { let checked: Int; let names: [String] }
 }
 
 struct InspectionPrompt: Identifiable {
@@ -240,6 +244,13 @@ final class Workspace {
 
     // The label and Copy confirmation use only the listings already on screen.
     // The transfer still checks the actual destination before writing anything.
+    var sourceSummary: String {
+        let selection = source.displayedSelection
+        guard !selection.isEmpty else { return "all of \(source.displayedEndpoint.folderName)" }
+        if selection.count > 1 { return "\(selection.count.formatted()) items" }
+        return source.visibleItems.first { selection.contains($0.id) }?.name.displayPath ?? "1 item"
+    }
+
     var selectionSummary: (intent: SyncIntent, count: Int, existing: Int) {
         let selection = source.displayedSelection
         guard !selection.isEmpty else { return (.preview, 0, 0) }
@@ -267,11 +278,16 @@ final class Workspace {
             let plan = try SyncPlan(from: source.endpoint, to: destination.endpoint,
                                     mode: mode(for: intent), scope: scope, direction: direction, checksum: checksum)
             // A preview changes nothing, so it can open at once, unless checked items disappeared.
-            let expands = scope == .folder && (intent == .syncNow || source.selectionNeedsReview)
+            // Checks in the receiving folder do nothing, so they are probably a mistake.
+            let checked = scope == .folder ? destination.visibleItems.filter { destination.selection.contains($0.id) }.map(\.name) : []
+            let expands = scope == .folder && (intent == .syncNow || source.selectionNeedsReview || !checked.isEmpty)
             if expands || (intent == .copy && confirmNewCopies && !skippingConfirmation) {
                 sheet = .prompt(SyncPrompt(plan: plan, intent: intent, items: items,
                                            leftRevision: left.revision, rightRevision: right.revision,
-                                           preparationTime: .now - begin))
+                                           preparationTime: .now - begin,
+                                           misplaced: checked.isEmpty ? nil : .init(checked: checked.count, names: checked.filter { name in
+                                               source.visibleItems.contains { $0.name == name }
+                                           })))
             } else {
                 prepareReview(plan, intent: intent, since: begin)
             }
@@ -303,6 +319,17 @@ final class Workspace {
         }
         if prompt.intent == .copy && dontAskAgain { confirmNewCopies = false }
         prepareReview(prompt.plan, intent: prompt.intent, since: start)
+    }
+
+    /// Check the same names in the source instead, and preview those.
+    func moveChecks(_ presented: SyncPrompt) {
+        guard case .prompt(let prompt) = sheet, prompt.id == presented.id, let names = prompt.misplaced?.names, !names.isEmpty else { return }
+        sheet = nil
+        guard canPreview else { return }
+        source.deselectAll()
+        for item in source.visibleItems where names.contains(item.name) { source.toggle(item) }
+        destination.deselectAll()
+        preview()
     }
 
     private func prepareReview(_ plan: SyncPlan, intent: SyncIntent, since start: ContinuousClock.Instant) {
@@ -526,6 +553,9 @@ final class Workspace {
             let updates = sampleProgress(engine)
             defer { stopProgress(updates) }
             summary = try await engine.compare(request)
+        }
+        if request.remote?.route == "thunderbolt", summary.ssh == true {
+            log.append("Couldn’t open the direct Thunderbolt connection. Using SSH, which is slower. To allow the direct connection, turn on Whisk in System Settings → Privacy & Security → Local Network, then reopen Whisk.")
         }
         // An open review always stays a review, even when only additions remain.
         // With nothing to do or decide, say so without opening a window.
@@ -839,14 +869,14 @@ final class Workspace {
             } catch {
                 statusNeedsAttention = true
                 if let transfer, transfer.onePass { status = transfer.stopped }
-                else if result?.unpublished == true { status = "Operation failed • Destination unchanged" }
+                else if result?.unpublished == true { status = "Couldn’t finish • Destination unchanged" }
                 else if activity == .inspectingJob || activity == .acknowledging {
                     status = "Job outcome unknown • Inspect again"
                 } else if transfer != nil, result?.receipt == nil {
                     status = "Transfer outcome unknown • Inspect the job"
                 } else if let receipt = result?.receipt, receipt.pending {
                     status = receipt.uncertain == 0 ? "Interrupted job • All entries accounted for" : "Interrupted job • Uncertain changes"
-                } else { status = "Operation failed" }
+                } else { status = activity.isPreparing && transfer == nil ? "Couldn’t start • Nothing was changed" : "Couldn’t finish • See the log" }
                 self.error = error.localizedDescription
                 log.append("✗ \(error.localizedDescription)", isError: true)
             }

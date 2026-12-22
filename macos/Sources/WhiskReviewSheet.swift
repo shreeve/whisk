@@ -516,6 +516,7 @@ struct SyncPromptView: View {
     private var copy: Bool { prompt.intent == .copy }
     private var prefix: String { copy ? "copy" : "folder" }
     private var title: String {
+        if prompt.misplaced != nil { return "What do you want to sync?" }
         if !copy { return quick ? "Sync the entire folder now?" : "Preview the entire folder?" }
         let count = prompt.items.count
         return count == 1 ? "Copy 1 new item?" : "Copy \(count.formatted()) new items?"
@@ -537,7 +538,7 @@ struct SyncPromptView: View {
                 }
                 Hairline()
                 if !copy {
-                    Text("Nothing is checked. This includes every file and subfolder in the source, including hidden items.")
+                    Text(explanation)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
@@ -546,7 +547,7 @@ struct SyncPromptView: View {
                 }
                 .font(.system(size: 13))
                 .textSelection(.enabled)
-                if !copy { warning }
+                if !copy && (quick || prompt.misplaced == nil) { warning }
             }
             .font(.system(size: 14))
             .padding(26)
@@ -572,9 +573,15 @@ struct SyncPromptView: View {
                         .buttonStyle(ActionStyle())
                         .accessibilityIdentifier("copy.apply")
                 } else {
-                    Button(quick ? "Sync Entire Folder" : "Preview Entire Folder") { workspace.confirm(prompt) }
-                        .buttonStyle(ActionStyle(quick ? .quick : .primary))
+                    let names = prompt.misplaced?.names ?? []
+                    Button(wholeTitle) { workspace.confirm(prompt) }
+                        .buttonStyle(ActionStyle(!names.isEmpty ? .secondary : quick ? .quick : .primary))
                         .accessibilityIdentifier("folder.preview")
+                    if !names.isEmpty {
+                        Button(onlyTitle) { workspace.moveChecks(prompt) }
+                            .buttonStyle(ActionStyle())
+                            .accessibilityIdentifier("folder.moveChecks")
+                    }
                 }
             }
         }
@@ -582,6 +589,24 @@ struct SyncPromptView: View {
         .foregroundStyle(Ink.text)
         .background(Ink.canvas)
         .onExitCommand { workspace.dismissSheet(id: prompt.id) }
+    }
+
+    private var explanation: String {
+        guard let misplaced = prompt.misplaced else {
+            return "Nothing is checked. This includes every file and subfolder in the source, including hidden items."
+        }
+        let checked = misplaced.checked == 1 ? "\(misplaced.names.first?.displayPath ?? "1 item") is" : "\(misplaced.checked.formatted()) items are"
+        return "\(checked) checked in \(plan.destination.folderName), the receiving folder. Nothing is checked in \(plan.source.folderName)."
+    }
+    private var onlyTitle: String {
+        guard let names = prompt.misplaced?.names, names.count == 1, names[0].count <= 20 else {
+            return "Only \((prompt.misplaced?.names.count ?? 0).formatted()) Items"
+        }
+        return "Only \(names[0].displayPath)"
+    }
+    private var wholeTitle: String {
+        if prompt.misplaced != nil { return plan.source.folderName.count <= 20 ? "All of \(plan.source.folderName)" : "Entire Folder" }
+        return quick ? "Sync Entire Folder" : "Preview Entire Folder"
     }
 
     private var warning: some View {

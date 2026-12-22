@@ -251,7 +251,8 @@ unsafe extern "C" fn whisk_job_progress(job: *const WhiskJob) -> *mut c_char {
         let p = job.cancel.progress();
         Ok(
             json!({"phase": format!("{:?}", p.phase), "entries": p.entries,
-            "bytes": p.bytes, "processed": p.processed, "published": p.published}),
+            "bytes": p.bytes, "processed": p.processed, "published": p.published,
+            "waiting": job.cancel.waiting().map(|p| p.to_string_lossy().into_owned())}),
         )
     })
 }
@@ -512,7 +513,8 @@ unsafe fn compare(
                 "deletions": s.deletions, "conflicts": s.conflicts, "skipped": s.skipped,
                 "skippedConflicts": skipped_conflicts,
                 "quickMatches": s.quick_matches, "quickAvailable": s.quick_mode_available,
-                "emptySource": s.empty_source, "streaming": s.streaming
+                "emptySource": s.empty_source, "streaming": s.streaming,
+                "ssh": matches!(&review, Plan::Remote(_, r) if matches!(r.transport(), crate::Transport::Ssh(_)))
             });
             *state = State::Reviewed(review, index);
             Ok(result)
@@ -1280,7 +1282,8 @@ mod tests {
             assert_eq!(
                 read(whisk_job_progress(job.0)),
                 json!({
-                    "phase":"Verifying", "entries":1, "published":1, "bytes":4, "processed":4
+                    "phase":"Verifying", "entries":1, "published":1, "bytes":4, "processed":4,
+                    "waiting":null
                 })
             );
             assert_eq!(receipt["complete"], true);

@@ -182,6 +182,8 @@ struct WhiskRequest: Encodable, Sendable {
 struct WhiskSummary: Decodable, Sendable {
     let rows, deletions, conflicts, skipped, skippedConflicts, quickMatches: Int
     let quickAvailable, emptySource, streaming: Bool
+    /// File data travels over SSH, also when a direct connection was refused.
+    var ssh: Bool? = nil
     let counts: [String: Int]
     let bytes: Int64
 
@@ -349,6 +351,8 @@ struct WhiskProgress: Decodable, Sendable, Equatable {
     let phase: Phase
     let entries, published: Int
     let bytes, processed: Int64
+    /// The folder holding up a local comparison, relative to the source.
+    var waiting: String? = nil
 
     var fraction: Double? {
         switch phase {

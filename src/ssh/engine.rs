@@ -48,22 +48,14 @@ fn endpoint(address: &str) -> Option<(IpAddr, Option<&str>)> {
     Some((IpAddr::V6(ip), Some(zone)))
 }
 
-fn route_error(error: io::Error) -> io::Error {
-    if matches!(
-        error.raw_os_error(),
-        Some(libc::EHOSTUNREACH | libc::ENETUNREACH)
-    ) {
-        io::Error::new(
-            error.kind(),
-            format!(
-                "Couldn’t reach the other Mac over Thunderbolt. Check the cable and Local Network access. \
-                 To try SSH, turn off “Use a verified Thunderbolt data connection” in PairSync Settings → Sync \
-                 and try again. {error}"
-            ),
-        )
-    } else {
-        error
-    }
+/// The direct connection never opened, so nothing was sent on it. macOS reports
+/// a missing Local Network permission as an unreachable host.
+fn unreachable(error: &io::Error) -> bool {
+    use io::ErrorKind::*;
+    matches!(
+        error.kind(),
+        HostUnreachable | NetworkUnreachable | ConnectionRefused | TimedOut
+    )
 }
 
 impl Connection {
@@ -87,6 +79,22 @@ impl Connection {
         route: Route,
         cancel: &Cancellation,
     ) -> io::Result<Self> {
+        let open = |route| Self::attempt(host, control, artifact, route, cancel);
+        if let Some(connection) = open(route)? {
+            return Ok(connection);
+        }
+        // The peer closed its side too. Start again on the same pinned login.
+        open(Route::Ssh)?.ok_or_else(|| io::Error::other("SSH connection unavailable"))
+    }
+
+    /// None means that a direct connection could not be reached.
+    fn attempt(
+        host: &str,
+        control: Option<&Path>,
+        artifact: &Path,
+        route: Route,
+        cancel: &Cancellation,
+    ) -> io::Result<Option<Self>> {
         cancel.check()?;
         let host = ssh_host(host)?;
         if !artifact.is_absolute() {
@@ -131,15 +139,18 @@ impl Connection {
                 let bridge = bridge.unwrap();
                 ssh.write_all(&[Mode::Direct as u8])?;
                 ssh.write_all(&bridge.ip.octets())?;
-                Some(direct::pinned(&mut ssh, &bridge, peer, cancel).map_err(route_error)?)
+                match direct::pinned(&mut ssh, &bridge, peer, cancel) {
+                    Err(e) if unreachable(&e) => return Ok(None),
+                    pipe => Some(pipe?),
+                }
             }
         };
         wire::expect(&mut ssh, b"RDY!")?;
-        Ok(Self {
+        Ok(Some(Self {
             control: Control::Client(io::BufReader::with_capacity(64 * 1024, ssh)),
             data,
             pool: Default::default(),
-        })
+        }))
     }
 
     pub(crate) fn accept() -> io::Result<Self> {
@@ -254,29 +265,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pinned_route_failure_keeps_the_diagnostic_and_suggests_ssh() {
-        for code in [libc::EHOSTUNREACH, libc::ENETUNREACH] {
-            let error = io::Error::from_raw_os_error(code);
-            let diagnostic = error.to_string();
-            let kind = error.kind();
-            let failure = route_error(error);
-            assert_eq!(failure.kind(), kind);
-            let message = failure.to_string();
-            for detail in [
-                "Thunderbolt",
-                "Local Network",
-                "SSH",
-                "Settings → Sync",
-                &diagnostic,
-            ] {
-                assert!(message.contains(detail), "{message}");
-            }
+    fn only_an_unopened_direct_connection_falls_back_to_ssh() {
+        for code in [
+            libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+            libc::ECONNREFUSED,
+            libc::ETIMEDOUT,
+        ] {
+            assert!(unreachable(&io::Error::from_raw_os_error(code)));
         }
-        let cancelled = route_error(io::Error::from(io::ErrorKind::Interrupted));
-        assert_eq!(cancelled.kind(), io::ErrorKind::Interrupted);
-        assert!(!cancelled.to_string().contains("SSH"));
-        let rejected = route_error(io::Error::other("unexpected pinned SSH endpoint"));
-        assert_eq!(rejected.to_string(), "unexpected pinned SSH endpoint");
+        assert!(!unreachable(&io::ErrorKind::Interrupted.into()));
+        assert!(!unreachable(&io::Error::other(
+            "unexpected Thunderbolt endpoints"
+        )));
     }
 
     #[test]

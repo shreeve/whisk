@@ -108,7 +108,8 @@ struct ContentView: View {
             .alert("Whisk", isPresented: Binding(get: { workspace.error != nil }, set: { _ in workspace.error = nil })) {
                 Button("OK") {}
             } message: {
-                Text(workspace.error ?? "")
+                // The title already says Whisk. The log keeps the system error code.
+                Text((workspace.error ?? "").replacing(#/^Whisk: | \(os error \d+\)/#, with: ""))
             }
     }
 

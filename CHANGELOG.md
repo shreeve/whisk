@@ -13,7 +13,8 @@ Dates use Mountain Time.
 - Sync folders on this Mac and its drives in one pass. Copy each file as it is, move past anything that vanished or cannot be read, and list what was skipped. Nothing to recover after a stop: sync again. SSH transfers and **Verify contents after transfer** still use the staged method.
 - Compare local folders with every core. In Quick Mode, a file with the same size and date needs no further check unless its original changed in some other way since the copy was made. Repeating a sync of 60,000 unchanged files takes 0.4 seconds, against 1.6 for `rsync -a`. A 60,000-file backup with changes went from 41.5 to 3.2 seconds, against 13.
 - Show progress and results in one bar that keeps its height, so the file lists no longer move. SSH jobs fill one progress bar from start to finish.
-- Open the preview of a whole folder without asking first. Option-click still asks.
+- Open the preview of a whole folder without asking first. Option-click still asks. If items are checked only in the receiving folder, ask which was meant.
+- Name what is being checked, and any folder that holds up a comparison for two seconds.
 - Say **Everything matches** when there is nothing to do, without opening a preview. Previews list only the differences, with a count of items already the same.
 - Describe results in plain words, such as items added, replaced, or given new dates. **Show in Finder** opens the destination.
 - Fill the progress bar while rechecking reviewed items, and replace the moving bar when a total is known.
@@ -25,7 +26,7 @@ Dates use Mountain Time.
 - Distinguish Copy from Sync in the result and log. Show the number of copied items on success and retain uncertainty counts for interrupted jobs.
 - Label Copy preparation **Scanning source**. Offer **Update Details** on a complete preview containing only metadata changes. Choosing **Sync** approves the reviewed replacements. Only deletions, skipped conflicts, and an empty source need another checkbox. Choose to delete or keep extras in the open preview. Quick Mode and the default for extras stay in the main window.
 - Keep Whisk open if an SSH upload stops when the receiver runs out of space. Preserve the selection and require receiver confirmation before reporting an unchanged destination.
-- If the Thunderbolt data connection reports an unreachable host or network, show the system error, what to check, and how to choose SSH manually.
+- If the direct Thunderbolt connection cannot be opened, use SSH and explain in the log how to allow it.
 - Keep skipped-item history available after closing the inspection sheet or removing a completed receipt.
 - Inspect recovery evidence and logical sizes by path. Explicitly archive an eligible interruption, or remove a verified completed receipt.
 - Choose **Skip Conflicts & Review…** to compare again, protect affected items, and confirm the remaining changes.

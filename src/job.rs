@@ -1,10 +1,15 @@
 //! State shared only by workers belonging to one job.
 use std::io;
 use std::net::{Shutdown, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex, Weak,
 };
+use std::time::{Duration, Instant};
+
+/// A folder that takes this long is worth naming.
+const SLOW: Duration = Duration::from_secs(2);
 
 /// Logical work on this job. Only a verified receipt indicates success.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,6 +38,7 @@ pub enum Phase {
 struct State {
     cancelled: AtomicBool,
     progress: Mutex<Progress>,
+    reading: Mutex<Option<(PathBuf, Instant)>>,
     sockets: Mutex<Vec<Weak<TcpStream>>>,
 }
 
@@ -40,6 +46,17 @@ struct State {
 /// for the controller and workers. No signals or process-wide state are needed.
 #[derive(Clone, Debug, Default)]
 pub struct Cancellation(Arc<State>);
+
+#[test]
+fn only_a_slow_folder_is_named() {
+    let cancel = Cancellation::default();
+    cancel.reading(Some(Path::new("Library/Cloud")));
+    assert_eq!(cancel.waiting(), None);
+    std::thread::sleep(SLOW);
+    assert_eq!(cancel.waiting(), Some("Library/Cloud".into()));
+    cancel.reading(None);
+    assert_eq!(cancel.waiting(), None);
+}
 
 #[test]
 fn streaming_progress_can_outpace_the_last_receiver_snapshot() {
@@ -94,6 +111,19 @@ impl Cancellation {
     /// Does not acquire the review or execution lock.
     pub fn progress(&self) -> Progress {
         *self.0.progress.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Note the folder that a comparison needs next, or that it needs no more.
+    pub(crate) fn reading(&self, folder: Option<&Path>) {
+        *self.0.reading.lock().unwrap_or_else(|e| e.into_inner()) =
+            folder.map(|p| (p.to_owned(), Instant::now()));
+    }
+
+    /// The folder holding up the comparison, relative to both roots.
+    pub fn waiting(&self) -> Option<PathBuf> {
+        let reading = self.0.reading.lock().unwrap_or_else(|e| e.into_inner());
+        let (path, since) = reading.as_ref()?;
+        (since.elapsed() >= SLOW).then(|| path.clone())
     }
 
     pub(crate) fn report(&self, snapshot: Progress) {

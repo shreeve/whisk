@@ -117,7 +117,7 @@ Click **SSH**, enter `user@host` or a `~/.ssh/config` alias, then press Return. 
 
 If the check fails, Whisk keeps the original connection. Enter a literal IP address or clear the checkbox in the SSH dialog to use your chosen route. Custom ports, jump hosts, proxies, and explicit SSH interface bindings keep their configured routes. To switch after plugging or unplugging the cable, disconnect and reconnect. If a transfer was interrupted, check the destination and preview again.
 
-If browsing works but the Thunderbolt data connection reports **No route to host**, check the cable and **System Settings → Privacy & Security → Local Network** on the Mac running Whisk. To send the data through SSH, turn off **Settings → Sync → Use a verified Thunderbolt data connection** and start a fresh preview. Whisk never replays a transfer automatically.
+If the direct data connection cannot be opened, Whisk sends the data over SSH instead and says so in the log. This is slower. To allow the direct connection, turn on Whisk in **System Settings → Privacy & Security → Local Network** on the Mac running it, then reopen Whisk. This choice happens before any file data is sent. Whisk never replays a transfer automatically.
 
 If a name ending in `.local` fails, check the other Mac’s local hostname under **System Settings → General → Sharing**. A hostname can have a numeric suffix. For an unfamiliar host, confirm its fingerprint with the owner before trusting it. If the identity has changed, stop and investigate. **Details** shows the original message from SSH.
 
