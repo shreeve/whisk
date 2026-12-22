@@ -1,0 +1,329 @@
+import Quartz
+import SwiftUI
+
+/// Quick Look only gets a regular file. Never open an app, follow a link
+/// supplied by a peer, or start a sync to inspect a single item.
+struct FilePreview: Identifiable, Sendable {
+    let id = UUID()
+    let item: FileItem
+    let side: Side
+    let endpoint: SyncEndpoint
+
+    var needsConsent: Bool { endpoint.host != nil && item.size > 25_000_000 }
+
+    func load(allowLargeDownload: Bool = false) async throws -> PreviewFile {
+        try Task.checkCancellation()
+        guard !item.isDirectory, item.name.isItemName, item.size >= 0, endpoint.dir.isAbsoluteFolder,
+              item.path.utf8.elementsEqual((endpoint.dir.withSlash + item.name).utf8) else {
+            throw UserError("Select a file in the current folder.")
+        }
+        guard let host = endpoint.host else {
+            let url = URL(fileURLWithPath: item.path, isDirectory: false)
+            guard Self.regularFile(url), FileManager.default.isReadableFile(atPath: item.path) else {
+                throw UserError("Quick Look needs a readable file. Refresh the folder and try again.")
+            }
+            return PreviewFile(url: url)
+        }
+        guard !needsConsent || allowLargeDownload else {
+            throw UserError("Confirm the download before previewing this file.")
+        }
+        guard let version = item.remoteVersion else {
+            throw UserError("Quick Look needs a regular file. Refresh the folder and try again.")
+        }
+        let temp = FileManager.default.temporaryDirectory
+        if let free = try temp.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            .volumeAvailableCapacityForImportantUsage, item.size > free {
+            throw UserError("There isn’t enough free space on this Mac to preview this file.")
+        }
+        let dir = temp.appendingPathComponent("PairSync-Preview-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let file = PreviewFile(url: dir.appendingPathComponent(item.name, isDirectory: false), temporaryFolder: dir)
+        do {
+            try await host.preview(item, version: version, in: endpoint.dir, output: dir.path,
+                                   allowLarge: allowLargeDownload)
+            var info = stat()
+            guard lstat(file.url.path, &info) == 0, info.st_mode == S_IFREG | 0o400,
+                  info.st_nlink == 1, info.st_size == item.size else {
+                throw UserError("The preview file changed. Refresh the folder and try again.")
+            }
+            try Task.checkCancellation()
+            return file
+        } catch {
+            file.discardTemporaryCopy()
+            throw error
+        }
+    }
+
+    private static func regularFile(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG
+    }
+}
+
+/// SwiftUI may keep a dismissed sheet alive. Remove the download on close,
+/// with deinit as a fallback for cancellation and failed loads.
+final class PreviewFile: Sendable {
+    let url: URL
+    private let temporaryFolder: URL?
+
+    fileprivate init(url: URL, temporaryFolder: URL? = nil) {
+        self.url = url
+        self.temporaryFolder = temporaryFolder
+    }
+
+    func discardTemporaryCopy() {
+        if let temporaryFolder { try? FileManager.default.removeItem(at: temporaryFolder) }
+    }
+
+    deinit { discardTemporaryCopy() }
+}
+
+struct FilePreviewSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let request: FilePreview
+    @State private var confirmed = false
+    @State private var file: PreviewFile?
+    @State private var failure: String?
+
+    private var asking: Bool { request.needsConsent && !confirmed }
+
+    private var info: String {
+        "\(request.item.size.formattedFileSize)  ·  \(request.endpoint.host?.name.displayPath ?? "This Mac")"
+    }
+
+    var body: some View {
+        Group {
+            if asking {
+                downloadPrompt
+            } else {
+                preview
+            }
+        }
+        .foregroundStyle(Ink.text)
+        .background(Ink.canvas)
+        .onExitCommand(perform: close)
+        .task(id: confirmed) {
+            guard !asking else { return }
+            do {
+                let result = try await request.load(allowLargeDownload: confirmed)
+                try Task.checkCancellation()
+                file = result
+            } catch is CancellationError {
+                return
+            } catch {
+                failure = error.localizedDescription
+            }
+        }
+        .onDisappear { file?.discardTemporaryCopy() }
+    }
+
+    private var downloadPrompt: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 16) {
+                    SheetIcon(symbol: "square.and.arrow.down", tone: .neutral)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Download for Quick Look?")
+                            .font(.system(size: 20, weight: .semibold))
+                            .accessibilityAddTraits(.isHeader)
+                        Text("\(request.item.name.displayPath)  ·  \(info)")
+                            .foregroundStyle(Ink.secondary)
+                            .lineLimit(2).truncationMode(.middle)
+                            .help(request.item.size.exactFileSize)
+                            .accessibilityIdentifier("quicklook.name")
+                    }
+                }
+                Hairline()
+                Text("Download a temporary copy of this remote file? PairSync removes the copy when Quick Look closes.")
+                    .font(.system(size: 14)).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(27)
+            SheetFooter {
+                Spacer()
+                Button("Cancel", action: close)
+                    .keyboardShortcut(.defaultAction)
+                    .accessibilityIdentifier("quicklook.close")
+                    .buttonStyle(ActionStyle(.secondary))
+                Button("Download") { confirmed = true }
+                    .accessibilityIdentifier("quicklook.download")
+                    .buttonStyle(ActionStyle())
+            }
+        }
+        .frame(width: 524)
+    }
+
+    private var preview: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 14) {
+                FileIcon(fileName: request.item.name, size: 34)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(request.item.name.displayPath)
+                        .font(.system(size: 15, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(request.item.path.displayPath)
+                        .accessibilityIdentifier("quicklook.name")
+                    Text(info).foregroundStyle(Ink.secondary).lineLimit(1).truncationMode(.middle)
+                        .help(request.item.size.exactFileSize)
+                }
+                Spacer()
+                Button(file != nil || failure != nil ? "Done" : "Cancel", action: close)
+                    .keyboardShortcut(.defaultAction)
+                    .accessibilityIdentifier("quicklook.close")
+                    .buttonStyle(ActionStyle(.secondary, height: 32))
+            }
+            .padding(.horizontal, 20)
+            .frame(height: 68)
+            .background(ChromeBar())
+            Hairline()
+            if let failure {
+                ContentUnavailableView("Can’t preview this file", systemImage: "eye.slash",
+                                       description: Text(failure))
+            } else if let file {
+                QuickLookView(url: file.url)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ProgressView(request.endpoint.host == nil ? "Opening preview…" : "Downloading a temporary copy…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(width: 760, height: 550)
+    }
+
+    private func close() {
+        file?.discardTemporaryCopy()
+        dismiss()
+    }
+}
+
+private struct QuickLookView: NSViewRepresentable {
+    let url: URL
+
+    func makeNSView(context: Context) -> NSView {
+        guard let preview = QLPreviewView(frame: .zero, style: .normal) else {
+            return NSTextField(labelWithString: "Quick Look is unavailable.")
+        }
+        preview.shouldCloseWithWindow = false
+        preview.autostarts = false
+        preview.previewItem = url as NSURL
+        preview.setAccessibilityIdentifier("quicklook.content")
+        return preview
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {}
+
+    static func dismantleNSView(_ view: NSView, coordinator: ()) {
+        (view as? QLPreviewView)?.close()
+    }
+}
+
+// MARK: - Context menu deletion
+
+/// Confirmation is bound to the original host, directory and file identity.
+struct Deletion: Identifiable, Sendable {
+    let id = UUID()
+    let item: FileItem
+    let side: Side
+    let endpoint: SyncEndpoint
+    let revision: UUID
+    private let identity: Identity
+
+    private enum Identity: Equatable {
+        case local(folder: FileID, entry: FileVersion)
+        case remote(String)
+    }
+
+    init(item: FileItem, on side: Side, endpoint: SyncEndpoint, revision: UUID) async throws {
+        guard item.name.isItemName, item.path == endpoint.dir.withSlash + item.name else {
+            throw UserError("The item doesn't belong to this folder.")
+        }
+        self.item = item
+        self.side = side
+        self.endpoint = endpoint
+        self.revision = revision
+        identity = try await Self.inspect(item, in: endpoint)
+    }
+
+    private static func inspect(_ item: FileItem, in endpoint: SyncEndpoint) async throws -> Identity {
+        if let host = endpoint.host {
+            return .remote(try await host.versions([".", item.name], in: endpoint.dir))
+        }
+        guard let folder = try FileID.read(endpoint.dir, follow: true) else {
+            throw UserError("The item no longer exists. Refresh the folder.")
+        }
+        return .local(folder: folder, entry: try FileVersion(item.path))
+    }
+
+    func perform() async throws {
+        try Task.checkCancellation()
+        if case .remote(let versions) = identity, let host = endpoint.host {
+            try await host.remove(item.name, in: endpoint.dir, matching: versions)
+        } else {
+            guard try await Self.inspect(item, in: endpoint) == identity else {
+                throw UserError("The item changed after you selected it. Refresh the folder and try again.")
+            }
+            try Task.checkCancellation()
+            try FileManager.default.trashItem(at: URL(fileURLWithPath: item.path), resultingItemURL: nil)
+        }
+    }
+}
+
+struct DeleteSheet: View {
+    @Environment(Workspace.self) private var workspace
+    let request: Deletion
+
+    var body: some View {
+        let permanent = request.endpoint.host != nil
+        let name = request.item.name.displayPath
+        let folder = request.item.isDirectory
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 16) {
+                    SheetIcon(symbol: "trash", tone: permanent ? .danger : .warning)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(permanent ? "Delete “\(name)” permanently?" : "Move “\(name)” to Trash?")
+                            .font(.system(size: 20, weight: .semibold))
+                            .lineLimit(3).truncationMode(.middle)
+                            .accessibilityAddTraits(.isHeader)
+                        Text(request.endpoint.label.displayPath)
+                            .lineLimit(3).truncationMode(.middle).foregroundStyle(Ink.secondary)
+                    }
+                    .textSelection(.enabled)
+                    .help(request.item.path.displayPath)
+                }
+                Hairline()
+                if permanent {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(folder ? "This removes the folder and all of its contents." : "This permanently removes the file.")
+                            .fontWeight(.semibold).foregroundStyle(Ink.danger)
+                        Text("This SSH action bypasses the Trash. PairSync cannot undo it or recover the item.")
+                    }
+                } else {
+                    Text(folder ? "The folder and its contents will move to the Trash. You can restore them in Finder."
+                                : "Only this local file will move to the Trash. You can restore it in Finder.")
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(26)
+            SheetFooter {
+                Spacer()
+                Button("Cancel") { workspace.dismissSheet(id: request.id) }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(ActionStyle(.secondary))
+                    .accessibilityIdentifier("delete.cancel")
+                Button(permanent ? "Delete Permanently" : "Move to Trash", role: .destructive) {
+                    workspace.remove(request)
+                }
+                .buttonStyle(ActionStyle(.destructive))
+                .accessibilityIdentifier("delete.confirm")
+                .accessibilityHint(permanent ? "This action cannot be undone." : "Restore the item from the Trash in Finder.")
+            }
+        }
+        .font(.system(size: 14))
+        .foregroundStyle(Ink.text)
+        .frame(width: 544)
+        .background(Ink.canvas)
+        .onExitCommand { workspace.dismissSheet(id: request.id) }
+    }
+}

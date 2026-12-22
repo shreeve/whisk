@@ -1,0 +1,10 @@
+# Local design exports. Keep the current native screenshots in docs/.
+/Colors/
+/Dark/
+/Light/
+/Vectors/
+/PairSync-Design.pdf
+/DESIGN.md
+/README.md
+/SHA256SUMS
+/index.json
