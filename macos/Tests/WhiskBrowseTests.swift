@@ -5,11 +5,11 @@ import XCTest
 final class WhiskBrowseTests: XCTestCase {
     private func connect() async throws -> RemoteHost {
         let env = ProcessInfo.processInfo.environment
-        guard let name = env["PAIRSYNC_TEST_HOST"] else { throw XCTSkip("Run Scripts/test-remote.sh") }
-        let ssh = SSH(config: env["PAIRSYNC_TEST_SSH_CONFIG"], helper: try XCTUnwrap(env["PAIRSYNC_TEST_ENGINE"]))
+        guard let name = env["WHISK_TEST_HOST"] else { throw XCTSkip("Run Scripts/test-remote.sh") }
+        let ssh = SSH(config: env["WHISK_TEST_SSH_CONFIG"], helper: try XCTUnwrap(env["WHISK_TEST_ENGINE"]))
         var host = try XCTUnwrap(RemoteHost(name, ssh: ssh))
         let home = try await host.connect()
-        guard host.isThisMac, home == env["PAIRSYNC_TEST_HOME"], host.master?.address == "127.0.0.1"
+        guard host.isThisMac, home == env["WHISK_TEST_HOME"], host.master?.address == "127.0.0.1"
         else { throw UserError("Expected a disposable loopback SSH fixture.") }
         return host
     }

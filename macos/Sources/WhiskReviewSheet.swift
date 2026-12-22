@@ -15,7 +15,7 @@ extension WhiskRow {
         case "Excluded": return "Excluded"
         case "Special": return "Special file"
         case "ProtectedChild": return "Contains skipped items"
-        case "HardLink": return "Shared files differ"
+        case "HardLink": return "Shares a file with other names"
         case "PrivilegedMode": return "Special permissions"
         case "Directory": return "Matching folder"
         case "LinkEqual": return "Same link target"
@@ -23,10 +23,9 @@ extension WhiskRow {
         case "Size": return "Different sizes"
         case "Empty": return "Both empty"
         case "QuickMatch": return "Size and date match"
-        case "HeadMismatch", "TailMismatch", "ContentMismatch": return "Contents differ"
+        case "HeadMismatch", "ContentMismatch": return "Contents differ"
         case "ContentEqual": return "Same contents"
         case "SkippedConflict": return "Skipped"
-        case "ConflictAlias": return "Linked to a skipped item"
         default: return reason
         }
     }
@@ -83,28 +82,18 @@ struct WhiskReviewSheet: View {
         ["Conflict", "Delete", "Replace", "Metadata", "Add", "Protect", "Keep"].filter { summary.counts[$0] != nil }
     }
     private var title: String {
-        if summary.skippedConflicts > 0 { return "Remaining changes" }
-        return review.intent == .copy ? "Copy preview" : "Sync preview"
+        summary.skippedConflicts > 0 ? "Remaining changes" : "Sync preview"
     }
     // Only the complete, unreduced plan can offer this combined confirmation.
     private var detailsOnly: Bool {
         summary.conflicts == 0 && summary.skippedConflicts == 0 && summary.deletions == 0 &&
             summary.changes > 0 && summary.counts["Metadata"] == summary.changes
     }
-    // Choosing the action accepts responsibility for other writers. The engine
-    // still checks each item's identity and stops if one changed.
-    private var applyConsent: WhiskConsent {
-        var approved = consent
-        approved.quiescent = true
-        return approved
-    }
     private var applyTitle: String {
         if detailsOnly { return "Update Details" }
         if summary.deletions > 0 { return "Sync & Delete \(summary.deletions.formatted())" }
-        return review.intent == .copy ? "Copy" : "Sync"
+        return "Sync"
     }
-    // A one-pass sync moves past anything that changes. The staged method stops.
-    private var quietNotice: String { review.onePass ? "" : " Avoid changing either folder until it finishes." }
     private var warning: String {
         if let failure { return failure }
         if summary.conflicts > 0 {
@@ -112,16 +101,16 @@ struct WhiskReviewSheet: View {
                 "Items in conflict can’t be synced. Skip them to continue with the rest."
         }
         if detailsOnly {
-            return "Only dates or permissions will change. File contents stay the same.\(quietNotice)"
+            return "Only dates or permissions will change. File contents stay the same."
         }
-        if summary.requiresQuiet {
+        if summary.changesExisting {
             if summary.deletions == 0 && summary.counts["Replace", default: 0] == 0 {
-                return "Only dates or permissions of existing items will change. Their contents stay the same.\(quietNotice)"
+                return "Only dates or permissions of existing items will change. Their contents stay the same."
             }
             let changes = summary.deletions == 0 ? "Replaced files" : "Replacements and deletions"
             let recount = review.requestedDeletions.map { $0 != summary.deletions } == true && consent.deletions == 0
             return recount ? "The full count is \(summary.deletions.formatted()). Check the list, then confirm. \(changes) do not go to the Trash." :
-                "\(changes) do not go to the Trash.\(quietNotice)"
+                "\(changes) do not go to the Trash."
         }
         if summary.skippedConflicts > 0 && summary.changes == 0 { return "No changes remain after skipping conflicts." }
         if summary.changes == 0 && review.extras > 0 {
@@ -135,8 +124,7 @@ struct WhiskReviewSheet: View {
     /// Fit a short list without a large empty area.
     private var height: CGFloat { 400 + 33 * CGFloat(min(max(summary.different, 3), 9)) }
     private var needsConfirmations: Bool {
-        !warning.isEmpty || summary.skippedConflicts > 0 || (!plan.checksum && !summary.quickAvailable) ||
-            (summary.conflicts == 0 && review.extras > 0 && review.intent != .copy)
+        !warning.isEmpty || summary.skippedConflicts > 0 || (summary.conflicts == 0 && review.extras > 0)
     }
 
     var body: some View {
@@ -167,11 +155,10 @@ struct WhiskReviewSheet: View {
                         .accessibilityIdentifier("review.skipConflicts")
                 } else if summary.changes > 0 {
                     Button(applyTitle) {
-                        workspace.apply(review, consent: applyConsent)
+                        workspace.apply(review, consent: consent)
                     }
                     .buttonStyle(ActionStyle(summary.deletions > 0 ? .destructive : .primary))
-                    .disabled(updating || loading || failure != nil || !review.permits(applyConsent))
-                    .accessibilityHint(summary.requiresQuiet ? quietNotice : "")
+                    .disabled(updating || loading || failure != nil || !review.permits(consent))
                     .accessibilityIdentifier("review.apply")
                 }
             }
@@ -215,7 +202,7 @@ struct WhiskReviewSheet: View {
 
     private var header: some View {
         HStack(spacing: 14) {
-            SheetIcon(symbol: review.intent == .copy ? "doc.on.doc" : "arrow.left.arrow.right",
+            SheetIcon(symbol: "arrow.left.arrow.right",
                       tone: summary.deletions > 0 || summary.conflicts > 0 ? .warning : .neutral, size: 42)
             VStack(alignment: .leading, spacing: 5) {
                 Text(title)
@@ -367,18 +354,15 @@ struct WhiskReviewSheet: View {
                 .fontWeight(danger ? .semibold : .regular)
                 .foregroundStyle(danger ? Ink.danger : Ink.secondary)
             }
-            if !plan.checksum && !summary.quickAvailable {
-                Text("Dates were not exact enough, so Whisk compared the contents.").foregroundStyle(Ink.secondary)
-            }
             if summary.skippedConflicts > 0 && summary.changes > 0 {
                 Toggle(summary.skippedConflicts == 1 ? "Skip the conflicting item and its contents." :
-                       "Skip \(summary.skippedConflicts.formatted()) items in conflict, with everything inside or linked to them.", isOn: Binding(
+                       "Skip \(summary.skippedConflicts.formatted()) items in conflict, with everything inside them.", isOn: Binding(
                     get: { consent.skippedConflicts == summary.skippedConflicts },
                     set: { consent.skippedConflicts = $0 ? summary.skippedConflicts : 0 }
                 )).accessibilityIdentifier("review.confirmSkipped")
             }
             if summary.conflicts == 0 {
-                if review.extras > 0 && review.intent != .copy { extras }
+                if review.extras > 0 { extras }
                 if summary.requiresEmptyConfirmation {
                     Toggle("The source is empty. Delete these items from the receiving folder anyway.", isOn: $consent.confirmEmpty)
                         .accessibilityIdentifier("review.empty")
@@ -662,186 +646,5 @@ struct SyncPromptView: View {
         .frame(height: CGFloat(min(prompt.items.count, 7)) * 32)
         .padding(.vertical, 8)
         .controlFocus()
-    }
-}
-
-// MARK: - Recovery and acknowledgment
-
-struct InspectionSheet: View {
-    @Environment(Workspace.self) private var workspace
-    let prompt: InspectionPrompt
-    @State private var input = ""
-    @FocusState private var editing: Bool
-
-    var body: some View {
-        let id = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Inspect job by ID").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                Text("Destination: \(prompt.target.label.displayPath)").textSelection(.enabled)
-                Text("Enter the job ID from the receiver’s message or the sync log. Inspection leaves the lock in place.")
-                TextField("32-digit hexadecimal job ID", text: $input)
-                    .monospaced().focused($editing).controlFocus()
-                    .accessibilityIdentifier("inspection.id")
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(26)
-            SheetFooter {
-                if workspace.lastJob != nil {
-                    Button("Manage Last Job…") { workspace.manageLastJob(prompt) }
-                        .buttonStyle(ActionStyle(.secondary))
-                        .accessibilityIdentifier("inspection.last")
-                }
-                Spacer()
-                Button("Cancel") { workspace.dismissSheet(id: prompt.id) }
-                    .keyboardShortcut(.cancelAction).buttonStyle(ActionStyle(.secondary))
-                Button("Inspect") { workspace.inspectJob(id: id, prompt: prompt) }
-                    .keyboardShortcut(.defaultAction).buttonStyle(ActionStyle())
-                    .disabled(!WhiskRecord.validID(id)).accessibilityIdentifier("inspection.submit")
-            }
-        }
-        .frame(width: 500).foregroundStyle(Ink.text).background(Ink.canvas)
-        .onAppear { editing = true }
-    }
-}
-
-struct InterruptionSheet: View {
-    @Environment(Workspace.self) private var workspace
-    let review: InterruptionReview
-    @State private var confirmed = false
-    @State private var offset = 0
-    @State private var rows: [WhiskRecoveryEntry] = []
-    @State private var failure: String?
-    private let limit = 100
-
-    private var evidence: some View {
-        let count = review.info.entries
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Paths \(offset + 1)–\(min(count, offset + limit)) of \(count)").fontWeight(.medium)
-                Spacer()
-                if count > limit {
-                    Button("Previous") { offset -= limit }.disabled(offset == 0).controlFocus()
-                    Button("Next") { offset += limit }.disabled(offset + limit >= count).controlFocus()
-                }
-            }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    if let failure { Text(failure).foregroundStyle(Ink.caution) }
-                    ForEach(rows.indices, id: \.self) { i in
-                        let row = rows[i]
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("\(row.state) · \(row.action) · \(row.path.displayPath)")
-                                .foregroundStyle(row.state == "Uncertain" ? Ink.caution : Ink.text)
-                            Text("Expected: \(row.expected.displayPath)")
-                            Text("Destination: \(row.observed?.displayPath ?? "No confirmed entry")")
-                            if let slot = row.slot, let details = row.private {
-                                Text("Private: \(slot.displayPath) · \(details.displayPath)")
-                            }
-                            Text(row.installed ? "Installation recorded" : "No installation record").foregroundStyle(Ink.secondary)
-                        }
-                    }
-                }
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .frame(height: 86)
-            .controlFocus()
-            .id(offset)
-        }
-        .font(.system(size: 13))
-        .task(id: offset) {
-            rows = []
-            failure = nil
-            do {
-                let page = try await review.job.recoveryPage(offset: offset, limit: limit)
-                try Task.checkCancellation()
-                rows = page
-            } catch {
-                if !Task.isCancelled { failure = error.localizedDescription }
-            }
-        }
-    }
-
-    private var confirmation: String {
-        switch review.operation {
-        case .dispose: "I want to permanently delete this completed job’s receipt."
-        case .archive: "I reviewed the uncertain paths and want to release the lock."
-        default: "I reviewed the destination and want to release this job’s lock."
-        }
-    }
-
-    var body: some View {
-        let receipt = review.receipt
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                Text(receipt.complete ? "Review completed transfer" : "Review interrupted transfer")
-                    .font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Job: \(review.record.id)").monospaced()
-                        Text("Destination: \(review.target.label.displayPath)")
-                        Text("Recovery: \(review.target.machine):\(review.info.path.displayPath)")
-                        if let archive = review.info.archive {
-                            Text("Archive to: \(archive.displayPath)")
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-                }
-                .frame(height: 104)
-                Hairline()
-                Text(receipt.publicationSummary)
-                HStack {
-                    Text("\(receipt.staged) staged · \(receipt.uncertain) uncertain")
-                    SkippedItemsButton(paths: receipt.skipped, total: receipt.skippedCount, job: review.job)
-                }
-                Text("Journal: \(review.info.journalBytes.exactFileSize) · \(review.info.retainedCount) private entries · \(review.info.retainedBytes.exactFileSize) logical")
-                if review.info.entries > 0 { evidence }
-                switch review.operation {
-                case .dispose:
-                    Text("Deleting this receipt removes its two logs. You won’t be able to inspect this job again. Destination files and other recovery data stay in place.")
-                case .archive:
-                    Text("Whisk cannot confirm every change. Check the destination and private files before releasing the lock. Archiving keeps all evidence. The job stays incomplete. Nothing resumes or rolls back.")
-                        .foregroundStyle(Ink.caution)
-                case .acknowledge:
-                    Text("Acknowledging lets new transfers use this recovery folder. The job stays incomplete. All private files and visible changes stay in place. Nothing will resume or roll back.")
-                case nil:
-                    Text(receipt.uncertain > 0
-                         ? "Some entries are uncertain. Preserve the recovery folder and check the destination."
-                         : "This job has no pending lock to release. Keep the recovery files.")
-                        .foregroundStyle(Ink.caution)
-                        .accessibilityIdentifier("interruption.blocked")
-                }
-                if review.operation != nil {
-                    Toggle(confirmation, isOn: $confirmed)
-                        .toggleStyle(.checkbox).controlFocus()
-                        .accessibilityIdentifier("interruption.confirm")
-                }
-            }
-            .fixedSize(horizontal: false, vertical: true)
-            .font(.system(size: 14))
-            .padding(26)
-            SheetFooter {
-                Spacer()
-                Button(review.operation != nil ? "Cancel" : "Close") { workspace.dismissSheet(id: review.id) }
-                    .keyboardShortcut(.defaultAction).buttonStyle(ActionStyle(.secondary))
-                    .accessibilityIdentifier("interruption.cancel")
-                if let operation = review.operation {
-                    let title = switch operation {
-                    case .acknowledge: "Acknowledge Interruption"
-                    case .archive: "Archive and Release Lock"
-                    case .dispose: "Delete Receipt"
-                    }
-                    Button(title) { workspace.manage(review, operation: operation, confirmed: confirmed) }
-                        .buttonStyle(ActionStyle(.destructive))
-                        .disabled(!confirmed || (review.info.entries > 0 && rows.isEmpty))
-                        .accessibilityIdentifier("interruption.\(String(describing: operation))")
-                }
-            }
-        }
-        .frame(width: 600)
-        .foregroundStyle(Ink.text).background(Ink.canvas)
-        .onExitCommand { workspace.dismissSheet(id: review.id) }
     }
 }

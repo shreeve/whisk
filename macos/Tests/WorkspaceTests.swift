@@ -3,8 +3,6 @@ import XCTest
 
 // Typed projections keep test failures specific to the expected sheet.
 extension Workspace {
-    var interruption: InterruptionReview? { if case .interruption(let value) = sheet { value } else { nil } }
-    var inspectionPrompt: InspectionPrompt? { if case .inspection(let value) = sheet { value } else { nil } }
     var filePreview: FilePreview? { if case .preview(let value) = sheet { value } else { nil } }
     var deletion: Deletion? { if case .deletion(let value) = sheet { value } else { nil } }
     var folderPrompt: SyncPrompt? { if case .prompt(let p) = sheet, p.plan.scope == .folder { p } else { nil } }
@@ -20,13 +18,12 @@ final class WorkspaceTests: XCTestCase {
         try write(root + "/left/café", "new")
         try write(root + "/left/.hidden")
         try write(root + "/right/stale")
-        let key = "PairSyncTests.\(UUID())"
+        let key = "WhiskTests.\(UUID())"
         let defaults = try XCTUnwrap(supplied ?? UserDefaults(suiteName: key))
         addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: key) }
         // Most of these tests cover the optional confirmation. It starts off.
         if defaults.object(forKey: "confirmNewCopies") == nil { defaults.set(true, forKey: "confirmNewCopies") }
-        let ws = Workspace(leftPath: root + "/left", rightPath: root + "/right", defaults: defaults,
-                           recovery: RecoveryStore(root: URL(fileURLWithPath: root + "/recovery")))
+        let ws = Workspace(leftPath: root + "/left", rightPath: root + "/right", defaults: defaults)
         try await waitFor { ws.canPreview }
         return ws
     }
@@ -138,7 +135,7 @@ final class WorkspaceTests: XCTestCase {
     }
 
     func testCopyConfirmationIsImmediateAndOptOutRequiresApproval() async throws {
-        let domain = "PairSyncCopy.\(UUID())"
+        let domain = "WhiskTestCopy.\(UUID())"
         let prefs = try XCTUnwrap(UserDefaults(suiteName: domain))
         defer { prefs.removePersistentDomain(forName: domain) }
         let ws = try await workspace(defaults: prefs)
@@ -165,14 +162,14 @@ final class WorkspaceTests: XCTestCase {
         ws.copySelection()
         ws.confirm(try XCTUnwrap(ws.copyPrompt), dontAskAgain: true)
         try await waitFor { ws.canPreview }
-        XCTAssertTrue(ws.transferResult?.verified == true)
+        XCTAssertNotNil(ws.transferResult, ws.error ?? ws.status)
         let reopened = try await workspace(defaults: prefs)
         XCTAssertFalse(reopened.confirmNewCopies)
         reopened.left.selectAll()
         reopened.copySelection()
         XCTAssertNil(reopened.copyPrompt)
         try await waitFor { reopened.canPreview }
-        XCTAssertTrue(reopened.transferResult?.verified == true)
+        XCTAssertNotNil(reopened.transferResult)
         reopened.confirmNewCopies = true
         XCTAssertTrue(prefs.bool(forKey: "confirmNewCopies"))
         reopened.syncNow()
@@ -207,10 +204,9 @@ final class WorkspaceTests: XCTestCase {
             ws.apply(review)
             XCTAssertEqual(ws.review?.id, review.id)
             XCTAssertFalse(ws.isWorking)
-            XCTAssertNil(try FileID.read(ws.recovery.root.path))
             if deleting { ws.quickMode = false } else { ws.deleteExtras = true }
             XCTAssertNil(ws.review)
-            ws.apply(review, consent: WhiskConsent(quiescent: true, deletions: 1))
+            ws.apply(review, consent: WhiskConsent(deletions: 1))
             XCTAssertFalse(ws.isWorking)
             XCTAssertTrue(FileManager.default.fileExists(atPath: right + "/.extra"))
         }
@@ -244,7 +240,7 @@ final class WorkspaceTests: XCTestCase {
 
             ws.reviewExtras(kept, deleting: true)
             XCTAssertEqual(ws.review?.id, kept.id, "The sheet stays open while comparing")
-            ws.apply(kept, consent: WhiskConsent(quiescent: true))
+            ws.apply(kept, consent: WhiskConsent())
             try await waitFor { !ws.isWorking }
             let mirrored = try XCTUnwrap(ws.review, ws.error ?? "")
             XCTAssertNotEqual(mirrored.id, kept.id)
@@ -252,8 +248,8 @@ final class WorkspaceTests: XCTestCase {
             XCTAssertEqual(mirrored.summary.deletions, nested ? 4 : 1)
             XCTAssertEqual(mirrored.requestedDeletions, 1)
             XCTAssertFalse(ws.deleteExtras)
-            ws.apply(kept, consent: WhiskConsent(quiescent: true))
-            ws.apply(mirrored, consent: WhiskConsent(quiescent: true))
+            ws.apply(kept, consent: WhiskConsent())
+            ws.apply(mirrored, consent: WhiskConsent())
             XCTAssertEqual(ws.review?.id, mirrored.id)
             XCTAssertFalse(ws.isWorking)
 
@@ -264,15 +260,14 @@ final class WorkspaceTests: XCTestCase {
             let restored = try XCTUnwrap(ws.review, ws.error ?? "Returning to additions must not start a transfer")
             XCTAssertEqual(restored.summary.deletions, 0)
             XCTAssertNil(ws.transferResult)
-            XCTAssertNil(try FileID.read(ws.recovery.root.path))
             XCTAssertFalse(FileManager.default.fileExists(atPath: right + "/new"))
 
             ws.reviewExtras(restored, deleting: true)
             try await waitFor { !ws.isWorking }
             let last = try XCTUnwrap(ws.review, ws.error ?? "")
-            ws.apply(last, consent: WhiskConsent(quiescent: true, deletions: last.summary.deletions))
+            ws.apply(last, consent: WhiskConsent(deletions: last.summary.deletions))
             try await waitFor { !ws.isWorking && ws.right.isReady }
-            XCTAssertEqual(ws.transferResult?.verified, true, ws.error ?? ws.status)
+            XCTAssertNotNil(ws.transferResult, ws.error ?? ws.status)
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: right).sorted(), ["new", "same"])
             XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/stale"), "Deletion left the selection's scope")
             XCTAssertFalse(ws.deleteExtras)
@@ -302,7 +297,7 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/album/extra"))
     }
 
-    func testDefaultSyncKeepsExtrasAndPreservesArchives() async throws {
+    func testDefaultSyncKeepsExtras() async throws {
         let ws = try await workspace()
         try createFolder(ws.left.path + "/album")
         try createFolder(ws.right.path + "/album")
@@ -319,19 +314,12 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(review.firstPage.filter { $0.action == "Keep" }.map(\.path), ["album/extra"])
         XCTAssertEqual(review.plan.mode, .update)
         XCTAssertEqual(review.summary.deletions, 0)
-        let archive = try ws.recovery.openFolder().appending(path: "2026-01-01/Before")
-        try createFolder(archive.path)
-        try write(archive.path + "/important", "saved")
-        ws.apply(review, consent: WhiskConsent(quiescent: true))
+        ws.apply(review, consent: WhiskConsent())
         try await waitFor { !ws.isWorking && ws.right.isReady }
-        XCTAssertTrue(ws.transferResult?.verified == true, ws.error ?? ws.status)
+        XCTAssertNotNil(ws.transferResult, ws.error ?? ws.status)
         XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/album/extra"))
         XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/album/new"))
-        XCTAssertEqual(try String(contentsOf: archive.appending(path: "important"), encoding: .utf8), "saved")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: ws.right.path + "/album").sorted(), ["extra", "new"])
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: ws.recovery.root.path), ["2026-01-01"],
-                       "A sync on this Mac keeps no job records")
-        XCTAssertTrue(ws.outstandingJobs.isEmpty)
     }
 
     func testCopyLabelChecksBothPanesAndNeverOverwritesALateArrival() async throws {
@@ -343,7 +331,7 @@ final class WorkspaceTests: XCTestCase {
         ws.copySelection(skippingConfirmation: true)
         try await waitFor { !ws.isWorking }
         XCTAssertNil(ws.review)
-        XCTAssertEqual(ws.transferResult?.skippedItems, [.init(path: "café", kind: .exists)])
+        XCTAssertEqual(ws.transferResult?.receipt.skipped, [.init(path: "café", kind: "already at the destination")])
         XCTAssertTrue(ws.statusNeedsAttention)
         XCTAssertEqual(try String(contentsOfFile: ws.right.path + "/café", encoding: .utf8), "late arrival")
         ws.right.refresh()
@@ -383,14 +371,15 @@ final class WorkspaceTests: XCTestCase {
         ws.left.selectAll()
         ws.copySelection(skippingConfirmation: true)
         try await waitFor { !ws.isWorking && ws.right.isReady }
-        XCTAssertEqual(ws.transferResult?.verified, true)
+        XCTAssertNotNil(ws.transferResult)
         XCTAssertNil(ws.review)
         XCTAssertNil(ws.transferProgress)
-        XCTAssertEqual(ws.transferResult?.bytes, 3)
+        XCTAssertEqual(ws.transferResult?.receipt.bytes, 3)
         XCTAssertEqual(ws.status, "Copy completed")
         XCTAssertEqual(ws.transferResult?.title, ws.status)
         XCTAssertTrue(try XCTUnwrap(ws.transferResult).detail.hasPrefix("1 item copied to "))
         XCTAssertEqual(ws.log.entries.last?.message, "✓ Copy completed • 1 item copied to right  ·  3B")
+        XCTAssertTrue(ws.log.entries.contains { $0.message.hasPrefix("In Terminal: whisk '") && $0.message.contains("/left/café' ") })
     }
 
     func testCompletionListsSkippedItemsWithoutOpeningLog() async throws {
@@ -403,14 +392,14 @@ final class WorkspaceTests: XCTestCase {
         ws.left.selectAll()
         ws.copySelection(skippingConfirmation: true)
         try await waitFor { !ws.isWorking && ws.right.isReady }
-        XCTAssertEqual(ws.transferResult?.skippedItems, [.init(path: "project/pipe", kind: .pipe)])
+        XCTAssertEqual(ws.transferResult?.receipt.skipped, [.init(path: "project/pipe", kind: "named pipe")])
         XCTAssertTrue(ws.log.entries.contains { $0.message.contains("project/pipe") })
         XCTAssertFalse(ws.log.isVisible)
         XCTAssertNil(try FileID.read(ws.right.path + "/project/pipe"))
     }
 
     func testLogVisibilityRemembersBothChoices() async throws {
-        let domain = "PairSyncLog.\(UUID())"
+        let domain = "WhiskTestLog.\(UUID())"
         let preferences = try XCTUnwrap(UserDefaults(suiteName: domain))
         defer { preferences.removePersistentDomain(forName: domain) }
         let first = TransferLog(defaults: preferences)
@@ -432,12 +421,12 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(review.summary.bytes, 7)
         ws.apply(review)
         try await waitFor { !ws.isWorking && ws.right.isReady }
-        XCTAssertEqual(ws.transferResult?.bytes, 7)
+        XCTAssertEqual(ws.transferResult?.receipt.bytes, 7)
         XCTAssertNil(ws.transferProgress)
     }
 
     func testViewSizeDefaultsToLargeAndPersistsWithoutChangingTheTransfer() async throws {
-        let domain = "PairSyncSize.\(UUID())"
+        let domain = "WhiskTestSize.\(UUID())"
         let preferences = try XCTUnwrap(UserDefaults(suiteName: domain))
         defer { preferences.removePersistentDomain(forName: domain) }
         let ws = try await workspace(defaults: preferences)
@@ -479,7 +468,7 @@ final class WorkspaceTests: XCTestCase {
         try await waitFor { !ws.isWorking }
         let replacement = try XCTUnwrap(ws.review)
         XCTAssertEqual(replacement.summary.counts["Replace"], 1)
-        ws.apply(replacement, consent: WhiskConsent(quiescent: true))
+        ws.apply(replacement, consent: WhiskConsent())
         XCTAssertTrue(updates.postponeIfBusy { completions.append(ws.status) })
         try await waitFor { ws.canPreview && completions.count == 2 }
         XCTAssertEqual(completions, ["Sync completed", "Sync completed"])
@@ -653,7 +642,7 @@ final class WorkspaceTests: XCTestCase {
 
     func testWideListingKeepsFinderOrderOnTiesAndSelectionAcrossSorts() async throws {
         let root = try temporaryDirectory()
-        let count = ProcessInfo.processInfo.environment["PAIRSYNC_WIDE_PROFILE"] == "1" ? 32_768 : 128
+        let count = ProcessInfo.processInfo.environment["WHISK_WIDE_PROFILE"] == "1" ? 32_768 : 128
         let stamp = Date(timeIntervalSince1970: 1_700_000_000)
         for name in ["folder2", "folder10"] {
             try createFolder(root + "/" + name)
@@ -701,10 +690,7 @@ final class WorkspaceTests: XCTestCase {
         if count > 128 {
             let plan = try SyncPlan(from: pane.endpoint, to: SyncEndpoint(dir: temporaryDirectory()),
                                     mode: .update, scope: .folder)
-            let preview = try await plan.preview(summaryOnly: true)
-            let review = WhiskReview(job: preview.job, plan: plan, intent: .preview, verify: false,
-                                     leftRevision: UUID(), rightRevision: UUID(), summary: preview.summary,
-                                     firstPage: try await preview.job.page(offset: 0, limit: WhiskReview.pageSize))
+            let review = try await plan.compared().review
             for term in ["FILE", "file32767", "absent"] {
                 let began = ContinuousClock.now
                 let page = try await review.filteredPage(action: "", search: term, offset: 0)
@@ -952,11 +938,10 @@ final class WorkspaceTests: XCTestCase {
         try await waitFor { !ws.isWorking }
         XCTAssertEqual(ws.direction, .rightToLeft)
         XCTAssertEqual(ws.review?.intent, .preview)
-        XCTAssertNil(try FileID.read(ws.recovery.root.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: ws.left.path + "/stale"))
     }
 
-    func testQuickSyncBothComparisonSettingsAndDirectionsRequireOccupiedApprovalAndVerifyReceipt() async throws {
+    func testQuickSyncShowsReplacementsBeforeAnythingChanges() async throws {
         for checksum in [false, true] {
             for direction in SyncDirection.allCases {
                 let ws = try await workspace()
@@ -979,35 +964,19 @@ final class WorkspaceTests: XCTestCase {
                 let review = try XCTUnwrap(ws.review)
                 XCTAssertEqual(review.plan.checksum, checksum)
                 XCTAssertEqual(review.verify, ws.verifyContents)
-                XCTAssertTrue(review.summary.requiresQuiet)
-                ws.apply(review)
-                XCTAssertFalse(ws.isWorking)
+                XCTAssertTrue(review.summary.changesExisting)
                 XCTAssertEqual(try String(contentsOfFile: output, encoding: .utf8), "old destination content")
-                ws.apply(review, consent: WhiskConsent(quiescent: true))
+                ws.apply(review)
                 try await waitFor { !ws.isWorking && ws.destination.isReady }
                 XCTAssertNil(ws.error)
                 XCTAssertEqual(ws.status, "Sync completed")
-                XCTAssertTrue(ws.outstandingJobs.isEmpty)
                 let result = try XCTUnwrap(ws.transferResult)
-                XCTAssertTrue(result.verified)
-                XCTAssertTrue(result.detail.hasSuffix("1 added") || result.detail.hasSuffix("1 replaced"), result.detail)
+                                XCTAssertTrue(result.detail.hasSuffix("1 added") || result.detail.hasSuffix("1 replaced"), result.detail)
                 XCTAssertEqual(result.destination, ws.destination.endpoint)
                 XCTAssertTrue(item.size == 0 || result.detail.contains(item.size.formattedFileSize), result.detail)
                 XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: output)),
                                try Data(contentsOf: URL(fileURLWithPath: item.path)))
                 XCTAssertTrue(ws.source.selection.isEmpty)
-                guard ws.verifyContents else {
-                    XCTAssertNil(try FileID.read(ws.recovery.root.path), "One pass keeps no job records")
-                    continue
-                }
-                let receipts = try FileManager.default.contentsOfDirectory(atPath: ws.recovery.root.path)
-                let record = try XCTUnwrap(receipts.first { $0.hasPrefix(".whisk-complete-") })
-                let outcome = try await WhiskJob().inspect(destination: ws.destination.path, recovery: ws.recovery.root.path,
-                                                           id: String(record.dropFirst(".whisk-complete-".count)))
-                XCTAssertTrue(outcome.complete)
-                XCTAssertEqual(outcome.published, 1)
-                XCTAssertEqual(outcome.publishedBytes, item.size)
-                XCTAssertEqual(outcome.uncertain, 0)
                 ws.source.selectAll()
                 XCTAssertNil(ws.transferResult, "A new selection should reveal the mode and direction controls")
                 ws.source.refresh()
@@ -1028,14 +997,16 @@ final class WorkspaceTests: XCTestCase {
         ws.apply(review)
         try await waitFor { !ws.isWorking }
         XCTAssertNil(ws.error)
-        XCTAssertEqual(ws.transferResult?.skippedItems, [.init(path: "café", kind: .taken)])
+        XCTAssertEqual(ws.transferResult?.receipt.skipped, [.init(path: "café", kind: "changed at the destination")])
         XCTAssertEqual(ws.status, "Sync completed with skips")
         XCTAssertTrue(ws.statusNeedsAttention)
         XCTAssertFalse(ws.left.selection.isEmpty, "Keep the selection so another sync is one click away")
         XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), "late arrival")
     }
 
-    func testSyncCopiesFilesAsTheyAreNow() async throws {
+    /// A changed source is copied as it is now. A file changed at the
+    /// destination after the review stays, and is listed.
+    func testSyncMovesPastLateEdits() async throws {
         for sourceChanged in [true, false] {
             let ws = try await workspace()
             defer { ws.stop() }
@@ -1049,13 +1020,13 @@ final class WorkspaceTests: XCTestCase {
             try await waitFor { !ws.isWorking }
             let review = try XCTUnwrap(ws.review)
             try write(sourceChanged ? ws.left.path + "/" + name : target, "late edit")
-            ws.apply(review, consent: WhiskConsent(quiescent: true))
+            ws.apply(review, consent: WhiskConsent())
             try await waitFor { !ws.isWorking }
             XCTAssertNil(ws.error)
-            XCTAssertTrue(ws.log.entries.last?.message.hasPrefix("✓") == true)
-            XCTAssertEqual(try String(contentsOfFile: target, encoding: .utf8),
-                           try String(contentsOfFile: ws.left.path + "/" + name, encoding: .utf8))
-            if sourceChanged { XCTAssertEqual(try String(contentsOfFile: target, encoding: .utf8), "late edit") }
+            XCTAssertEqual(ws.transferResult?.receipt.skipped,
+                           sourceChanged ? [] : [.init(path: name, kind: "changed at the destination")])
+            XCTAssertEqual(ws.statusNeedsAttention, !sourceChanged)
+            XCTAssertEqual(try text(target), "late edit")
         }
     }
 
@@ -1075,7 +1046,6 @@ final class WorkspaceTests: XCTestCase {
         let first = try XCTUnwrap(ws.review)
         XCTAssertEqual(first.intent, .preview)
         XCTAssertEqual(first.summary.deletions, 1)
-        XCTAssertNil(try FileID.read(ws.recovery.root.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: extra))
         ws.dismissSheet(id: first.id)
         ws.apply(first)
@@ -1087,14 +1057,14 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertNotEqual(first.id, second.id)
         XCTAssertEqual(second.summary.deletions, 1)
         XCTAssertEqual(second.firstPage.filter { $0.action == "Delete" }.map(\.path), ["selected/extra"])
-        for consent in [WhiskConsent(quiescent: true), WhiskConsent(deletions: 1), WhiskConsent(quiescent: true, deletions: 2)] {
+        for consent in [WhiskConsent(), WhiskConsent(deletions: 2)] {
             ws.apply(second, consent: consent)
             XCTAssertFalse(ws.isWorking)
             XCTAssertTrue(FileManager.default.fileExists(atPath: extra))
         }
-        ws.apply(second, consent: WhiskConsent(quiescent: true, deletions: 1))
+        ws.apply(second, consent: WhiskConsent(deletions: 1))
         try await waitFor { !ws.isWorking && ws.right.isReady }
-        XCTAssertEqual(ws.transferResult?.verified, true, ws.error ?? ws.status)
+        XCTAssertNotNil(ws.transferResult, ws.error ?? ws.status)
         XCTAssertFalse(FileManager.default.fileExists(atPath: extra))
         XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/stale"))
     }
@@ -1125,13 +1095,11 @@ final class WorkspaceTests: XCTestCase {
         ws.apply(reduced, consent: WhiskConsent(skippedConflicts: 2))
         XCTAssertEqual(ws.review?.id, reduced.id)
         XCTAssertFalse(ws.isWorking)
-        XCTAssertNil(try FileID.read(ws.recovery.root.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: ws.right.path + "/café"))
         ws.apply(reduced, consent: consent)
         try await waitFor { !ws.isWorking && ws.right.isReady }
         let receipt = try XCTUnwrap(ws.transferResult?.receipt, ws.error ?? "")
-        XCTAssertTrue(receipt.complete)
-        XCTAssertEqual(receipt.skipped, [SkippedItem(path: "stale", kind: .conflict)])
+        XCTAssertEqual(receipt.skipped, [SkippedItem(path: "stale", kind: "conflict")])
         XCTAssertEqual(receipt.skippedConflicts, 1)
         XCTAssertTrue(ws.statusNeedsAttention)
         XCTAssertFalse(ws.left.selection.isEmpty)
@@ -1139,7 +1107,7 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertTrue(ws.log.entries.contains { $0.message.contains("Skipped conflict") && $0.message.contains("stale") })
     }
 
-    func testSkipConflictsStillRequiresQuietDeletionAndEmptyScopeConsent() async throws {
+    func testSkipConflictsStillRequiresDeletionAndEmptyScopeConsent() async throws {
         let ws = try await workspace()
         defer { ws.stop() }
         try FileManager.default.removeItem(atPath: ws.left.path + "/.hidden")
@@ -1157,20 +1125,18 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertTrue(reduced.summary.requiresEmptyConfirmation)
         XCTAssertEqual(reduced.summary.deletions, 1)
         XCTAssertEqual(reduced.firstPage.filter { $0.action == "Delete" }.map(\.path), ["stale"])
-        let consent = WhiskConsent(quiescent: true, deletions: 1, confirmEmpty: true, skippedConflicts: 1)
+        let consent = WhiskConsent(deletions: 1, confirmEmpty: true, skippedConflicts: 1)
         XCTAssertTrue(reduced.permits(consent))
-        for invalid in [WhiskConsent(deletions: 1, confirmEmpty: true, skippedConflicts: 1),
-                        WhiskConsent(quiescent: true, confirmEmpty: true, skippedConflicts: 1),
-                        WhiskConsent(quiescent: true, deletions: 1, skippedConflicts: 1),
-                        WhiskConsent(quiescent: true, deletions: 1, confirmEmpty: true)] {
+        for invalid in [WhiskConsent(confirmEmpty: true, skippedConflicts: 1),
+                        WhiskConsent(deletions: 1, skippedConflicts: 1),
+                        WhiskConsent(deletions: 1, confirmEmpty: true)] {
             ws.apply(reduced, consent: invalid)
             XCTAssertFalse(ws.isWorking)
             XCTAssertEqual(ws.review?.id, reduced.id)
         }
-        XCTAssertNil(try FileID.read(ws.recovery.root.path))
         ws.apply(reduced, consent: consent)
         try await waitFor { !ws.isWorking && ws.right.isReady }
-        XCTAssertEqual(ws.transferResult?.verified, true, ws.error ?? ws.status)
+        XCTAssertNotNil(ws.transferResult, ws.error ?? ws.status)
         XCTAssertFalse(FileManager.default.fileExists(atPath: ws.right.path + "/stale"))
         XCTAssertEqual(try String(contentsOfFile: ws.right.path + "/café/keep", encoding: .utf8), "preserved")
     }
@@ -1190,7 +1156,7 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(review.summary.conflicts, 1)
         XCTAssertEqual(review.firstPage.first?.reason, "TypeMismatch")
         XCTAssertTrue(FileManager.default.fileExists(atPath: target + "/inside"))
-        ws.apply(review, consent: WhiskConsent(quiescent: true))
+        ws.apply(review, consent: WhiskConsent())
         XCTAssertFalse(ws.isWorking)
         XCTAssertEqual(ws.review?.id, review.id)
         XCTAssertNil(ws.transferResult)
@@ -1215,7 +1181,6 @@ final class WorkspaceTests: XCTestCase {
             XCTAssertEqual(review.summary.conflicts, 1)
             XCTAssertEqual(review.firstPage.first { $0.path == "stale" }?.reason, "TypeMismatch")
             XCTAssertEqual(review.intent, .syncNow)
-            XCTAssertNil(try FileID.read(ws.recovery.root.path))
             XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: ws.right.path + "/stale")), before)
             XCTAssertFalse(FileManager.default.fileExists(atPath: ws.right.path + "/café"))
         }
@@ -1236,8 +1201,7 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(after.timeIntervalSince(ws.started), prior, accuracy: after.timeIntervalSince(before) + 0.0001)
         try await waitFor { !ws.isWorking && ws.right.isReady }
         let result = try XCTUnwrap(ws.transferResult)
-        XCTAssertTrue(result.verified)
-        XCTAssertGreaterThanOrEqual(result.receiptElapsed, prior)
+                XCTAssertGreaterThanOrEqual(result.elapsed, prior)
     }
 
     func testQuickSyncWholeFolderRequiresSeparateConsentForDestruction() async throws {
@@ -1252,16 +1216,13 @@ final class WorkspaceTests: XCTestCase {
             ws.dismissSheet(id: first.id)
             ws.confirm(first)
             XCTAssertTrue(ws.canPreview)
-            XCTAssertNil(try FileID.read(ws.recovery.root.path))
             ws.syncNow()
             ws.confirm(try XCTUnwrap(ws.folderPrompt))
             try await waitFor { !ws.isWorking && ws.right.isReady }
             XCTAssertNil(ws.error)
             XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/stale"))
             XCTAssertNil(ws.review)
-            XCTAssertTrue(ws.transferResult?.verified == true)
-            XCTAssertNil(try FileID.read(ws.recovery.root.path))
-            XCTAssertTrue(ws.outstandingJobs.isEmpty)
+            XCTAssertNotNil(ws.transferResult, ws.error ?? ws.status)
             XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/.hidden"))
         }
     }
@@ -1273,7 +1234,6 @@ final class WorkspaceTests: XCTestCase {
         ws.syncNow()
         ws.cancel()
         try await waitFor { !ws.isWorking }
-        XCTAssertNil(try FileID.read(ws.recovery.root.path))
         XCTAssertTrue(ws.canPreview)
         let file = try XCTUnwrap(ws.left.visibleItems.first)
         try FileManager.default.copyItem(atPath: file.path, toPath: ws.right.path + "/" + file.name)
@@ -1282,11 +1242,10 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(ws.status, "Everything matches")
         XCTAssertEqual(ws.left.selection, [file.id])
         XCTAssertNil(ws.review)
-        XCTAssertNil(try FileID.read(ws.recovery.root.path))
     }
 
     func testVerifiedRightToLeftSyncClearsOnlySourceAndHonorsSavedPreference() async throws {
-        let key = "PairSync.Selection.\(UUID())"
+        let key = "WhiskTestSelection.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: key))
         defer { defaults.removePersistentDomain(forName: key) }
         for keep in [false, true] {
@@ -1318,7 +1277,7 @@ final class WorkspaceTests: XCTestCase {
     }
 
     func testComparisonAndVerificationPreferencesPersistIndependently() async throws {
-        let key = "PairSyncOptions.\(UUID())"
+        let key = "WhiskTestOptions.\(UUID())"
         defer { UserDefaults.standard.removePersistentDomain(forName: key) }
         let defaults = try XCTUnwrap(UserDefaults(suiteName: key))
         let first = try await workspace(defaults: defaults)
@@ -1350,7 +1309,7 @@ final class WorkspaceTests: XCTestCase {
             ws.apply(try XCTUnwrap(ws.review))
             if cancel { ws.cancel() }
             try await waitFor { !ws.isWorking && ws.right.isReady }
-            XCTAssertTrue(ws.status.contains(cancel ? "ancelled" : "completed with skips"), ws.status)
+            XCTAssertTrue(ws.status.contains(cancel ? "Sync stopped • Sync again to finish" : "completed with skips"), ws.status)
             XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: ws.right.path).sorted(),
                            cancel ? ["stale"] : ["café", "stale"])
             XCTAssertEqual(ws.left.selection, original)
@@ -1358,11 +1317,9 @@ final class WorkspaceTests: XCTestCase {
             if cancel {
                 XCTAssertNil(ws.transferResult)
             } else {
-                XCTAssertEqual(ws.transferResult?.skippedItems, [.init(path: "unreadable", kind: .denied)])
+                XCTAssertEqual(ws.transferResult?.receipt.skipped, [.init(path: "unreadable", kind: "permission denied")])
                 ws.dismissTransferResult()
                 XCTAssertNil(ws.transferResult)
-                XCTAssertTrue(ws.outstandingJobs.isEmpty)
-                XCTAssertNil(try FileID.read(ws.recovery.root.path))
             }
         }
     }
@@ -1397,21 +1354,19 @@ final class WorkspaceTests: XCTestCase {
         try await waitFor { !ws.isWorking }
         let review = try XCTUnwrap(ws.review)
         XCTAssertEqual(review.summary.deletions, 1)
-        ws.apply(review, consent: WhiskConsent(quiescent: true, deletions: 1))
+        ws.apply(review, consent: WhiskConsent(deletions: 1))
         try await waitFor { !ws.isWorking }
         XCTAssertNil(ws.error)
-        XCTAssertEqual(ws.transferResult?.skippedItems, [.init(path: "locked", kind: .denied)])
+        XCTAssertEqual(ws.transferResult?.receipt.skipped, [.init(path: "locked", kind: "permission denied")])
         XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: ws.right.path)), [".hidden", "café"])
     }
 
     func testSkippedFileKeepsWarningAndLeavesOlderJobsAlone() async throws {
-        let key = "PairSync.PriorJob.\(UUID())"
+        let key = "WhiskTestPriorJob.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: key))
         defer { defaults.removePersistentDomain(forName: key) }
-        let previous = WhiskRecord(id: String(repeating: "a", count: 32), target: SyncEndpoint(dir: "/prior"),
-                                   recovery: "/prior-store")
-        defaults.set(previous.saved, forKey: "lastWhiskJob")
-        defaults.set([previous.saved], forKey: "outstandingWhiskJobs")
+        let old = ["id": String(repeating: "a", count: 32), "destination": "/prior", "recovery": "/private/var/empty/gone"]
+        defaults.set([old, ["id": "damaged"]], forKey: "outstandingWhiskJobs")
         let ws = try await workspace(defaults: defaults)
         defer { ws.stop() }
         let locked = ws.left.path + "/locked"
@@ -1424,45 +1379,26 @@ final class WorkspaceTests: XCTestCase {
         try await waitFor { !ws.isWorking }
         let review = try XCTUnwrap(ws.review, ws.error ?? "")
         let before = ws.right.revision
-        ws.apply(review, consent: WhiskConsent(quiescent: true))
+        ws.apply(review, consent: WhiskConsent())
         try await waitFor { !ws.isWorking && ws.right.isReady }
         XCTAssertTrue(ws.right.items.contains { $0.name == "café" })
         XCTAssertFalse(ws.right.items.contains { $0.name == "locked" })
         XCTAssertNotEqual(ws.right.revision, before)
         XCTAssertTrue(ws.log.entries.last?.isError == true)
         XCTAssertTrue(ws.statusNeedsAttention)
-        XCTAssertEqual(ws.transferResult?.skippedItems, [.init(path: "locked", kind: .denied)])
-        XCTAssertEqual(ws.outstandingJobs, [previous])
-        XCTAssertEqual(defaults.dictionary(forKey: "lastWhiskJob") as? [String: String], previous.saved)
-        XCTAssertEqual(defaults.array(forKey: "outstandingWhiskJobs") as? [[String: String]], [previous.saved])
-        XCTAssertNil(try FileID.read(ws.recovery.root.path))
+        XCTAssertEqual(ws.transferResult?.receipt.skipped, [.init(path: "locked", kind: "permission denied")])
+        // Whisk only lists jobs of older versions, until someone removes them.
+        let job = try XCTUnwrap(ws.olderJobs.first)
+        XCTAssertEqual(ws.olderJobs.map(\.saved), [old])
+        ws.showFiles(of: job)
+        XCTAssertTrue(ws.error?.contains("no longer at") == true)
+        ws.forget(job)
+        XCTAssertEqual(defaults.array(forKey: "outstandingWhiskJobs") as? [[String: String]], [])
         XCTAssertEqual(try String(contentsOfFile: ws.right.path + "/café", encoding: .utf8), "new")
         XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/.hidden"))
     }
 
-    func testInspectionAfterNavigationTargetsOnlyOriginalDestination() async throws {
-        let ws = try await workspace()
-        ws.verifyContents = true // Only a sync with a separate reread keeps a record.
-        let target = ws.right.path
-        ws.deleteExtras = true
-        ws.preview()
-        try await waitFor { !ws.isWorking }
-        ws.apply(try XCTUnwrap(ws.review), consent: WhiskConsent(quiescent: true, deletions: 1))
-        try await waitFor { !ws.isWorking && ws.right.isReady }
-        XCTAssertEqual(Set(ws.right.items.map(\.name)), [".hidden", "café"])
-        ws.left.open(target)
-        ws.right.open(ws.left.home + "/this-path-should-not-exist-\(UUID())")
-        try await waitFor { ws.left.isReady && !ws.right.isLoading }
-        ws.inspectLastJob()
-        try await waitFor { !ws.isWorking }
-        XCTAssertNil(ws.error)
-        XCTAssertEqual(ws.status, "Whisk job completed")
-        XCTAssertNil(ws.interruption)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: target + "/stale"))
-        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: target)), [".hidden", "café"])
-    }
-
-    func testCancellationBeforeCopyKeepsOriginalAndCreatesNoArchive() async throws {
+    func testStoppingRightAwayChangesNothing() async throws {
         let ws = try await workspace()
         ws.preview()
         try await waitFor { !ws.isWorking }
@@ -1471,78 +1407,8 @@ final class WorkspaceTests: XCTestCase {
         ws.cancel()
         try await waitFor { !ws.isWorking }
         XCTAssertNil(ws.error)
-        XCTAssertTrue(ws.status.contains("Destination unchanged"))
-        XCTAssertNil(try FileID.read(ws.recovery.root.path))
+        XCTAssertEqual(ws.status, "Sync stopped • Sync again to finish")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: ws.right.path), ["stale"])
-    }
-
-    func testCancellationDuringPublishedRereadKeepsInspectionRecord() async throws {
-        let ws = try await workspace()
-        defer { ws.stop() }
-        ws.verifyContents = true
-        let source = ws.left.path + "/sparse"
-        try write(source, "published")
-        let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: source))
-        try handle.truncate(atOffset: 1_000_000_000)
-        try handle.close()
-        ws.left.refresh()
-        try await waitFor { ws.canPreview }
-        ws.left.toggle(try XCTUnwrap(ws.left.items.first { $0.name == "sparse" }))
-        ws.preview()
-        try await waitFor { !ws.isWorking }
-        let review = try XCTUnwrap(ws.review)
-        ws.apply(review)
-        try await waitFor { review.job.progress()?.phase == .verifying }
-        XCTAssertEqual(ws.activity, .transferring)
-        ws.cancel()
-        try await waitFor { !ws.isWorking && ws.right.isReady }
-        let record = try XCTUnwrap(ws.outstandingJobs.first)
-        XCTAssertEqual(ws.transferResult?.id, record.id)
-        XCTAssertEqual(ws.transferResult?.unpublished, false)
-        XCTAssertEqual(ws.transferResult?.verified, false)
-        XCTAssertTrue(ws.statusNeedsAttention)
-        XCTAssertEqual(ws.left.selection, [source])
-        let file = try FileHandle(forReadingFrom: URL(fileURLWithPath: ws.right.path + "/sparse"))
-        defer { try? file.close() }
-        XCTAssertEqual(try file.read(upToCount: 9), Data("published".utf8))
-        XCTAssertEqual(try file.seekToEnd(), 1_000_000_000)
-        ws.inspectLastJob()
-        try await waitFor { !ws.isWorking }
-        let inspection = try XCTUnwrap(ws.interruption, ws.error ?? ws.status)
-        XCTAssertEqual(inspection.record, record)
-        XCTAssertEqual(inspection.receipt.published, 1)
-        XCTAssertTrue(inspection.receipt.pending)
-        XCTAssertFalse(inspection.receipt.complete)
-    }
-
-    func testLocalSyncNeedsNoRecoveryFolder() async throws {
-        let ws = try await workspace()
-        ws.preview()
-        try await waitFor { !ws.isWorking }
-        let approval = try XCTUnwrap(ws.review)
-        try write(ws.recovery.root.path, "occupied")
-        ws.apply(approval)
-        try await waitFor { !ws.isWorking }
-        XCTAssertNil(ws.error)
-        XCTAssertTrue(ws.outstandingJobs.isEmpty)
-        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: ws.right.path)), [".hidden", "café", "stale"])
-        XCTAssertEqual(try String(contentsOf: ws.recovery.root, encoding: .utf8), "occupied")
-    }
-
-    func testInspectionPreservesLaterEdits() async throws {
-        let ws = try await workspace()
-        ws.verifyContents = true
-        ws.left.selectAll()
-        ws.copySelection(skippingConfirmation: true)
-        try await waitFor { !ws.isWorking && ws.right.isReady }
-        XCTAssertTrue(try XCTUnwrap(ws.transferResult).verified)
-        try write(ws.right.path + "/café", "newer work")
-        ws.inspectLastJob()
-        try await waitFor { !ws.isWorking }
-        let review = try XCTUnwrap(ws.interruption)
-        XCTAssertFalse(review.canAcknowledge)
-        XCTAssertEqual(review.receipt.uncertain, 1)
-        XCTAssertEqual(try String(contentsOfFile: ws.right.path + "/café", encoding: .utf8), "newer work")
     }
 
     func testPreviewDoesNotExecuteOrAllowDirectionChanges() async throws {
@@ -1654,7 +1520,7 @@ final class WorkspaceTests: XCTestCase {
         try await waitFor { !ws.isWorking }
         let review = try XCTUnwrap(ws.review, ws.error ?? "")
         ws.apply(review)
-        try await waitFor { (review.job.progress()?.published ?? 0) > 100 }
+        try await waitFor { (review.job.progress()?.itemsDone ?? 0) > 100 }
         ws.cancel()
         try await waitFor { !ws.isWorking }
         XCTAssertNil(ws.error)
@@ -1675,28 +1541,8 @@ final class WorkspaceTests: XCTestCase {
         ws.copySelection(skippingConfirmation: true)
         try await waitFor { !ws.isWorking }
         let result = try XCTUnwrap(ws.transferResult)
-        XCTAssertEqual(result.skippedCount, 301)
-        XCTAssertTrue(result.needsAttention)
+        XCTAssertEqual(result.receipt.skippedCount, 301)
+        XCTAssertTrue(result.receipt.needsAttention)
         XCTAssertFalse(ws.left.selection.isEmpty)
-    }
-
-    func testAJobThatCannotBeFoundCanBeRemovedFromTheList() async throws {
-        let key = "WhiskTests.\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: key))
-        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: key) }
-        defaults.set([["id": String(repeating: "a", count: 32), "destination": "/private/var/empty/gone",
-                       "recovery": "/private/var/empty/gone-recovery"]], forKey: "outstandingWhiskJobs")
-        let ws = try await workspace(defaults: defaults)
-        defer { ws.stop() }
-        let record = try XCTUnwrap(ws.outstandingJobs.first)
-        try await waitFor { ws.canPreview }
-        ws.inspectJob(record)
-        try await waitFor { !ws.isWorking }
-        XCTAssertNotNil(ws.error)
-        XCTAssertEqual(ws.forgettable, record)
-        ws.forget(record)
-        ws.dismissError()
-        XCTAssertTrue(ws.outstandingJobs.isEmpty)
-        XCTAssertNil(ws.forgettable)
     }
 }

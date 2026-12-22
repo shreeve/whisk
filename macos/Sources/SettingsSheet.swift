@@ -144,17 +144,6 @@ struct SettingsSheet: View {
                 option("Show hidden files", "⇧⌘. toggles both panes. Whole folders always include hidden items.",
                        $workspace.showHidden, id: "showHidden")
             }
-            if workspace.keepsRecords {
-                card {
-                    HStack {
-                        Label("Recovery files", systemImage: "folder").fontWeight(.semibold)
-                        Spacer()
-                        Button("Show in Finder") { workspace.showRecoveryFiles() }
-                            .buttonStyle(ActionStyle(.secondary, height: 30))
-                            .accessibilityIdentifier("settings.recovery")
-                    }
-                }
-            }
         }
     }
 

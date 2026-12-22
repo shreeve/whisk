@@ -118,28 +118,30 @@ struct WhiskCommands: Commands {
         CommandMenu("Sync") {
             sync(.leftToRight)
             sync(.rightToLeft)
-            if workspace.keepsRecords { records }
+            Divider()
+            Button("Copy Command") {
+                guard let command = workspace.command else { return }
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(command, forType: .string)
+            }
+            .disabled(!workspace.canPreview)
+            .help("Copy what to type in Terminal to do the same")
+            if !workspace.olderJobs.isEmpty { olderJobs }
         }
     }
 
-    @ViewBuilder private var records: some View {
-            Divider()
-            Button("Inspect Last Job") { workspace.inspectLastJob() }
-                .disabled(workspace.locked || workspace.lastJob == nil)
-            Button("Inspect Job by ID…") { workspace.requestInspection() }
-                .disabled(workspace.locked || !workspace.destination.isReady)
-            if !workspace.outstandingJobs.isEmpty {
-                Menu("Inspect Unresolved Job") {
-                    ForEach(workspace.outstandingJobs) { record in
-                        Button("\(record.host ?? "This Mac"):\(record.destination.displayPath) · \(record.id)") {
-                            workspace.inspectJob(record)
-                        }
-                    }
+    /// Whisk 0.4 keeps their files, but can no longer resume them.
+    @ViewBuilder private var olderJobs: some View {
+        Divider()
+        Menu("Unfinished Jobs from Older Versions") {
+            ForEach(workspace.olderJobs) { job in
+                Menu("\(job.host ?? "This Mac"):\(job.destination.displayPath)") {
+                    Button("Show Files in Finder") { workspace.showFiles(of: job) }.disabled(job.host != nil)
+                    Button("Remove from List") { workspace.forget(job) }
                 }
-                .disabled(workspace.locked)
             }
-            Button("Show Recovery Files") { workspace.showRecoveryFiles() }
-                .disabled(workspace.locked)
+        }
+        .disabled(workspace.locked)
     }
 
     private func selection(_ side: Side, all: Bool) -> some View {

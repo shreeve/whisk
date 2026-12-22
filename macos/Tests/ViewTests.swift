@@ -14,8 +14,7 @@ final class ViewTests: XCTestCase {
         XCTAssertEqual(label("Metadata", "QuickMatch"), "Dates or permissions")
         XCTAssertEqual(label("Metadata", "Directory"), "Dates or permissions")
         XCTAssertEqual(label("Conflict", "PrivilegedMode"), "Special permissions")
-        XCTAssertEqual(label("Protect", "ConflictAlias"), "Linked to a skipped item")
-        XCTAssertEqual(label("Replace", "TailMismatch"), "Contents differ")
+        XCTAssertEqual(label("Replace", "HeadMismatch"), "Contents differ")
         XCTAssertEqual(label("Conflict", "Unknown"), "Unknown")
     }
 
@@ -26,9 +25,8 @@ final class ViewTests: XCTestCase {
         try write(root + "/source/report", "new contents")
         try write(root + "/source/notes")
         try write(root + "/target/report/old")
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: "PairSyncViews.\(UUID())"))
-        let ws = Workspace(leftPath: root + "/source", rightPath: root + "/target", defaults: defaults,
-                           recovery: RecoveryStore(root: URL(fileURLWithPath: root + "/recovery")))
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: "WhiskTestViews.\(UUID())"))
+        let ws = Workspace(leftPath: root + "/source", rightPath: root + "/target", defaults: defaults)
         try await waitFor { ws.canPreview }
         return ws
     }
@@ -59,7 +57,7 @@ final class ViewTests: XCTestCase {
                 Color.clear.onChange(of: visible, initial: true) { report(visible) }
             }
         }
-        let name = "PairSyncFocus.\(UUID())"
+        let name = "WhiskTestFocus.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         var shown: Bool?
@@ -96,17 +94,6 @@ final class ViewTests: XCTestCase {
             try await waitFor { shown == true }
             defaults.set(false, forKey: "showKeyboardFocus")
             try await waitFor { shown == false }
-        }
-    }
-
-    func testOnlyMirroringCanDeleteExtras() async throws {
-        let plan = try localPlan()
-        try write(plan.destination.dir + "/extra")
-        for mode in SyncMode.allCases {
-            let request = try SyncPlan(from: plan.source, to: plan.destination, mode: mode, scope: .folder)
-            let preview = try await request.preview()
-            XCTAssertEqual(preview.summary.deletions, mode == .mirror ? 1 : 0)
-            XCTAssertEqual(preview.rows.map(\.action), [mode == .mirror ? "Delete" : "Keep"])
         }
     }
 
@@ -398,7 +385,6 @@ final class ViewTests: XCTestCase {
             try await click(window, at: NSPoint(x: 312, y: 37))
             XCTAssertNil(ws.sheet)
             XCTAssertTrue(ws.log.entries.isEmpty)
-            XCTAssertNil(try FileID.read(ws.recovery.root.path))
         }
         ws.left.toggle(try XCTUnwrap(ws.left.items.first { $0.name == "notes" }))
         ws.confirmNewCopies = true
@@ -420,7 +406,7 @@ final class ViewTests: XCTestCase {
                 XCTAssertNil(ws.sheet)
                 XCTAssertEqual(ws.confirmNewCopies, !approve)
                 XCTAssertEqual(FileManager.default.fileExists(atPath: ws.right.path + "/notes"), approve)
-                XCTAssertEqual(ws.transferResult?.verified == true, approve)
+                XCTAssertEqual(ws.transferResult != nil, approve)
             }
         }
     }
@@ -451,7 +437,7 @@ final class ViewTests: XCTestCase {
             let review = try XCTUnwrap(ws.review, ws.error ?? "")
             XCTAssertEqual(review.summary.counts["Metadata"], 1)
             XCTAssertEqual(review.summary.changes, replacing || deleting ? 2 : 1)
-            XCTAssertFalse(review.permits(WhiskConsent()))
+            XCTAssertEqual(review.permits(WhiskConsent()), !deleting)
             try await withView(WhiskReviewSheet(review: review).environment(ws),
                                size: NSSize(width: 840, height: 680)) { view in
                 let window = try XCTUnwrap(view.window)
@@ -476,7 +462,7 @@ final class ViewTests: XCTestCase {
                     ws.dismissSheet(id: review.id)
                 } else {
                     XCTAssertNil(ws.sheet?.id)
-                    XCTAssertEqual(ws.transferResult?.verified, true, ws.error ?? ws.status)
+                    XCTAssertNotNil(ws.transferResult, ws.error ?? ws.status)
                 }
                 if replacing {
                     XCTAssertEqual(try String(contentsOfFile: ws.right.path + "/notes", encoding: .utf8),
@@ -516,7 +502,7 @@ final class ViewTests: XCTestCase {
             XCTAssertEqual(ws.review?.id, review.id)
             XCTAssertEqual(ws.review?.summary.changes, 3)
             XCTAssertEqual(ws.review?.summary.deletions, 1)
-            XCTAssertFalse(review.permits(WhiskConsent(quiescent: true)))
+            XCTAssertFalse(review.permits(WhiskConsent()))
             XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/old"))
         }
         ws.dismissSheet(id: review.id)
@@ -565,87 +551,10 @@ final class ViewTests: XCTestCase {
                     try await click(window, at: NSPoint(x: 764, y: 37))
                 }
                 try await waitFor { !ws.isWorking && ws.right.isReady && ws.sheet == nil }
-                XCTAssertEqual(ws.transferResult?.verified, true, ws.error ?? ws.status)
+                XCTAssertNotNil(ws.transferResult, ws.error ?? ws.status)
                 XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dst), ["new"])
             }
         }
-    }
-
-    func testInterruptionSheetRequiresSeparateConfirmation() async throws {
-        let ws = try await fixtures()
-        defer { ws.stop() }
-        ws.left.toggle(try XCTUnwrap(ws.left.items.first { $0.name == "notes" }))
-        ws.verifyContents = true
-        ws.copySelection(skippingConfirmation: true)
-        try await waitFor { !ws.isWorking && ws.right.isReady }
-        let fm = FileManager.default
-        let root = ws.recovery.root.path
-        let complete = try XCTUnwrap(fm.contentsOfDirectory(atPath: root).first { $0.hasPrefix(".whisk-complete-") })
-        let pending = root + "/.whisk-transaction"
-        try fm.moveItem(atPath: root + "/" + complete, toPath: pending)
-        ws.inspectLastJob()
-        try await waitFor { !ws.isWorking }
-        let review = try XCTUnwrap(ws.interruption, ws.error ?? ws.status)
-        XCTAssertTrue(review.canAcknowledge)
-        let sheet = InterruptionSheet(review: review).environment(ws).frame(height: 510, alignment: .bottom)
-        try await withView(sheet, size: NSSize(width: 600, height: 510)) { view in
-            let window = try XCTUnwrap(view.window)
-            window.alphaValue = 0
-            window.ignoresMouseEvents = true
-            window.orderBack(nil)
-            defer { window.orderOut(nil) }
-            try await Task.sleep(for: .milliseconds(100))
-            let button = NSPoint(x: 484, y: 37)
-            try await click(window, at: button)
-            XCTAssertEqual(ws.interruption?.id, review.id)
-            try await click(window, at: NSPoint(x: 34, y: 109))
-            XCTAssertTrue(fm.fileExists(atPath: pending))
-            try await click(window, at: button)
-            try await waitFor { !ws.isWorking && ws.interruption == nil }
-        }
-        XCTAssertNil(ws.error)
-        XCTAssertFalse(fm.fileExists(atPath: pending))
-        XCTAssertTrue(fm.fileExists(atPath: root + "/.whisk-interrupted-" + review.record.id))
-        XCTAssertNil(ws.transferResult)
-    }
-
-    func testInspectByIDRequiresValidInputAndOpensASeparateReview() async throws {
-        let ws = try await fixtures()
-        defer { ws.stop() }
-        ws.left.toggle(try XCTUnwrap(ws.left.items.first { $0.name == "notes" }))
-        ws.verifyContents = true
-        ws.copySelection(skippingConfirmation: true)
-        try await waitFor { !ws.isWorking && ws.right.isReady }
-        let root = ws.recovery.root.path, fm = FileManager.default
-        let complete = try XCTUnwrap(fm.contentsOfDirectory(atPath: root).first { $0.hasPrefix(".whisk-complete-") })
-        let id = String(complete.suffix(32))
-        let pending = root + "/.whisk-transaction"
-        try fm.moveItem(atPath: root + "/" + complete, toPath: pending)
-        ws.requestInspection()
-        let prompt = try XCTUnwrap(ws.inspectionPrompt)
-        let sheet = InspectionSheet(prompt: prompt).environment(ws).frame(height: 340, alignment: .bottom)
-        try await withView(sheet, size: NSSize(width: 500, height: 340)) { view in
-            let window = try XCTUnwrap(view.window)
-            window.alphaValue = 0
-            window.ignoresMouseEvents = true
-            window.orderBack(nil)
-            defer { window.orderOut(nil) }
-            try await Task.sleep(for: .milliseconds(100))
-            let inspect = NSPoint(x: 434, y: 37)
-            try await click(window, at: inspect)
-            XCTAssertEqual(ws.inspectionPrompt?.id, prompt.id)
-            let field = try XCTUnwrap(view.firstControl(NSTextField.self))
-            field.stringValue = "  " + id.uppercased() + "  "
-            NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: field)
-            try await Task.sleep(for: .milliseconds(60))
-            try await click(window, at: inspect)
-            try await waitFor { ws.inspectionPrompt == nil && !ws.isWorking }
-        }
-        XCTAssertNil(ws.error)
-        XCTAssertEqual(ws.interruption?.record.id, id)
-        XCTAssertTrue(try XCTUnwrap(ws.interruption).canAcknowledge)
-        ws.dismissSheet(id: try XCTUnwrap(ws.interruption).id)
-        XCTAssertTrue(fm.fileExists(atPath: pending))
     }
 
     func testMatchingItemsReportWithoutAWindow() async throws {
@@ -660,7 +569,7 @@ final class ViewTests: XCTestCase {
         let result = try XCTUnwrap(ws.transferResult, ws.error ?? ws.status)
         XCTAssertEqual(result.title, "Everything matches")
         XCTAssertEqual(result.detail, "1 item is already the same")
-        XCTAssertFalse(result.needsAttention)
+        XCTAssertFalse(result.receipt.needsAttention)
         XCTAssertEqual(ws.status, result.title)
     }
 
@@ -694,13 +603,12 @@ final class ViewTests: XCTestCase {
             XCTAssertEqual(ws.review?.id, review.id)
             XCTAssertEqual(try String(contentsOfFile: ws.left.path + "/report", encoding: .utf8), "new contents")
         }
-        ws.apply(review, consent: WhiskConsent(quiescent: true))
+        ws.apply(review, consent: WhiskConsent())
         XCTAssertFalse(ws.isWorking)
         XCTAssertEqual(ws.review?.id, review.id)
         XCTAssertNil(ws.error)
         XCTAssertEqual(ws.right.items.map(\.name), ["report"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/report/old"))
-        XCTAssertNil(try FileID.read(ws.recovery.root.path))
         ws.skipConflicts(review)
         try await waitFor { !ws.isWorking }
         let reduced = try XCTUnwrap(ws.review, ws.error ?? "")
@@ -716,13 +624,12 @@ final class ViewTests: XCTestCase {
             XCTAssertTrue(reduced.permits(WhiskConsent(skippedConflicts: 1)))
         }
         ws.dismissSheet(id: reduced.id)
-        XCTAssertNil(try FileID.read(ws.recovery.root.path))
     }
 
     func testAppearancePickerUsesTheSelectedPreferenceDomain() async throws {
         let ws = try await fixtures()
         defer { ws.stop() }
-        let key = "PairSyncSettings.\(UUID())"
+        let key = "WhiskTestSettings.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: key))
         defer { defaults.removePersistentDomain(forName: key) }
         let settings = SettingsSheet().environment(ws).defaultAppStorage(defaults)

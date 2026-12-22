@@ -29,7 +29,7 @@ struct SSH: Equatable, Sendable {
     /// appends 17 while creating one, so this must be short ($TMPDIR is too long). If the
     /// directory isn't ours alone, skip multiplexing rather than trust it.
     static var controlDirectory: String? {
-        let dir = "/tmp/pairsync-\(getuid())"
+        let dir = "/tmp/whisk-\(getuid())"
         let fm = FileManager.default
         try? fm.createDirectory(atPath: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         guard let attributes = try? fm.attributesOfItem(atPath: dir),
@@ -104,9 +104,9 @@ struct RemoteHost: Equatable, Sendable {
     private mutating func connectOnce(preferThunderbolt: Bool) async throws -> String {
         ssh.thunderbolt = nil
         try await SSHMaster.settle()
-        let script = #"printf 'PairSync\0%s\0%s' "$PWD" "$(\#(Self.sessionProbe))""#
+        let script = #"printf 'Whisk\0%s\0%s' "$PWD" "$(\#(Self.sessionProbe))""#
         let fields = try await shell(script, connecting: true).components(separatedBy: "\0")
-        guard fields.count == 3, fields[0].hasSuffix("PairSync"), fields[1].isAbsoluteFolder,
+        guard fields.count == 3, fields[0].hasSuffix("Whisk"), fields[1].isAbsoluteFolder,
               !fields[2].isEmpty
         else { throw UserError("Unexpected login response from \(name).") }
         bootSession = fields[2]
@@ -508,7 +508,7 @@ struct Command: Sendable {
     }
 
     private static func inputFile(_ bytes: Data) throws -> FileHandle {
-        var path = Array((NSTemporaryDirectory() + "/pairsync.XXXXXX").utf8CString)
+        var path = Array((NSTemporaryDirectory() + "/whisk.XXXXXX").utf8CString)
         let fd = mkstemp(&path)
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)

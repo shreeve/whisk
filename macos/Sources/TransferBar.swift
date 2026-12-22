@@ -2,72 +2,49 @@ import Observation
 import SwiftUI
 
 extension WhiskReceipt {
-    static let sourceWarning = "Some source items changed or disappeared."
-
-    func completionTitle(for intent: SyncIntent?) -> String {
-        let action = intent?.actionName ?? "Whisk job"
-        if sourceChanged { return "\(action) completed • Review source" }
+    func completionTitle(for intent: SyncIntent) -> String {
+        let action = intent.actionName
         if skippedConflicts > 0 { return "\(action) completed • Conflicts skipped" }
         return skippedCount > 0 ? "\(action) completed with skips" : "\(action) completed"
     }
 }
 
-/// Keep a compact receipt, never the full change list or the recovery lock.
+/// What the bar shows after a job. The full list of omissions stays with its job.
 struct TransferResult {
     let intent: SyncIntent
     let destination: SyncEndpoint
-    let id: String
-    let receipt: WhiskReceipt?
-    let receiptElapsed: TimeInterval
-    var listingElapsed: TimeInterval?
-    var elapsed: TimeInterval { listingElapsed ?? receiptElapsed }
+    let receipt: WhiskReceipt
+    let elapsed: TimeInterval
     let skippedJob: WhiskJob?
     let leftRevision: UUID
     let rightRevision: UUID
-    var unpublished = false
-    var reviewed: WhiskSummary?
+    let reviewed: WhiskSummary
 
     var duration: String {
         elapsed < 1 ? "Under a second" : Duration.seconds(elapsed)
             .formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2))
     }
-    var verified: Bool { receipt?.complete == true }
-    var bytes: Int64? { receipt?.publishedBytes }
-    var skippedItems: [SkippedItem] { receipt?.skipped ?? [] }
-    var skippedCount: Int { receipt?.skippedCount ?? 0 }
     var title: String {
-        if unpublished { return "Destination unchanged" }
-        guard let receipt, receipt.complete else { return "Check the destination" }
-        if matched { return reviewed?.extras ?? 0 > 0 ? "Nothing to update" : "Everything matches" }
+        if matched { return reviewed.extras > 0 ? "Nothing to update" : "Everything matches" }
         return receipt.completionTitle(for: intent)
     }
     /// A comparison that found nothing to do.
-    var matched: Bool { intent != .copy && receipt?.planned == 0 && reviewed?.changes == 0 }
-    var needsAttention: Bool { !verified || receipt?.needsReview == true }
+    var matched: Bool { intent != .copy && reviewed.changes == 0 }
     var detail: String {
-        if unpublished { return "Whisk stopped before changing anything. Check the log before trying again." }
-        guard let receipt else { return "Whisk stopped. Check the destination and job \(id) in the log." }
-        if matched, let reviewed {
+        if matched {
             let count = reviewed.counts["Skip", default: 0]
             return [count == 1 ? "1 item is already the same" : "\(count.formatted()) items are already the same",
                     reviewed.extras > 0 ? "\(reviewed.extras.formatted()) extra in \(destination.folderName)" : "",
                     reviewed.skipped > 0 ? "\(reviewed.skipped.formatted()) special items skipped" : ""]
                 .filter { !$0.isEmpty }.joined(separator: "  ·  ")
         }
-        if receipt.complete && receipt.sourceChanged { return WhiskReceipt.sourceWarning }
-        let prefix = "\(receipt.publishedBytes.formattedFileSize) copied to \(destination.folderName)"
-        let count = receipt.published.formatted()
-        guard receipt.complete && receipt.uncertain == 0 else {
-            return "\(prefix)  ·  \(count) items changed  ·  \(receipt.uncertain) need checking"
-        }
+        let items = receipt.items == 1 ? "1 item" : "\(receipt.items.formatted()) items"
         if intent == .copy {
-            return (receipt.published == 1 ? "1 item" : "\(count) items") +
-                " copied to \(destination.folderName)  ·  \(receipt.publishedBytes.formattedFileSize)"
+            return "\(items) copied to \(destination.folderName)  ·  \(receipt.bytes.formattedFileSize)"
         }
-        let changed = receipt.published == 1 ? "1 item changed" : "\(count) items changed"
-        // Items withdrawn during the job make the reviewed counts too high.
-        let outcome = reviewed.flatMap { $0.changes == receipt.published ? $0.outcome : nil } ?? changed
-        return receipt.publishedBytes > 0 ? "\(prefix)  ·  \(outcome)" : outcome
+        // Items left out during the job make the reviewed counts too high.
+        let outcome = reviewed.changes == receipt.items ? reviewed.outcome : "\(items) changed"
+        return receipt.bytes > 0 ? "\(receipt.bytes.formattedFileSize) copied to \(destination.folderName)  ·  \(outcome)" : outcome
     }
 }
 
@@ -75,22 +52,19 @@ struct TransferResult {
 /// unchanged samples so a stall doesn't leave a stale peak on screen.
 struct TransferRate {
     private var samples: [(time: ContinuousClock.Instant, count: Int64)] = []
-    private var phase: WhiskProgress.Phase?
     private var total: Int64 = 0
 
     mutating func sample(_ progress: WhiskProgress, at now: ContinuousClock.Instant) -> String? {
-        let streaming = progress.phase == .streaming
-        let copying = streaming || progress.phase == .staging || (progress.phase == .syncing && progress.processed < progress.bytes)
-        let count = copying ? progress.processed : Int64(progress.published)
-        let target = copying ? progress.bytes : Int64(progress.entries)
-        guard streaming || (progress.fraction != nil && count < target) else {
+        let copying = progress.bytesDone < progress.bytes
+        let count = copying ? progress.bytesDone : Int64(progress.itemsDone)
+        let target = copying ? progress.bytes : Int64(progress.items)
+        guard progress.phase == .syncing, count < target else {
             samples.removeAll(keepingCapacity: true)
             return nil
         }
-        // A retry can rewind progress, and a withdrawn item changes the total.
-        if phase != progress.phase || (!streaming && total != target) || count < (samples.last?.count ?? 0) {
+        // After the data come the last items, which count from the start.
+        if total != target || count < (samples.last?.count ?? 0) {
             samples.removeAll(keepingCapacity: true)
-            phase = progress.phase
             total = target
         }
         samples.removeAll { now - $0.time > .seconds(2) }
@@ -165,11 +139,10 @@ private struct WorkingStatus: View {
     @Environment(Workspace.self) private var workspace
 
     private var activity: Activity { workspace.activity }
-    private var streamingCopy: Bool { workspace.transfer?.summary.streaming == true }
 
     private var title: String {
         switch activity {
-        case .preparingCopy, .planning, .previewing: return "Checking \(workspace.sourceSummary)"
+        case .planning, .previewing: return "Checking \(workspace.sourceSummary)"
         case .transferring:
             let folder = workspace.transfer?.plan.destination.folderName ?? "the destination"
             return "\(workspace.transfer?.intent == .copy ? "Copying" : "Syncing") to \(folder)"
@@ -181,22 +154,14 @@ private struct WorkingStatus: View {
         guard activity != .stopping, let progress = workspace.transferProgress else {
             return activity == .stopping ? "Finishing the current file" : ""
         }
-        let items = progress.entries == 1 ? "1 item" : "\(progress.entries.formatted()) items"
+        let items = progress.items == 1 ? "1 item" : "\(progress.items.formatted()) items"
         guard activity == .transferring else {
             guard let folder = progress.waiting else { return "\(items) checked" }
             return "Waiting for \(folder.isEmpty ? workspace.source.endpoint.folderName : folder.displayPath)"
         }
-        let data = progress.bytes == 0 ? "" :
-            "\(progress.processed.formattedFileSize) of \(progress.bytes.formattedFileSize)"
-        let done = "\(progress.published.formatted()) of \(items)"
-        let parts: [String] = switch progress.phase {
-        case .preparing: [workspace.transfer?.intent == .copy ? "\(items) found" : "\(items) checked"]
-        case .syncing: [done, data]
-        case .streaming: [progress.processed.formattedFileSize, items]
-        case .staging: [streamingCopy ? items : "", data]
-        case .publishing: [streamingCopy ? items : done, "Finishing"]
-        case .verifying: ["Finishing"]
-        }
+        let parts = progress.phase == .preparing ? ["\(items) found"] :
+            ["\(progress.itemsDone.formatted()) of \(items)", progress.bytes == 0 ? "" :
+                "\(progress.bytesDone.formattedFileSize) of \(progress.bytes.formattedFileSize)"]
         return (parts + [workspace.transferRate ?? ""]).filter { !$0.isEmpty }.joined(separator: "  ·  ")
     }
 
@@ -205,8 +170,7 @@ private struct WorkingStatus: View {
             HStack(spacing: 18) {
                 StatusText(title: title, detail: detail, identifier: "transfer") {}
                     .frame(width: bounds.size.width * 0.44, alignment: .leading)
-                let fraction = activity == .transferring ? workspace.transferProgress?.displayFraction(
-                    streamingCopy: streamingCopy, reviewed: workspace.transfer?.summary.rows ?? 0) : nil
+                let fraction = activity == .transferring ? workspace.transferProgress?.fraction : nil
                 ProgressView(value: fraction)
                     .tint(Ink.accent)
                     .progressViewStyle(.linear)
@@ -274,13 +238,14 @@ private struct IdleStatus: View {
     }
 
     @ViewBuilder private func finished(_ result: TransferResult) -> some View {
-        if result.needsAttention { icon("exclamationmark.triangle.fill", Ink.caution) }
+        let receipt = result.receipt
+        if receipt.needsAttention { icon("exclamationmark.triangle.fill", Ink.caution) }
         else { icon("checkmark.circle.fill", Ink.positive) }
-        StatusText(title: result.skippedItems.isEmpty ? result.title : result.title.replacing(" with skips", with: ""), detail: result.detail + "  ·  " + result.duration, identifier: "result") {
-            SkippedItemsButton(paths: result.skippedItems, total: result.skippedCount, job: result.skippedJob)
+        StatusText(title: receipt.skipped.isEmpty ? result.title : result.title.replacing(" with skips", with: ""), detail: result.detail + "  ·  " + result.duration, identifier: "result") {
+            SkippedItemsButton(paths: receipt.skipped, total: receipt.skippedCount, job: result.skippedJob)
         }
-        .help([result.destination.label.displayPath, result.bytes?.exactFileSize].compactMap { $0 }.joined(separator: " · "))
-        if result.destination.host == nil && result.verified {
+        .help("\(result.destination.label.displayPath) · \(receipt.bytes.exactFileSize)")
+        if result.destination.host == nil {
             Button { NSWorkspace.shared.open(URL(fileURLWithPath: result.destination.dir, isDirectory: true)) } label: {
                 Image(systemName: "folder").font(.system(size: 15))
             }
@@ -289,11 +254,6 @@ private struct IdleStatus: View {
             .help("Show in Finder")
             .accessibilityLabel("Show in Finder")
             .accessibilityIdentifier("result.finder")
-        } else if !result.unpublished && !result.verified {
-            Button("Inspect Last Job", action: workspace.inspectLastJob)
-                .buttonStyle(ActionStyle(.secondary, height: 32))
-                .disabled(workspace.locked)
-                .accessibilityIdentifier("result.inspect")
         }
     }
 }
@@ -364,7 +324,7 @@ private struct SkippedItemsList: View {
             do {
                 guard let rows = try await job?.skippedPage(offset: offset, limit: limit),
                       rows.count == min(limit, total - offset) else {
-                    throw UserError("Inspect the job again to read the skipped items.")
+                    throw UserError("The rest of the list is no longer available.")
                 }
                 if !Task.isCancelled { page = rows }
             } catch {
@@ -421,14 +381,9 @@ final class TransferLog {
         guard receipt.skippedCount > 0 else { return }
         let missing = receipt.skippedCount - receipt.skipped.count
         if missing > 0 {
-            // An interrupted inspection owns its acknowledgment capability
-            // only while the consent sheet is open.
-            if receipt.complete { skippedReport = (job, receipt) }
+            skippedReport = (job, receipt)
             omitted += missing
             append("Showing the last \(receipt.skipped.count) skipped items • \(missing) omitted")
-        }
-        if receipt.sourceChanged {
-            append(WhiskReceipt.sourceWarning + " Review the source before syncing again.", isError: true)
         }
         if receipt.skippedConflicts > 0 {
             append("Skipped because of conflicts: \(receipt.skippedConflicts.formatted())", isError: true)

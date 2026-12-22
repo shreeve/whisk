@@ -34,31 +34,20 @@ engine_protocol=$(
         "${search[@]}" Scripts/whisk-protocol.rs -o "$probe/protocol" || exit 1
     "$probe/protocol" "$whisk_header"
 )
-verify_helper() {
+verify_program() {
     [[ -n "$engine_protocol" && "$(lipo -archs "$1")" == arm64 &&
-       "$("$1" --version)" == "whisk $whisk_version" &&
-       "$("$1" --whisk-engine-protocol)" == "$engine_protocol" ]] || {
-        echo "Expected the arm64 Whisk $whisk_version helper with $engine_protocol." >&2
-        exit 1
-    }
-    if "$1" --help </dev/null >/dev/null 2>&1 || "$1" --whisk-protocol </dev/null >/dev/null 2>&1; then
-        echo "Expected the private Whisk peer without the standalone CLI." >&2
-        exit 1
-    fi
-}
-verify_helper "$helper"
-verify_command() {
-    [[ "$(lipo -archs "$1")" == arm64 && "$("$1" --version)" == "whisk $whisk_version" ]] &&
-        "$1" --whisk-protocol </dev/null >/dev/null || {
-        echo "Expected the arm64 Whisk $whisk_version command." >&2
+       "$("$1" --whisk-engine-protocol </dev/null)" == "$engine_protocol" ]] || {
+        echo "Expected an arm64 program for $engine_protocol: $1" >&2
         exit 1
     }
 }
-verify_command "$command_line"
+verify_program "$helper"
+verify_program "$command_line"
+[[ "$("$command_line" --version)" == "whisk $whisk_version" ]] || { echo "Unexpected command version." >&2; exit 1; }
 # Make the ID available to CWhisk, including direct SwiftPM test invocations.
-[[ "$engine_protocol" =~ ^pairsync/[0-9.]+/engine-[0-9]+$ ]] || exit 1
-protocol_header="$whisk_target/release/pairsync_protocol.h"
-printf '#define PAIRSYNC_ENGINE_PROTOCOL "%s"\n' "$engine_protocol" > "$protocol_header.new"
+[[ "$engine_protocol" =~ ^whisk/[0-9.]+/engine-[0-9]+$ ]] || exit 1
+protocol_header="$whisk_target/release/whisk_protocol.h"
+printf '#define WHISK_ENGINE_PROTOCOL "%s"\n' "$engine_protocol" > "$protocol_header.new"
 if cmp -s "$protocol_header.new" "$protocol_header"; then
     rm "$protocol_header.new"
 else

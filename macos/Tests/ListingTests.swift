@@ -171,7 +171,7 @@ final class ListingTests: XCTestCase {
 extension XCTestCase {
     /// A fresh directory, removed when the test ends. Symlinks are resolved (/var → /private/var).
     func temporaryDirectory() throws -> String {
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pairsync-test-\(UUID())")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("whisk-test-\(UUID())")
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: url) }
         return url.resolvingSymlinksInPath().path

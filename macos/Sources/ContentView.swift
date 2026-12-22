@@ -60,7 +60,6 @@ struct ContentView: View {
             case .preview(let file): returnFocus = .files(file.side)
             case .deletion(let request): returnFocus = .files(request.side)
             case .prompt, .review: returnFocus = .action
-            case .inspection, .interruption: returnFocus = focus ?? .action
             }
         }
         .onChange(of: workspace.activity) {
@@ -100,15 +99,10 @@ struct ContentView: View {
                 case .preview(let file): FilePreviewSheet(request: file)
                 case .prompt(let prompt): SyncPromptView(prompt: prompt)
                 case .review(let review): WhiskReviewSheet(review: workspace.review ?? review)
-                case .inspection(let prompt): InspectionSheet(prompt: prompt)
-                case .interruption(let review): InterruptionSheet(review: review)
                 case .deletion(let request): DeleteSheet(request: request)
                 }
             }
-            .alert("Whisk", isPresented: Binding(get: { workspace.error != nil }, set: { _ in workspace.dismissError() })) {
-                if let record = workspace.forgettable {
-                    Button("Remove from List", role: .destructive) { workspace.forget(record) }
-                }
+            .alert("Whisk", isPresented: Binding(get: { workspace.error != nil }, set: { _ in workspace.error = nil })) {
                 Button("OK", role: .cancel) {}
             } message: {
                 Text(Self.explain(workspace.error ?? ""))

@@ -5,12 +5,12 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 source Scripts/build-whisk.sh
-dir=$(mktemp -d /tmp/pairsync-sshd.XXXXXXXX)
+dir=$(mktemp -d /tmp/whisk-sshd.XXXXXXXX)
 server=""
 cleanup() {
     if [[ -n "$server" ]]; then
-        /usr/bin/ssh -F "$dir/ssh_config" -o "ControlPath=/tmp/pairsync-$(id -u)/%C" \
-            -O exit pairsync-test >/dev/null 2>&1 || true
+        /usr/bin/ssh -F "$dir/ssh_config" -o "ControlPath=/tmp/whisk-$(id -u)/%C" \
+            -O exit whisk-test >/dev/null 2>&1 || true
         kill "$server" 2>/dev/null || true
         wait "$server" 2>/dev/null || true
     fi
@@ -65,20 +65,20 @@ echo "[127.0.0.1]:$port $(cat "$dir/host_key.pub")" > "$dir/known_hosts"
 echo "[localhost]:$port $(cat "$dir/host_key.pub")" >> "$dir/known_hosts"
 echo "[localhost]:$port $(cat "$dir/client_key.pub")" > "$dir/changed_hosts"
 cat > "$dir/ssh_config" <<EOF
-Host pairsync-test
+Host whisk-test
   HostName 127.0.0.1
   IdentityFile $dir/client_key
-Host pairsync-test-unknown
+Host whisk-test-unknown
   UserKnownHostsFile /dev/null
-Host pairsync-test-changed
+Host whisk-test-changed
   UserKnownHostsFile $dir/changed_hosts
-Host pairsync-test-*
+Host whisk-test-*
   # Keep these negative checks off the authenticated control socket.
   HostName localhost
   AddressFamily inet
   IdentityFile none
   IdentityAgent none
-Host pairsync-test pairsync-test-*
+Host whisk-test whisk-test-*
   Port $port
   User $(id -un)
   IdentitiesOnly yes
@@ -88,8 +88,8 @@ Host pairsync-test pairsync-test-*
   LogLevel ERROR
 EOF
 
-PATH="$dir/forbidden:$PATH" PAIRSYNC_TEST_ENGINE="$helper" PAIRSYNC_TEST_HOST=pairsync-test PAIRSYNC_TEST_SSH_CONFIG="$dir/ssh_config" \
-    PAIRSYNC_TEST_HOME="$dir/home" swift test -Xswiftc "-D$whisk_stamp" "$@"
+PATH="$dir/forbidden:$PATH" WHISK_TEST_ENGINE="$helper" WHISK_TEST_HOST=whisk-test WHISK_TEST_SSH_CONFIG="$dir/ssh_config" \
+    WHISK_TEST_HOME="$dir/home" swift test -Xswiftc "-D$whisk_stamp" "$@"
 if [[ -e "$dir/unexpected-tool" ]]; then
     echo "Unexpected transfer subprocess:" >&2
     cat "$dir/unexpected-tool" >&2

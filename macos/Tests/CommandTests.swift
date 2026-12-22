@@ -17,17 +17,6 @@ final class CommandTests: XCTestCase {
         XCTAssertEqual(Units.scale(.infinity), "—")
     }
 
-    func testLargePayloadHasExactReviewedAndPublishedBytes() async throws {
-        let plan = try localPlan()
-        let payload = Data(repeating: 0x3a, count: 2_800_000)
-        try payload.write(to: URL(fileURLWithPath: plan.source.dir + "/movie.bin"))
-        let reviewed = try await plan.preview()
-        XCTAssertEqual(reviewed.summary.bytes, Int64(payload.count))
-        let receipt = try await apply(reviewed)
-        XCTAssertEqual(receipt.publishedBytes, Int64(payload.count))
-        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: plan.destination.dir + "/movie.bin")), payload)
-    }
-
     func testCapturesCarriageReturnsAndLiteralPaths() async throws {
         let script = #"printf 'folder\n\rfile\r\ncaf\303\251\n'"#
         let command = Command("/bin/sh", ["-c", script])
@@ -101,26 +90,6 @@ final class CommandTests: XCTestCase {
         let result = try await Command("/bin/sh", ["-c", "echo failure >&2; exit 23"]).run()
         XCTAssertEqual(result.status, 23)
         XCTAssertEqual(result.failure, "failure")
-    }
-
-    func testCancelledApprovalPreservesPreviousFile() async throws {
-        let plan = try localPlan()
-        let destination = plan.destination.dir + "/large"
-        try Data(repeating: 0x41, count: 2_000_000).write(to: URL(fileURLWithPath: plan.source.dir + "/large"))
-        try write(destination, "original")
-        let review = try await plan.preview()
-        _ = try await review.approve()
-        review.job.cancel()
-        do {
-            _ = try await review.job.execute(review.request, recovery: privateStore())
-            XCTFail("A stopped transfer must report cancellation")
-        } catch let failure as WhiskJob.Failure {
-            XCTAssertTrue(failure.cancelled)
-            XCTAssertTrue(failure.unpublished)
-            XCTAssertEqual(failure.error, "job cancelled")
-        }
-        XCTAssertEqual(try String(contentsOfFile: destination, encoding: .utf8), "original")
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: plan.destination.dir), ["large"])
     }
 
     func testEarlyExitWithLargeInput() async throws {

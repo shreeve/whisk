@@ -4,5 +4,5 @@ fn main() -> std::io::Result<()> {
     if std::fs::read(header)? != whisk::ENGINE_HEADER {
         return Err(std::io::Error::other("Whisk library and C header differ"));
     }
-    whisk::engine_helper(std::ffi::OsStr::new("--whisk-engine-protocol"))
+    whisk::helper(std::ffi::OsStr::new("--whisk-engine-protocol"))
 }
