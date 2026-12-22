@@ -534,7 +534,7 @@ final class Workspace {
         if summary.streaming {
             log.append("Whisk • Copying a new folder while scanning its contents")
         } else {
-            log.append("Whisk • \(summary.changes.formatted()) changes • \(summary.bytes.formattedFileSize) • \(summary.conflicts) conflicts")
+            log.append("Whisk • \(summary.changes.formatted()) changes: \(summary.outcome.isEmpty ? "none" : summary.outcome) • \(summary.bytes.formattedFileSize) • \(summary.conflicts) conflicts")
         }
         if !display && summary.changes > 0 {
             try await execute(review, consent: WhiskConsent())
@@ -619,6 +619,7 @@ final class Workspace {
         let plan = review.plan, engine = review.job
         let id = try await engine.approve(currentRequest(review), consent: consent)
         try Task.checkCancellation()
+        if review.onePass { return try await sync(review, id: id) }
         let storage = if plan.destination.host == nil {
             try await recovery.prepare(plan)
         } else {
@@ -649,7 +650,8 @@ final class Workspace {
             result = TransferResult(intent: review.intent, destination: plan.destination, id: id, receipt: receipt,
                                     receiptElapsed: (receiptTime - start) / .seconds(1),
                                     skippedJob: receipt.flatMap { $0.skippedCount > $0.skipped.count ? receiptJob : nil },
-                                    leftRevision: left.revision, rightRevision: right.revision, unpublished: unpublished)
+                                    leftRevision: left.revision, rightRevision: right.revision, unpublished: unpublished,
+                                    reviewed: review.summary)
             if let receipt { log.reportSkippedItems(receipt, job: receiptJob) }
         }
         do {
@@ -693,8 +695,41 @@ final class Workspace {
         }
         status = receipt.completionTitle(for: review.intent)
         statusNeedsAttention = receipt.needsReview
-        log.append("Whisk • \(receipt.published.formatted()) published • \(receipt.publishedBytes.formattedFileSize) • \(receipt.skippedCount) skipped")
+        log.append("Whisk • \(receipt.published.formatted()) items changed • \(receipt.publishedBytes.formattedFileSize) • \(receipt.skippedCount) skipped")
         log.append((receipt.needsReview ? "⚠ " : "✓ ") + status, isError: receipt.needsReview)
+    }
+
+    /// One pass between folders on this Mac. Nothing to recover or inspect afterwards.
+    private func sync(_ review: WhiskReview, id: String) async throws {
+        let engine = review.job, plan = review.plan
+        activity = .transferring
+        transfer = review
+        let updates = sampleProgress(engine)
+        let receipt: WhiskReceipt
+        do {
+            defer { stopProgress(updates) }
+            receipt = try await engine.execute(currentRequest(review), recovery: recovery.root.path)
+        } catch {
+            destination.refresh()
+            throw error
+        }
+        let elapsed = (ContinuousClock.now - operationStart) / .seconds(1)
+        if !keepSelection, !Task.isCancelled, case .selection = plan.scope,
+           source.revision == (plan.direction == .leftToRight ? review.leftRevision : review.rightRevision),
+           !receipt.needsReview {
+            source.clearAfterSync()
+        }
+        destination.refresh()
+        let done = TransferResult(intent: review.intent, destination: plan.destination, id: id, receipt: receipt,
+                                  receiptElapsed: elapsed,
+                                  skippedJob: receipt.skippedCount > receipt.skipped.count ? engine : nil,
+                                  leftRevision: left.revision, rightRevision: right.revision,
+                                  reviewed: review.summary)
+        result = done
+        log.reportSkippedItems(receipt, job: engine)
+        status = receipt.completionTitle(for: review.intent)
+        statusNeedsAttention = receipt.needsReview
+        log.append((receipt.needsReview ? "⚠ " : "✓ ") + "\(status) • \(done.detail)", isError: receipt.needsReview)
     }
 
     // MARK: - Individual file actions
@@ -753,6 +788,7 @@ final class Workspace {
                 statusNeedsAttention = true
                 if activity == .previewing { status = "Preview cancelled" }
                 else if activity == .inspectingJob { status = "Inspection cancelled" }
+                else if let transfer, transfer.onePass { status = "Sync stopped • Sync again to finish" }
                 else if let transfer {
                     let outcome = result?.unpublished == true ? "Destination unchanged" : "Check for partial changes"
                     status = "\(transfer.intent.actionName) cancelled • \(outcome)"
@@ -760,7 +796,8 @@ final class Workspace {
                 log.append(status, isError: true)
             } catch {
                 statusNeedsAttention = true
-                if result?.unpublished == true { status = "Operation failed • Destination unchanged" }
+                if transfer?.onePass == true { status = "Sync stopped • Sync again to finish" }
+                else if result?.unpublished == true { status = "Operation failed • Destination unchanged" }
                 else if activity == .inspectingJob || activity == .acknowledging {
                     status = "Job outcome unknown • Inspect again"
                 } else if transfer != nil, result?.receipt == nil {
@@ -771,7 +808,7 @@ final class Workspace {
                 self.error = error.localizedDescription
                 log.append("✗ \(error.localizedDescription)", isError: true)
             }
-            if statusNeedsAttention && transfer != nil && result?.unpublished != true && result?.verified != true {
+            if statusNeedsAttention && transfer != nil && transfer?.onePass != true && result?.unpublished != true && result?.verified != true {
                 log.append("Check the destination and the recovery path in the job log.", isError: true)
             }
         }

@@ -20,12 +20,24 @@ pub(super) struct Tree {
     recent: Mutex<Option<Arc<Chain>>>,
 }
 
-// Pin only the most recent short chain. Each use still checks each live
-// name relative to its pinned parent. Linux keeps openat2's mount checks.
+// Pin the most recent chain, so a sibling folder reopens only the parts it
+// does not share. Each use still checks each live name relative to its pinned
+// parent. Bound the descriptors; parts below the limit reopen every time.
+// Linux keeps openat2's mount checks.
+#[cfg(target_os = "macos")]
+const PINS: usize = 16;
+
 #[cfg(target_os = "macos")]
 struct Chain {
-    path: PathBuf,
-    pins: Vec<((u64, u64), Arc<File>)>,
+    pins: Vec<Pin>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct Pin {
+    name: std::ffi::OsString,
+    id: (u64, u64),
+    dir: Arc<File>,
 }
 
 pub(super) fn validate(path: &Path) -> io::Result<()> {
@@ -59,51 +71,63 @@ impl Tree {
             return Ok(Parent::Root(root));
         }
         #[cfg(target_os = "macos")]
-        let mut pins = {
-            let cached = self
-                .recent
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            if let Some(chain) = cached.filter(|c| c.path.as_os_str() == parent.as_os_str()) {
-                let mut dir = root;
-                for (part, (id, pin)) in parent.iter().zip(&chain.pins) {
-                    let live =
-                        scan::metadata(fs::statat(dir, part, fs::AtFlags::SYMLINK_NOFOLLOW)?)?;
-                    if live.kind != scan::Kind::Dir
-                        || live.links == 0
-                        || (live.dev, live.ino) != *id
-                    {
-                        return Err(io::Error::other("reviewed ancestor changed"));
-                    }
-                    dir = pin;
-                }
-                return Ok(Parent::Pinned(chain.pins.last().unwrap().1.clone()));
-            }
-            (parent.iter().take(9).count() <= 8).then(Vec::new)
-        };
+        let cached = self
+            .recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        #[cfg(target_os = "macos")]
+        let mut shared = 0;
         let mut dir = Parent::Root(root);
+        #[cfg(target_os = "macos")]
+        if let Some(chain) = &cached {
+            for (part, pin) in parent.iter().zip(&chain.pins) {
+                if part != pin.name {
+                    break;
+                }
+                let live = scan::metadata(fs::statat(&*dir, part, fs::AtFlags::SYMLINK_NOFOLLOW)?)?;
+                if live.kind != scan::Kind::Dir || live.links == 0 || (live.dev, live.ino) != pin.id
+                {
+                    return Err(io::Error::other("reviewed ancestor changed"));
+                }
+                dir = Parent::Pinned(pin.dir.clone());
+                shared += 1;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        let mut opened = Vec::new();
         let mut prefix = PathBuf::new();
-        for part in parent {
+        for (depth, part) in parent.iter().enumerate() {
             prefix.push(part);
+            #[cfg(target_os = "macos")]
+            if depth < shared {
+                continue;
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = depth;
             let id = *self
                 .identities
                 .get(&prefix)
                 .ok_or_else(|| io::Error::other("unreviewed parent"))?;
             let child = scan::open_directory(&dir, part, id)?;
             #[cfg(target_os = "macos")]
-            if let Some(pins) = &mut pins {
+            if depth < PINS {
                 let pin = Arc::new(child);
-                pins.push((id, pin.clone()));
+                opened.push(Pin {
+                    name: part.to_owned(),
+                    id,
+                    dir: pin.clone(),
+                });
                 dir = Parent::Pinned(pin);
                 continue;
             }
             dir = Parent::Child(child);
         }
         #[cfg(target_os = "macos")]
-        if let Some(pins) = pins {
-            *self.recent.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(Arc::new(Chain { path: prefix, pins }));
+        if !opened.is_empty() {
+            let mut pins = cached.map_or_else(Vec::new, |c| c.pins[..shared].to_vec());
+            pins.append(&mut opened);
+            *self.recent.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(Chain { pins }));
         }
         Ok(dir)
     }

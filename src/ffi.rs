@@ -746,6 +746,12 @@ unsafe extern "C" fn whisk_execute(
                 return Err(crate::sync::unpublished(invalid()));
             }
             match (approved, endpoint) {
+                // One pass, unless this asks for an independent reread.
+                (Approval::Local(a), None)
+                    if current.mode != crate::sync::Mode::Copy && !current.verify_content =>
+                {
+                    a.sync(&current)
+                }
                 (Approval::Local(a), None) => a.execute(&current, path),
                 (Approval::Remote(expected, a), Some(live)) if expected == live => {
                     a.execute(&current, path)

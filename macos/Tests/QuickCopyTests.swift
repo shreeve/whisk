@@ -189,7 +189,7 @@ final class QuickCopyTests: XCTestCase {
         workspace.confirm(prompt, dontAskAgain: true)
         try await waitFor { !workspace.isWorking && workspace.right.isReady }
         XCTAssertNil(workspace.error)
-        XCTAssertTrue(try XCTUnwrap(workspace.transferResult).detail.hasPrefix("Whisk  ·"))
+        XCTAssertTrue(try XCTUnwrap(workspace.transferResult).detail.contains(" copied to "))
         XCTAssertEqual(workspace.transferResult?.skippedItems, [.init(path: "Code/endpoint", kind: .socket), .init(path: "Code/pipe", kind: .pipe)])
         XCTAssertTrue(workspace.log.entries.last?.message.contains("Code/pipe") == true)
         XCTAssertTrue(workspace.left.selection.isEmpty)
@@ -211,7 +211,7 @@ final class QuickCopyTests: XCTestCase {
         XCTAssertNil(workspace.copyPrompt)
         try await waitFor { !workspace.isWorking && workspace.left.isReady }
         XCTAssertNil(workspace.error)
-        XCTAssertTrue(try XCTUnwrap(workspace.transferResult).detail.hasPrefix("Whisk  ·"))
+        XCTAssertTrue(try XCTUnwrap(workspace.transferResult).detail.contains(" copied to "))
         XCTAssertEqual(workspace.transferResult?.skippedItems, [])
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: back + "/Code/link"), "pipe")
         XCTAssertTrue(workspace.outstandingJobs.isEmpty)

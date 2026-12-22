@@ -29,7 +29,7 @@ final class RecoveryManagementTests: XCTestCase {
                                      archived: false, disposable: false, journalBytes: 128,
                                      retainedBytes: 524_288, retainedCount: 2, entries: 1)
         let review = try InterruptionReview(job: WhiskJob(), record: record, target: target, receipt: receipt, info: info)
-        XCTAssertEqual(review.receipt.publicationSummary, "0 published · 0 bytes")
+        XCTAssertEqual(review.receipt.publicationSummary, "0 items changed · 0 bytes")
         XCTAssertNil(review.operation)
     }
 
@@ -83,7 +83,7 @@ final class RecoveryManagementTests: XCTestCase {
         XCTAssertFalse(pendingReceipt.complete)
         XCTAssertTrue(pendingReceipt.pending)
         XCTAssertEqual(pendingReceipt.uncertain, 1)
-        XCTAssertEqual(pendingReceipt.publicationSummary, "1 of 2 published · 2 bytes of 6 bytes")
+        XCTAssertEqual(pendingReceipt.publicationSummary, "1 of 2 items changed · 2 bytes of 6 bytes")
         await refused { try await incomplete.archiveUncertain(id: id, confirmed: true) }
         await refused { try await stale.disposeCompleted(id: id, confirmed: true) }
         let job = try await inspect()

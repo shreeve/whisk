@@ -25,6 +25,7 @@ struct TransferResult {
     let leftRevision: UUID
     let rightRevision: UUID
     var unpublished = false
+    var reviewed: WhiskSummary?
 
     var verified: Bool { receipt?.complete == true }
     var bytes: Int64? { receipt?.publishedBytes }
@@ -37,18 +38,20 @@ struct TransferResult {
     }
     var needsAttention: Bool { !verified || receipt?.needsReview == true }
     var detail: String {
-        if unpublished { return "Whisk stopped before publishing any changes. Review the log before trying again." }
+        if unpublished { return "Whisk stopped before changing anything. Check the log before trying again." }
         guard let receipt else { return "Whisk stopped. Check the destination and job \(id) in the log." }
         if receipt.complete && receipt.sourceChanged { return WhiskReceipt.sourceWarning }
-        let prefix = "Whisk  ·  \(destination.folderName)  ·  \(receipt.publishedBytes.formattedFileSize)"
+        let prefix = "\(receipt.publishedBytes.formattedFileSize) copied to \(destination.folderName)"
         let count = receipt.published.formatted()
         guard receipt.complete && receipt.uncertain == 0 else {
-            return "\(prefix)  ·  \(count) published  ·  \(receipt.uncertain) uncertain"
+            return "\(prefix)  ·  \(count) items changed  ·  \(receipt.uncertain) need checking"
         }
         if intent == .copy {
             return prefix + (receipt.published == 1 ? "  ·  1 item copied" : "  ·  \(count) items copied")
         }
-        return "\(prefix)  ·  \(count) published"
+        // Items withdrawn during the job make the reviewed counts too high.
+        if let reviewed, reviewed.changes == receipt.published { return "\(prefix)  ·  \(reviewed.outcome)" }
+        return "\(prefix)  ·  " + (receipt.published == 1 ? "1 item changed" : "\(count) items changed")
     }
 }
 
@@ -61,7 +64,7 @@ struct TransferRate {
 
     mutating func sample(_ progress: WhiskProgress, at now: ContinuousClock.Instant) -> String? {
         let streaming = progress.phase == .streaming
-        let copying = streaming || progress.phase == .staging
+        let copying = streaming || progress.phase == .staging || (progress.phase == .syncing && progress.processed < progress.bytes)
         let count = copying ? progress.processed : Int64(progress.published)
         let target = copying ? progress.bytes : Int64(progress.entries)
         guard streaming || (progress.fraction != nil && count < target) else {
@@ -101,32 +104,36 @@ struct TransferBar: View {
     private var activity: Activity { workspace.activity }
     private var streamingCopy: Bool { workspace.transfer?.summary.streaming == true }
 
+    private var folder: String { workspace.transfer?.plan.destination.folderName ?? "the destination" }
+
     private var title: String {
         return switch activity {
         case .preparingCopy: "Scanning source"
         case .planning: "Preparing sync"
         case .previewing: "Checking for changes"
         case .transferring:
-            if workspace.transferProgress?.phase == .streaming { "Copying while scanning" }
+            if workspace.transfer?.onePass == true { "Syncing to \(folder)" }
+            else if workspace.transferProgress?.phase == .streaming { "Copying while scanning" }
             else if streamingCopy && workspace.transferProgress?.phase == .staging { "Checking the copy" }
-            else if streamingCopy && workspace.transferProgress?.phase == .publishing { "Placing folder in destination" }
-            else if workspace.transferProgress?.phase == .preparing { "Checking reviewed items" }
+            else if streamingCopy && workspace.transferProgress?.phase == .publishing { "Moving the copy into \(folder)" }
+            else if workspace.transferProgress?.phase == .preparing { "Step 1 of 4: Checking for new changes" }
             else if workspace.transferProgress?.phase == .publishing {
-                workspace.transfer?.summary.requiresQuiet == true ? "Applying changes" : "Placing items in destination"
-            } else if workspace.transferProgress?.phase == .verifying { "Checking the destination" }
-            else if workspace.transfer?.summary.requiresQuiet == true { "Updating existing files" }
-            else if workspace.transferBytes == 0 { "Applying changes" }
-            else { "Copying new files" }
+                "Step 3 of 4: Updating \(folder)"
+            } else if workspace.transferProgress?.phase == .verifying { "Step 4 of 4: Final check" }
+            else { "Step 2 of 4: Copying files" }
         default: activity.rawValue
         }
     }
 
     private var detail: String {
-        if let progress = workspace.transferProgress, progress.phase == .preparing, activity != .stopping {
+        if let progress = workspace.transferProgress, progress.phase == .preparing, activity != .stopping, workspace.transfer?.onePass != true {
             if activity == .transferring, let rows = workspace.transfer?.summary.rows {
                 return "\(progress.entries.formatted()) of \(rows.formatted()) items checked"
             }
             return activity.preparationCount(progress.entries)
+        }
+        if activity == .transferring, workspace.transferProgress?.phase == .verifying {
+            return "All changes are in place. Making sure they are correct."
         }
         return switch activity {
         case .transferring: ""
@@ -149,7 +156,12 @@ struct TransferBar: View {
                         if let progress = workspace.transferProgress, progress.phase == .streaming {
                             Text("\(progress.processed.formattedFileSize)  ·  \(Activity.preparingCopy.preparationCount(progress.entries))")
                                 .monospacedDigit()
-                                .help("Whisk is copying into private storage. The total is still being counted.")
+                                .help("The copy appears in the destination when it is complete. The total is still being counted.")
+                                .accessibilityIdentifier("transfer.bytes")
+                        } else if let progress = workspace.transferProgress, progress.phase == .syncing {
+                            Text("\(progress.published.formatted()) of \(progress.entries.formatted()) items" + (progress.bytes == 0 ? "" :
+                                 "  ·  \(progress.processed.formattedFileSize) of \(progress.bytes.formattedFileSize)"))
+                                .monospacedDigit()
                                 .accessibilityIdentifier("transfer.bytes")
                         } else if streamingCopy, let progress = workspace.transferProgress, progress.phase != .preparing {
                             let count = progress.entries == 1 ? "1 item" : "\(progress.entries.formatted()) items"
@@ -160,13 +172,14 @@ struct TransferBar: View {
                         } else if let progress = workspace.transferProgress, progress.phase == .publishing {
                             Text("\(progress.published.formatted()) of \(progress.entries.formatted()) items")
                                 .monospacedDigit()
-                                .help("Placing prepared items and applying reviewed changes in the destination folder.")
+                                .help("Moving copied files into place and updating dates and permissions.")
                         } else if let progress = workspace.transferProgress, progress.phase == .staging, progress.bytes > 0 {
                             Text("\(progress.processed.formattedFileSize) of \(progress.bytes.formattedFileSize)")
                                 .monospacedDigit()
                                 .help("\(progress.processed.exactFileSize) of \(progress.bytes.exactFileSize)")
                                 .accessibilityIdentifier("transfer.bytes")
-                        } else if workspace.transferProgress?.phase != .preparing, let bytes = workspace.transferBytes, bytes > 0 {
+                        } else if workspace.transferProgress?.phase != .preparing, workspace.transferProgress?.phase != .verifying,
+                                  let bytes = workspace.transferBytes, bytes > 0 {
                             Text("\(bytes.formattedFileSize) total")
                                 .monospacedDigit()
                                 .layoutPriority(1)
@@ -329,11 +342,11 @@ struct TransferResultBar: View {
             }
             Spacer(minLength: 8)
             if result.destination.host == nil && result.verified {
-                Button(action: workspace.showRecoveryFiles) {
-                    Label("Show Recovery Files", systemImage: "folder")
+                Button { NSWorkspace.shared.open(URL(fileURLWithPath: result.destination.dir, isDirectory: true)) } label: {
+                    Label("Show in Finder", systemImage: "folder")
                 }
                 .buttonStyle(ActionStyle(.secondary))
-                .accessibilityIdentifier("result.recovery")
+                .accessibilityIdentifier("result.finder")
             } else if !result.unpublished {
                 Button("Inspect Last Job", action: workspace.inspectLastJob)
                     .buttonStyle(ActionStyle(.secondary))

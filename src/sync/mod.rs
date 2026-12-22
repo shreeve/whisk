@@ -20,6 +20,7 @@
 //! ```
 mod apply;
 mod compare;
+mod direct;
 mod journal;
 mod mutation;
 mod plan;

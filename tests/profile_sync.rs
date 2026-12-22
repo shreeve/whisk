@@ -48,6 +48,9 @@ fn measure() -> io::Result<()> {
     let deleting = case == "mirror";
     let incremental = case == "incremental";
     let repeat = case == "repeat";
+    // A routine backup of deep project folders: a few files per folder, half
+    // with only a different date, and one in thirty with different contents.
+    let backup = case == "backup";
     let mixed = case == "mixed";
     let roots = if case == "multi" { 4 } else { 1 };
     let per_folder = if case == "folders" { 1 } else { 1000 };
@@ -59,7 +62,7 @@ fn measure() -> io::Result<()> {
             i / (roots * per_folder)
         )
     };
-    let existing = incremental || repeat || deleting;
+    let existing = incremental || repeat || deleting || backup;
     for root in &names {
         fs::create_dir(src.join(root))?;
         if existing {
@@ -69,6 +72,8 @@ fn measure() -> io::Result<()> {
     let path = |i| {
         if case == "wide" {
             format!("tree0/f{i:08}")
+        } else if backup {
+            format!("tree0/a/b/c/d/e/f/g/h/d{:06}/f{i:08}", i / 5)
         } else {
             relative(i)
         }
@@ -77,7 +82,7 @@ fn measure() -> io::Result<()> {
     for i in 0..count {
         let file = src.join(path(i));
         let target = dst.join(path(i));
-        if i % (roots * per_folder) < roots {
+        if backup || i % (roots * per_folder) < roots {
             fs::create_dir_all(file.parent().unwrap())?;
             if existing {
                 fs::create_dir_all(target.parent().unwrap())?;
@@ -88,17 +93,20 @@ fn measure() -> io::Result<()> {
             fs::write(&file, &data)?;
         }
         if existing {
-            if incremental && i % 100 == 0 {
+            if incremental && i % 100 == 0 || backup && i % 30 == 0 {
                 fs::write(&target, b"stale")?;
                 bytes += data.len() as u64;
             } else {
                 fs::write(&target, &data)?;
             }
             if !deleting || i == 0 {
-                filetime::set_file_mtime(
-                    &target,
-                    filetime::FileTime::from_last_modification_time(&file.metadata()?),
-                )?;
+                let time = filetime::FileTime::from_last_modification_time(&file.metadata()?);
+                let time = if backup && i % 2 == 0 {
+                    filetime::FileTime::from_unix_time(time.unix_seconds() - 60, 0)
+                } else {
+                    time
+                };
+                filetime::set_file_mtime(&target, time)?;
             }
         } else {
             bytes += data.len() as u64;
@@ -120,6 +128,18 @@ fn measure() -> io::Result<()> {
     } else {
         None
     };
+    if env::var_os("PROFILE_RSYNC").is_some() {
+        let start = Instant::now();
+        let status = std::process::Command::new("rsync")
+            .arg("-a")
+            .arg(src.join("tree0"))
+            .arg(&dst)
+            .status()?;
+        assert!(status.success());
+        let result = json!({"case":case, "tool":"rsync -a", "files":count, "receipt_ns":start.elapsed().as_nanos()});
+        println!("PROFILE {result}");
+        return Ok(());
+    }
     let mut req = Request::new(&src, &dst, Scope::Selected(selection));
     req.mode = if deleting || case == "adjacent-mirror" {
         Mode::Mirror
@@ -140,7 +160,7 @@ fn measure() -> io::Result<()> {
     let start = Instant::now();
     // Both review types have identical authorization contracts.
     macro_rules! run {
-        ($review:expr) => {{
+        ($review:expr, $apply:expr) => {{
             let review = $review?;
             let compared = start.elapsed();
             assert_eq!(review.summary().conflicts, 0);
@@ -174,7 +194,7 @@ fn measure() -> io::Result<()> {
                     Ok((worker.join().unwrap()?, observed))
                 })?
             } else {
-                (approved.execute(&req, &recovery)?, None)
+                ($apply(approved)?, None)
             };
             let elapsed = start.elapsed();
             assert!(outcome.complete() && outcome.skipped.is_empty());
@@ -186,7 +206,14 @@ fn measure() -> io::Result<()> {
         }};
     }
     let mut result = if route == "local" {
-        run!(req.compare(&cancel))
+        run!(
+            req.compare(&cancel),
+            |a: whisk::sync::ApprovedCopy| if env::var_os("PROFILE_OLD").is_some() {
+                a.execute(&req, &recovery)
+            } else {
+                a.sync(&req)
+            }
+        )
     } else {
         let ep = Endpoint {
             host: "127.0.0.1".into(),
@@ -199,7 +226,10 @@ fn measure() -> io::Result<()> {
                 Direction::Push
             },
         };
-        run!(ep.compare(&req, &cancel))
+        run!(
+            ep.compare(&req, &cancel),
+            |a: whisk::sync::remote::RemoteApproved| a.execute(&req, &recovery)
+        )
     };
     let validation = Instant::now();
     inventory(&dst, roots + usize::from(adjacent))?;
@@ -215,6 +245,9 @@ fn measure() -> io::Result<()> {
         } else {
             (count - index).div_ceil(roots)
         };
+        if backup {
+            continue;
+        }
         if case == "wide" {
             inventory(&dst.join(root), files)?;
         } else {

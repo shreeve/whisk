@@ -349,7 +349,7 @@ final class WhiskJobTests: XCTestCase {
         XCTAssertEqual(defaults.array(forKey: "outstandingWhiskJobs") as? [[String: String]], [prior.saved])
     }
 
-    func testCompletedSyncWarnsAboutSkippedSourceAndKeepsSelection() async throws {
+    func testSyncMovesPastAVanishedFile() async throws {
         let plan = try localPlan()
         try write(plan.source.dir + "/keep")
         try write(plan.source.dir + "/gone")
@@ -361,7 +361,6 @@ final class WhiskJobTests: XCTestCase {
         defer { ws.stop() }
         try await waitFor { ws.canPreview }
         ws.left.selectAll()
-        let selection = ws.left.selection
         ws.preview()
         try await waitFor { !ws.isWorking }
         let review = try XCTUnwrap(ws.review, ws.error ?? ws.status)
@@ -370,18 +369,12 @@ final class WhiskJobTests: XCTestCase {
         try await waitFor { !ws.isWorking && ws.right.isReady }
         let result = try XCTUnwrap(ws.transferResult, ws.error ?? ws.status)
         XCTAssertTrue(result.verified)
-        XCTAssertEqual(result.skippedItems, [.init(path: "gone", kind: .missing)])
-        XCTAssertEqual(result.title, "Sync completed • Review source")
-        XCTAssertTrue(result.needsAttention)
-        XCTAssertTrue(result.detail.contains("changed or disappeared"))
-        XCTAssertEqual(ws.left.selection, selection)
+        XCTAssertEqual(result.skippedItems, [.init(path: "gone", kind: .gone)])
+        XCTAssertEqual(result.title, "Sync completed with skips")
+        XCTAssertFalse(result.needsAttention)
         XCTAssertEqual(ws.status, result.title)
-        XCTAssertTrue(ws.statusNeedsAttention)
-        ws.inspectLastJob()
-        try await waitFor { !ws.isWorking }
+        XCTAssertFalse(ws.statusNeedsAttention)
         XCTAssertNil(ws.error)
-        XCTAssertEqual(ws.status, result.title)
-        XCTAssertTrue(ws.statusNeedsAttention)
     }
 
     func testBoundedSkipsDuringTransferAndInspection() async throws {

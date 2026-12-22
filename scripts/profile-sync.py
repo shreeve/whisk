@@ -74,6 +74,8 @@ def trial(binary, args, case, label, pair, shared):
                    PROFILE_TEMP=str(root), PROFILE_COUNT=str(args.count),
                    PROFILE_HELPER=str(binary / 'whisk-engine'), PROFILE_VERIFY=str(int(args.verify)),
                    PROFILE_STREAM=str(int(args.stream and label == 'candidate')))
+        if label == 'rsync':
+            env['PROFILE_RSYNC'] = '1'
         output = subprocess.check_output([binary / 'profile_sync', '--ignored', '--exact',
                                           'measure', '--nocapture'], env=env, text=True)
         result, = [json.loads(line[8:]) for line in output.splitlines() if line.startswith('PROFILE ')]
@@ -89,7 +91,7 @@ def main():
     cli.add_argument('--candidate', type=Path, help='use a saved candidate')
     cli.add_argument('--route', choices=['local', 'pull', 'push'], default='local')
     cli.add_argument('--case', nargs='+', choices=['small', 'wide', 'multi', 'mixed', 'repeat', 'folders',
-                                                     'incremental', 'mirror', 'adjacent-update',
+                                                     'incremental', 'mirror', 'backup', 'adjacent-update',
                                                      'adjacent-mirror'], default=['small'])
     cli.add_argument('--warm-helper', action='store_true',
                      help='install and check the matching loopback peer before starting the clock')
@@ -98,6 +100,7 @@ def main():
                      help='alternate single-folder Copy with and without streaming in the same build')
     cli.add_argument('--reuse-login', action='store_true',
                      help='keep one pinned loopback login across same-build warm streaming trials')
+    cli.add_argument('--rsync', action='store_true', help='also time rsync -a on the same local folders')
     cli.add_argument('--count', type=int, default=2048)
     cli.add_argument('--pairs', type=int, default=1)
     args = cli.parse_args()
@@ -107,6 +110,8 @@ def main():
         cli.error('--reuse-login requires --stream and --warm-helper')
     if args.stream and (args.baseline or not set(args.case) <= {'small','folders','mixed','wide'}):
         cli.error('--stream requires single-root Copy cases and supplies its own baseline')
+    if args.rsync and args.route != 'local':
+        cli.error('--rsync requires the local route')
     if args.save_build:
         build(args.save_build.resolve())
         return
@@ -121,6 +126,8 @@ def main():
             builds.insert(0, (candidate.resolve(), 'baseline'))
         if args.baseline:
             builds.insert(0, (args.baseline.resolve(), 'baseline'))
+        if args.rsync:
+            builds.append((candidate.resolve(), 'rsync'))
         with (fixture(candidate.resolve(), args) if args.reuse_login else contextlib.nullcontext()) as shared:
             for case in args.case:
                 for pair in range(args.pairs):

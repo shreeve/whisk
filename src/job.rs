@@ -25,6 +25,8 @@ pub enum Phase {
     Publishing,
     Verifying,
     Streaming,
+    /// One pass over a local sync. Items and bytes advance together.
+    Syncing,
 }
 
 #[derive(Debug, Default)]

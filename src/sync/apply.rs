@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 mod stream;
 
-fn reverse(store: &Store) -> impl Iterator<Item = io::Result<Record>> + '_ {
+pub(super) fn reverse(store: &Store) -> impl Iterator<Item = io::Result<Record>> + '_ {
     let mut end = store.len();
     let mut batch = Vec::new();
     std::iter::from_fn(move || {
@@ -750,6 +750,13 @@ impl ApprovedCopy {
     /// Save this before execution so an interrupted caller can query the job.
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Apply a local review in one pass, without a recovery folder. Items that
+    /// changed or vanished are copied as they are now, or skipped and listed.
+    pub fn sync(self, current: &Request) -> io::Result<CopyOutcome> {
+        self.review.current(current).map_err(super::unpublished)?;
+        super::direct::run(&self.review, &self.id, self.count)
     }
 
     /// Requires a private, pre-existing recovery folder on the destination

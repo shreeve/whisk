@@ -188,6 +188,12 @@ struct WhiskSummary: Decodable, Sendable {
 
     var changes: Int { ["Add", "Metadata", "Replace", "Delete"].reduce(0) { $0 + counts[$1, default: 0] } }
     var requiresQuiet: Bool { changes > counts["Add", default: 0] }
+    /// What a finished sync did, in plain words.
+    var outcome: String {
+        [("Add", "added"), ("Replace", "replaced"), ("Metadata", "with new dates or permissions only"), ("Delete", "deleted")]
+            .compactMap { key, words in counts[key].flatMap { $0 > 0 ? "\($0.formatted()) \(words)" : nil } }
+            .joined(separator: ", ")
+    }
     var requiresEmptyConfirmation: Bool { emptySource && deletions > 0 }
 }
 
@@ -207,6 +213,14 @@ struct SkippedItem: Equatable, Sendable, Decodable {
         case missing = "missing source"
         case conflict
         case conflictAlias = "conflict alias"
+        // One-pass syncs move past these and list them.
+        case gone = "no longer there"
+        case denied = "permission denied"
+        case taken = "changed at the destination"
+        case failed = "could not copy"
+
+        /// The destination is missing something that a person may want to fix.
+        var needsAttention: Bool { [.denied, .taken, .failed].contains(self) }
     }
 
     let path: String
@@ -221,15 +235,15 @@ struct WhiskReceipt: Decodable, Sendable, Equatable {
     let sourceChanged: Bool
     let skipped: [SkippedItem]
     let complete, pending: Bool
-    var needsReview: Bool { sourceChanged || skippedConflicts > 0 }
+    var needsReview: Bool { sourceChanged || skippedConflicts > 0 || skipped.contains { $0.kind.needsAttention } }
 
     var publicationSummary: String {
         // An unfinished folder scan can report just the approved root and
         // zero planned bytes. Only the published amounts are certain.
         if !complete && uncertain > 0 && bytes == 0 {
-            return "\(published.formatted()) published · \(publishedBytes.exactFileSize)"
+            return "\(published.formatted()) items changed · \(publishedBytes.exactFileSize)"
         }
-        return "\(published.formatted()) of \(planned.formatted()) published · \(publishedBytes.exactFileSize) of \(bytes.exactFileSize)"
+        return "\(published.formatted()) of \(planned.formatted()) items changed · \(publishedBytes.exactFileSize) of \(bytes.exactFileSize)"
     }
 }
 
@@ -314,7 +328,7 @@ struct WhiskConsent: Sendable {
 struct WhiskProgress: Decodable, Sendable, Equatable {
     enum Phase: String, Decodable, Sendable {
         case streaming = "Streaming"
-        case preparing = "Preparing", staging = "Staging", publishing = "Publishing", verifying = "Verifying"
+        case preparing = "Preparing", staging = "Staging", publishing = "Publishing", verifying = "Verifying", syncing = "Syncing"
     }
     let phase: Phase
     let entries, published: Int
@@ -324,6 +338,9 @@ struct WhiskProgress: Decodable, Sendable, Equatable {
         switch phase {
         case .staging where bytes > 0: Double(processed) / Double(bytes)
         case .publishing where entries > 0: Double(published) / Double(entries)
+        // A tiny file costs about as much as 64 kB of data.
+        case .syncing where entries > 0:
+            (Double(processed) + 65_536 * Double(published)) / (Double(bytes) + 65_536 * Double(entries))
         default: nil
         }
     }
@@ -572,6 +589,9 @@ struct WhiskReview: Identifiable {
     /// The number of extras shown beside the checkbox when someone chose to delete them.
     var requestedDeletions: Int?
     static let pageSize = 256
+
+    /// A sync on this Mac applies in one pass, with no job to recover. Sync again after a stop.
+    var onePass: Bool { plan.source.host == nil && plan.destination.host == nil && intent != .copy && !verify }
 
     /// A kept folder counts once, so its contents appear only after comparing again.
     var extras: Int { summary.deletions > 0 ? summary.deletions : summary.counts["Keep", default: 0] }

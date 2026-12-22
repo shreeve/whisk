@@ -58,6 +58,22 @@ pub struct CopyOutcome {
 }
 
 impl CopyOutcome {
+    /// A finished single pass. It keeps no private files and no pending job.
+    pub(super) fn direct(published: usize, bytes: u64, skipped: Vec<Skipped>) -> Self {
+        Self {
+            planned: published,
+            bytes_to_copy: bytes,
+            published,
+            published_bytes: bytes,
+            staged: 0,
+            uncertain: 0,
+            skipped,
+            pending: false,
+            committed: true,
+            evidence: (0, 0, 0, 0),
+        }
+    }
+
     /// A lost acknowledgment can be resolved only for a committed, verified job.
     pub fn complete(&self) -> bool {
         self.committed
