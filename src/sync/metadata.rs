@@ -27,6 +27,10 @@ pub(super) fn can_clone(file: &File) -> io::Result<bool> {
 }
 
 fn with_names<T>(file: &File, inspect: impl FnOnce(&[u8]) -> io::Result<T>) -> io::Result<T> {
+    #[cfg(feature = "profile-sync")]
+    crate::profile::count(&crate::profile::METADATA_READS, 1);
+    #[cfg(feature = "profile-sync")]
+    let _timer = crate::profile::Timer::start(&crate::profile::METADATA_NS);
     let mut small = [0; 256];
     let mut large;
     let bytes = match fs::flistxattr(file, &mut small[..]) {
@@ -96,6 +100,8 @@ pub(in crate::sync) fn value(file: &File, name: &CStr) -> io::Result<Vec<u8>> {
 
 /// Compare portable attributes, ACLs, resource forks, and safe flags.
 pub(in crate::sync) fn equivalent(left: &File, right: &File) -> io::Result<bool> {
+    #[cfg(feature = "profile-sync")]
+    let _timer = crate::profile::Timer::start(&crate::profile::METADATA_COMPARE_NS);
     reconcile(left, right, None)
 }
 
@@ -108,6 +114,8 @@ pub(in crate::sync) fn apply(source: &File, dest: &File) -> io::Result<()> {
 /// Only the in-place writer can authorize a fully reviewed group. Private
 /// stages and symbolic links always require exactly one name.
 pub(in crate::sync) fn apply_reviewed(source: &File, dest: &File, links: u64) -> io::Result<()> {
+    #[cfg(feature = "profile-sync")]
+    let _timer = crate::profile::Timer::start(&crate::profile::METADATA_APPLY_NS);
     let stat = dest.metadata()?;
     let source_stat = source.metadata()?;
     if !(stat.is_dir() || stat.is_file() || stat.is_symlink())

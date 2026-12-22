@@ -54,6 +54,91 @@ fn decisions(review: &Review) -> BTreeMap<PathBuf, (Action, Reason)> {
 }
 
 #[test]
+fn fresh_reviews_match_independent_inventory_after_random_edits() -> std::io::Result<()> {
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::MetadataExt;
+    let pair = Pair::new();
+    let mut req = pair.request();
+    req.mode = Mode::Mirror;
+    let mut seed = 0x3054_1963_u64;
+    let mut pick = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let name = |n| format!("item-{n:02}");
+    for i in 0..24 {
+        pair.files(&name(i), b"same", b"same");
+    }
+    for round in 0..48 {
+        // Make several changes between walks, without supplying any events.
+        for _ in 0..5 {
+            let dir = if pick(2) == 0 { &pair.src } else { &pair.dst };
+            let path = dir.join(name(pick(32)));
+            match pick(6) {
+                0 if path.exists() => fs::remove_file(path)?,
+                1 if path.exists() => fs::rename(path, dir.join(name(pick(32))))?,
+                2 if path.exists() => {
+                    let mode = if pick(2) == 0 { 0o600 } else { 0o640 };
+                    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+                }
+                3 if path.exists() => {
+                    let time = FileTime::from_last_modification_time(&path.metadata()?);
+                    fs::write(&path, [round; 4])?;
+                    set_file_mtime(path, time)?;
+                }
+                4 => {
+                    let replacement = dir.join("replacement");
+                    fs::write(&replacement, b"same")?;
+                    fs::rename(replacement, path)?;
+                }
+                _ => fs::write(path, vec![round; pick(8) as usize])?,
+            }
+        }
+        let mut names = BTreeSet::new();
+        for dir in [&pair.src, &pair.dst] {
+            for entry in fs::read_dir(dir)? {
+                names.insert(entry?.file_name());
+            }
+        }
+        for quick in [true, false] {
+            req.quick_mode = quick;
+            let review = req.compare(&Cancellation::default())?;
+            let actual = decisions(&review);
+            assert_eq!(review.len(), names.len());
+            assert_eq!(actual.len(), names.len());
+            for name in &names {
+                let a = pair.src.join(name);
+                let b = pair.dst.join(name);
+                let expected = if !a.try_exists()? {
+                    Action::Delete
+                } else if !b.try_exists()? {
+                    Action::Add
+                } else {
+                    let (s, d) = (a.metadata()?, b.metadata()?);
+                    let same_time = s.modified()? == d.modified()?;
+                    let trust_time = quick && review.summary().quick_mode_available && same_time;
+                    if s.len() != d.len() || (!trust_time && fs::read(a)? != fs::read(b)?) {
+                        Action::Replace
+                    } else if !same_time || s.mode() != d.mode() {
+                        Action::Metadata
+                    } else {
+                        Action::Skip
+                    }
+                };
+                assert_eq!(
+                    actual[Path::new(name)].0,
+                    expected,
+                    "{round} {name:?} {quick}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn filter_before_opening_and_compare_touches_only_once() {
     let p = Pair::new();
     p.files("empty", b"", b"");
@@ -143,6 +228,60 @@ fn mismatches_stop_at_the_first_differing_round() {
     assert_eq!(rows[Path::new("middle")].1, Reason::ContentMismatch);
     assert_eq!(review.summary().bytes_read_per_side, size + 5 * probe);
     assert_eq!(review.summary().bytes_to_copy, 3 * size);
+}
+
+#[test]
+fn large_local_pairs_preserve_order_and_metadata_decisions() -> std::io::Result<()> {
+    let pair = Pair::new();
+    let size = 1_048_577;
+    let probe = 16_384;
+    let mut req = pair.request();
+    req.quick_mode = false;
+    // A window of 64 equally sized pairs triggers concurrent probes on
+    // APFS. Some survivors need only metadata, even after a full reread.
+    let mut expected = Vec::new();
+    for i in 0..64 {
+        let name = format!("item-{i:02}");
+        for root in [&pair.src, &pair.dst] {
+            let path = root.join(&name);
+            let file = File::create(&path)?;
+            file.set_len(size)?;
+            if root == &pair.src {
+                match i % 4 {
+                    0 => file.write_all_at(b"x", 0)?,
+                    1 => file.write_all_at(b"x", size - 1)?,
+                    _ => (),
+                }
+            }
+            let mode = if root == &pair.src && i % 4 == 2 {
+                0o640
+            } else {
+                0o600
+            };
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+            drop(file);
+            set_file_mtime(&path, FileTime::from_unix_time(1_700_000_000, 1))?;
+        }
+        let (action, reason, bytes) = match i % 4 {
+            0 => (Action::Replace, Reason::HeadMismatch, probe),
+            1 => (Action::Replace, Reason::ContentMismatch, probe + size),
+            2 => (Action::Metadata, Reason::ContentEqual, probe + size),
+            _ => (Action::Skip, Reason::ContentEqual, probe + size),
+        };
+        expected.push((PathBuf::from(name), action, reason, bytes));
+    }
+    let review = req.compare(&Cancellation::default())?;
+    assert_eq!(review.len(), expected.len());
+    assert_eq!(review.summary().bytes_read_per_side, 64 * probe + 48 * size);
+    assert_eq!(review.summary().bytes_to_copy, 32 * size);
+    for (row, want) in review.rows().zip(expected) {
+        let row = row?;
+        assert_eq!(
+            (row.path, row.action, row.reason, row.bytes_read_per_side),
+            want
+        );
+    }
+    Ok(())
 }
 
 #[test]

@@ -60,6 +60,8 @@ impl std::fmt::Debug for Channel {
 impl Channel {
     fn with<T>(&self, f: impl FnOnce(&mut Connection) -> io::Result<T>) -> io::Result<T> {
         let mut guard = self.0.lock().map_err(|_| invalid())?;
+        #[cfg(feature = "profile-sync")]
+        let _timer = crate::profile::Timer::start(&crate::profile::RPC_NS);
         f(guard.as_mut().ok_or_else(invalid)?)
     }
 
@@ -155,27 +157,8 @@ impl Endpoint {
                 Plan::Pull(Box::new(plan::build_from(request, cancel, source)?))
             }
             Direction::Push => channel.with(|io| {
-                let mut reader = source::Reader::open(request, io)?;
-                if &reader.serve(io, request, cancel, None)? != b"PLAN" {
-                    return Err(invalid());
-                }
-                let summary = summary(io)?;
-                let count = number(io)?;
-                let mut store = store::Store::new();
-                let root = Root::open(&request.source)?;
-                for _ in 0..count {
-                    cancel.check()?;
-                    let item = get_record(io)?;
-                    tree::validate(&item.row.path)?;
-                    store.push(item, || {
-                        let tmp = std::env::temp_dir().canonicalize()?;
-                        Root::open(&tmp)?.require_outside(&root)?;
-                        tempfile::tempfile_in(tmp)
-                    })?;
-                }
-                expect(io, b"SEAL")?;
-                store.finish()?;
-                Ok(Plan::Push(Box::new(reader), store, summary))
+                let reader = Box::new(source::Reader::open(request, io)?);
+                push_plan(io, reader, request, cancel, None)
             })?,
         };
         cancel.check()?;
@@ -247,13 +230,102 @@ impl Endpoint {
     ) -> io::Result<CopyOutcome> {
         cancel.check()?;
         if self.direction == Direction::Pull {
-            return super::inspect_copy(destination, recovery, id);
+            return journal::inspect_copy_with_cancel(destination, recovery, id, cancel);
         }
         let mut io = self.journal_request(b"INFO", destination, recovery, id, cancel)?;
         expect(&mut io, b"DONE")?;
         let result = codec::outcome(&mut io)?;
         io.finish()?;
         Ok(result)
+    }
+
+    pub fn inspect_recovery(
+        &self,
+        destination: &Path,
+        recovery: &Path,
+        id: &str,
+        cancel: &Cancellation,
+    ) -> io::Result<RecoveryReport> {
+        cancel.check()?;
+        if self.direction == Direction::Pull {
+            return journal::inspect_recovery_with_cancel(destination, recovery, id, cancel);
+        }
+        let mut io = self.journal_request(b"VIEW", destination, recovery, id, cancel)?;
+        expect(&mut io, b"DONE")?;
+        let outcome = codec::outcome(&mut io)?;
+        let folder = path(&mut io)?;
+        if folder.file_name() != Some(folder.as_os_str()) {
+            return Err(invalid());
+        }
+        let mut report = RecoveryReport {
+            outcome,
+            folder: folder
+                .into_os_string()
+                .into_string()
+                .map_err(|_| invalid())?,
+            archived: flag(&mut io)?,
+            disposable: flag(&mut io)?,
+            journal_bytes: number(&mut io)?,
+            retained_bytes: number(&mut io)?,
+            retained_count: number(&mut io)? as usize,
+            proof: number(&mut io)?,
+            entries: RecoveryEntries::default(),
+        };
+        for _ in 0..report.outcome.planned {
+            cancel.check()?;
+            // Both named roots are on the receiver; never open their paths here.
+            report.entries.push(RecoveryEntry::read(&mut io)?, &[])?;
+        }
+        expect(&mut io, b"SEAL")?;
+        io.finish()?;
+        report.entries.finish()?;
+        Ok(report)
+    }
+
+    pub fn manage_recovery(
+        &self,
+        destination: &Path,
+        recovery: &Path,
+        id: &str,
+        report: RecoveryReport,
+        action: RecoveryAction,
+        cancel: &Cancellation,
+    ) -> io::Result<()> {
+        self.manage_inspected(destination, recovery, id, &report, action, cancel)
+    }
+
+    pub(crate) fn manage_inspected(
+        &self,
+        destination: &Path,
+        recovery: &Path,
+        id: &str,
+        report: &RecoveryReport,
+        action: RecoveryAction,
+        cancel: &Cancellation,
+    ) -> io::Result<()> {
+        cancel.check()?;
+        if self.direction == Direction::Pull {
+            return journal::manage_recovery_with_cancel(
+                destination,
+                recovery,
+                id,
+                report,
+                action,
+                cancel,
+            );
+        }
+        report.entries.validate(report.outcome.planned, cancel)?;
+        cancel.check()?;
+        let command = match action {
+            RecoveryAction::Acknowledge => b"ACKV",
+            RecoveryAction::ArchiveUncertain => b"ARCH",
+            RecoveryAction::DisposeComplete => b"DROP",
+        };
+        let mut io = self.journal_request(command, destination, recovery, id, cancel)?;
+        put_outcome(&mut io, &report.outcome)?;
+        send(&mut io, b"BIND", &report.proof.to_be_bytes())?;
+        expect(&mut io, b"OKAY")?;
+        io.finish()
     }
 
     /// Release the receiver's interlock only for the exact interrupted state
@@ -284,13 +356,188 @@ impl Endpoint {
     ) -> io::Result<()> {
         cancel.check()?;
         if self.direction == Direction::Pull {
-            return super::acknowledge_interrupted_copy(destination, recovery, id, inspected);
+            return journal::act(
+                destination,
+                recovery,
+                id,
+                inspected,
+                None,
+                RecoveryAction::Acknowledge,
+                cancel,
+            );
         }
         let mut io = self.journal_request(b"ACK!", destination, recovery, id, cancel)?;
         put_outcome(&mut io, inspected)?;
         expect(&mut io, b"OKAY")?;
         io.finish()
     }
+}
+
+fn push_plan(
+    io: &mut Connection,
+    mut reader: Box<source::Reader>,
+    request: &Request,
+    cancel: &Cancellation,
+    original: Option<(&store::Store, &Summary)>,
+) -> io::Result<Plan> {
+    if &reader.serve(io, request, cancel, None, None)? != b"PLAN" {
+        return Err(invalid());
+    }
+    let summary = summary(io)?;
+    let count = number(io)?;
+    if summary.streaming
+        && (request.stream_name()?.is_none()
+            || count != 1
+            || original.is_some()
+            || summary.conflicts != 0
+            || summary.deletions != 0
+            || summary.bytes_to_copy != 0
+            || summary.skipped != 0)
+    {
+        return Err(invalid());
+    }
+    let mut expected = if let Some((store, totals)) = original {
+        if count != store.len() as u64
+            || summary.conflicts != 0
+            || summary.skipped_conflicts < totals.conflicts
+        {
+            return Err(invalid());
+        }
+        let mut reduction = plan::Reduction::new(totals);
+        for item in records(store) {
+            cancel.check()?;
+            reduction.observe(&item?);
+        }
+        Some((records(store), reduction))
+    } else {
+        if summary.skipped_conflicts != 0 {
+            return Err(invalid());
+        }
+        None
+    };
+    let mut store = store::Store::new();
+    let root = Root::open(&request.source)?;
+    for _ in 0..count {
+        cancel.check()?;
+        let item = get_record(io)?;
+        tree::validate(&item.row.path)?;
+        if summary.streaming
+            && (item.row.action != Action::Add
+                || item.destination.is_some()
+                || !reader.matches_root(&item))
+        {
+            return Err(invalid());
+        }
+        if let Some((prior, reduction)) = &mut expected {
+            let mut old = prior.next().ok_or_else(invalid)??;
+            reduction.reduce(&mut old)?;
+            // The receiver alone knows which matched directories were
+            // promoted for child timestamp restoration. It may withdraw
+            // such an edit, never add one. All other decisions, versions,
+            // byte counts, and literal paths must match the derived rows.
+            if old.row.action == Action::Metadata
+                && old.row.reason == Reason::Directory
+                && item.row.action == Action::Skip
+            {
+                old.row.action = Action::Skip;
+            }
+            if old != item || old.row.path.as_os_str() != item.row.path.as_os_str() {
+                return Err(invalid());
+            }
+        }
+        store.push(item, || {
+            let tmp = std::env::temp_dir().canonicalize()?;
+            Root::open(&tmp)?.require_outside(&root)?;
+            tempfile::tempfile_in(tmp)
+        })?;
+    }
+    expect(io, b"SEAL")?;
+    if expected.is_some_and(|(_, reduction)| reduction.summary != summary) {
+        return Err(invalid());
+    }
+    store.finish()?;
+    Ok(Plan::Push(reader, store, summary))
+}
+
+#[test]
+fn review_boundary_rejects_changed_push_rows_and_authority() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let mut req = Request::new(root.join("src"), root.join("dst"), Scope::All);
+    req.mode = Mode::Mirror;
+    std::fs::create_dir(&req.source)?;
+    std::fs::create_dir(&req.destination)?;
+    std::fs::write(req.source.join("a"), b"approved")?;
+    std::fs::write(req.source.join("blocked"), b"source")?;
+    std::fs::hard_link(req.source.join("blocked"), req.source.join("withheld"))?;
+    std::fs::create_dir(req.destination.join("blocked"))?;
+    std::fs::write(req.destination.join("extra"), b"old")?;
+    let cancel = Cancellation::default();
+    let reduced = req.compare(&cancel)?.skip_conflicts(&req, 1)?;
+    for case in [
+        "valid",
+        "path",
+        "source",
+        "destination",
+        "action",
+        "inject",
+        "empty",
+        "streaming",
+        "swap",
+        "unprotect",
+        "restore_alias",
+        "truncate",
+    ] {
+        let mut items = reduced.records.page(0, reduced.len())?;
+        let mut data = Vec::new();
+        put_summary(&mut data, reduced.summary());
+        let mut summary = summary(&mut &data[..])?;
+        data.clear();
+        summary.empty_source |= case == "empty";
+        summary.streaming |= case == "streaming";
+        put_summary(&mut data, &summary);
+        match case {
+            "path" => items[0].row.path = "unreviewed".into(),
+            "source" => items[0].source.as_mut().unwrap().ino += 1,
+            "destination" => items[2].destination.as_mut().unwrap().ino += 1,
+            "action" => items[2].row.action = Action::Replace,
+            "inject" => items.push(items[0].clone()),
+            "swap" => items.swap(0, 1),
+            "unprotect" => items[1].row.action = Action::Add,
+            "restore_alias" => {
+                items[3].row.action = Action::Add;
+                items[3].row.reason = Reason::HardLink;
+                items[3].row.bytes_to_copy = 6;
+            }
+            "truncate" => items.truncate(2),
+            _ => {}
+        }
+        data.extend_from_slice(&(items.len() as u64).to_be_bytes());
+        let mut input = Vec::new();
+        send(&mut input, b"PLAN", &data)?;
+        for item in items {
+            store::encode(&mut input, &item)?;
+        }
+        send(&mut input, b"SEAL", &[])?;
+        let mut io = Connection::fixture(std::io::Cursor::new(input));
+        let reader = Box::new(source::Reader::open(&req, &mut io)?);
+        let original = req.compare(&cancel)?;
+        let review = RemoteReview {
+            job: Job {
+                channel: Channel(Arc::new(Mutex::new(Some(io)))),
+                cancel: cancel.clone(),
+                request: req.clone(),
+                transport: Transport::Ssh(1),
+            },
+            plan: Plan::Push(reader, original.records, original.summary),
+        };
+        assert_eq!(
+            review.skip_conflicts(&req, 1).is_ok(),
+            case == "valid",
+            "{case}"
+        );
+    }
+    Ok(())
 }
 
 impl RemoteReview {
@@ -334,6 +581,34 @@ impl RemoteReview {
         records(self.store()).map(|r| r.map(|item| item.row))
     }
 
+    /// Recompare on the pinned channel and return the receiver's reduced review.
+    pub fn skip_conflicts(self, current: &Request, conflicts: usize) -> io::Result<Self> {
+        self.job.current(current)?;
+        if conflicts == 0 || conflicts != self.summary().conflicts {
+            return Err(invalid());
+        }
+        #[cfg(target_os = "macos")]
+        let _policy = scan::inhibit_hydration()?;
+        let plan = match self.plan {
+            Plan::Pull(review) => Plan::Pull(Box::new(review.skip_conflicts(current, conflicts)?)),
+            Plan::Push(reader, store, summary) => self.job.channel.with(|io| {
+                send(io, b"SKIP", &(conflicts as u64).to_be_bytes())?;
+                push_plan(
+                    io,
+                    reader,
+                    current,
+                    &self.job.cancel,
+                    Some((&store, &summary)),
+                )
+            })?,
+        };
+        self.job.cancel.check()?;
+        Ok(Self {
+            job: self.job,
+            plan,
+        })
+    }
+
     pub fn approve_copy(self, current: &Request) -> io::Result<RemoteApproved> {
         self.approve(current, None)
     }
@@ -357,14 +632,15 @@ impl RemoteReview {
                 let approved = approve(*review, current, consent)?;
                 (approved.id().to_owned(), Approval::Pull(Box::new(approved)))
             }
-            Plan::Push(reader, store, _) => {
+            Plan::Push(reader, store, summary) => {
                 let id = self.job.channel.with(|io| {
+                    let mut data = (summary.skipped_conflicts as u64).to_be_bytes().to_vec();
                     if let Some(auth) = consent {
-                        let mut data = vec![auth.quiescent.into(), auth.confirm_empty.into()];
+                        data.extend_from_slice(&[auth.quiescent.into(), auth.confirm_empty.into()]);
                         data.extend_from_slice(&(auth.deletions as u64).to_be_bytes());
                         send(io, b"AUTH", &data)?;
                     } else {
-                        send(io, b"COPY", &[])?;
+                        send(io, b"COPY", &data)?;
                     }
                     expect(io, b"JOB!")?;
                     let bytes = wire::read::<32>(io)?;
@@ -459,7 +735,7 @@ impl RemoteApproved {
                     }
                     Err(invalid())
                 };
-                match &reader.serve(io, current, cancel, Some(&mut authorize))? {
+                match &reader.serve(io, current, cancel, Some(&mut authorize), Some(&self.id))? {
                     b"DONE" => codec::outcome(io),
                     b"NONE" => Err(unpublished_reply(io, &self.id)?),
                     _ => Err(invalid()),
@@ -504,10 +780,8 @@ fn a_clean_stop_requires_the_complete_matching_reply() {
     assert!(e.to_string().contains("job cancelled"));
 }
 
-fn receiver(channel: &Channel, req: &Request, cancel: &Cancellation) -> io::Result<()> {
-    let source = Source::open(channel.clone(), req)?;
-    let review = plan::build_from(req, cancel, source)?;
-    let consent = channel.with(|io| {
+fn present(channel: &Channel, review: &Review) -> io::Result<Option<[u8; 4]>> {
+    channel.with(|io| {
         let mut data = Vec::new();
         put_summary(&mut data, review.summary());
         data.extend_from_slice(&(review.len() as u64).to_be_bytes());
@@ -522,22 +796,38 @@ fn receiver(channel: &Channel, req: &Request, cancel: &Cancellation) -> io::Resu
         }
         io.write_all(&data)?;
         send(io, b"SEAL", &[])?;
-        let Some(command) = review_command(io)? else {
-            return Ok(None);
-        };
+        review_command(io)
+    })
+}
+
+fn receiver(channel: &Channel, req: &Request, cancel: &Cancellation) -> io::Result<()> {
+    let source = Source::open(channel.clone(), req)?;
+    let mut review = plan::build_from(req, cancel, source)?;
+    let mut command = present(channel, &review)?;
+    if command == Some(*b"SKIP") {
+        let conflicts = channel.with(number)? as usize;
+        review = review.skip_conflicts(req, conflicts)?;
+        command = present(channel, &review)?;
+    }
+    let Some(command) = command else {
+        return Ok(());
+    };
+    let consent = channel.with(|io| {
+        if !matches!(&command, b"COPY" | b"AUTH")
+            || number(io)? != review.summary.skipped_conflicts as u64
+        {
+            return Err(invalid());
+        }
         match &command {
-            b"COPY" => Ok(Some(None)),
-            b"AUTH" => Ok(Some(Some(SyncAuthorization {
+            b"COPY" => Ok(None),
+            b"AUTH" => Ok(Some(SyncAuthorization {
                 quiescent: flag(io)?,
                 confirm_empty: flag(io)?,
                 deletions: number(io)? as usize,
-            }))),
+            })),
             _ => Err(invalid()),
         }
     })?;
-    let Some(consent) = consent else {
-        return Ok(());
-    };
     let approved = approve(review, req, consent)?;
     let recovery = channel.with(|io| {
         send(io, b"JOB!", approved.id().as_bytes())?;
@@ -579,6 +869,30 @@ fn send_path(io: &mut Connection, storage: &Path) -> io::Result<()> {
     send(io, b"PATH", &data)
 }
 
+fn send_recovery(io: &mut Connection, report: RecoveryReport) -> io::Result<()> {
+    if report.entries.len() != report.outcome.planned {
+        return Err(invalid());
+    }
+    put_outcome(io, &report.outcome)?;
+    let mut writer = std::io::BufWriter::new(io);
+    put_path(&mut writer, Path::new(&report.folder))?;
+    writer.write_all(&[report.archived.into(), report.disposable.into()])?;
+    for n in [
+        report.journal_bytes,
+        report.retained_bytes,
+        report.retained_count as u64,
+        report.proof,
+    ] {
+        writer.write_all(&n.to_be_bytes())?;
+    }
+    for offset in (0..report.entries.len()).step_by(64) {
+        for row in report.entries.page(offset, 64)? {
+            row.write(&mut writer)?;
+        }
+    }
+    send(&mut writer, b"SEAL", &[])
+}
+
 fn serve(channel: &Channel) -> io::Result<()> {
     let cancel = Cancellation::default();
     let command = channel.with(tag)?;
@@ -595,7 +909,10 @@ fn serve(channel: &Channel) -> io::Result<()> {
     if matches!(&command, b"BROW" | b"LOOK") {
         return channel.with(|io| browse::serve(io, &command, &cancel));
     }
-    if matches!(&command, b"INFO" | b"ACK!") {
+    if matches!(
+        &command,
+        b"INFO" | b"ACK!" | b"VIEW" | b"ACKV" | b"ARCH" | b"DROP"
+    ) {
         return channel.with(|io| {
             let dst = path(io)?;
             let recovery = path(io)?;
@@ -607,9 +924,24 @@ fn serve(channel: &Channel) -> io::Result<()> {
             if &command == b"INFO" {
                 return put_outcome(io, &super::inspect_copy(&dst, &recovery, id)?);
             }
+            if &command == b"VIEW" {
+                return send_recovery(io, super::inspect_recovery(&dst, &recovery, id)?);
+            }
             expect(io, b"DONE")?;
             let inspected = codec::outcome(io)?;
-            super::acknowledge_interrupted_copy(&dst, &recovery, id, &inspected)?;
+            let action = match &command {
+                b"ACK!" | b"ACKV" => RecoveryAction::Acknowledge,
+                b"ARCH" => RecoveryAction::ArchiveUncertain,
+                b"DROP" => RecoveryAction::DisposeComplete,
+                _ => return Err(invalid()),
+            };
+            let proof = if &command == b"ACK!" {
+                None
+            } else {
+                expect(io, b"BIND")?;
+                Some(number(io)?)
+            };
+            journal::act(&dst, &recovery, id, &inspected, proof, action, &cancel)?;
             send(io, b"OKAY", &[])
         });
     }
@@ -624,13 +956,13 @@ fn serve(channel: &Channel) -> io::Result<()> {
         Direction::Push => receiver(channel, &req, &cancel),
         Direction::Pull => channel.with(|io| {
             let mut reader = source::Reader::open(&req, io)?;
-            match &reader.serve(io, &req, &cancel, None)? {
+            match &reader.serve(io, &req, &cancel, None, None)? {
                 b"QUIT" => return Ok(()),
                 b"EXEC" => (),
                 _ => return Err(invalid()),
             }
             send(io, b"OKAY", &[])?;
-            if &reader.serve(io, &req, &cancel, Some(&mut |_, _| Ok(())))? != b"STOP" {
+            if &reader.serve(io, &req, &cancel, Some(&mut |_, _| Ok(())), None)? != b"STOP" {
                 return Err(invalid());
             }
             send(io, b"OKAY", &[])

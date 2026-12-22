@@ -2,6 +2,8 @@
 mod ffi;
 pub mod job;
 pub mod plan;
+#[cfg(feature = "profile-sync")]
+pub mod profile;
 mod receiver;
 pub mod ring;
 pub mod sender;
@@ -9,6 +11,10 @@ mod ssh;
 pub mod sync;
 #[doc(hidden)]
 pub use ssh::{engine_helper, helper};
+
+/// C declarations compiled into this build, for the PairSync packaging check.
+#[doc(hidden)]
+pub const ENGINE_HEADER: &[u8] = include_bytes!("../include/whisk.h");
 
 use plan::{Filters, Placement, Plan};
 use rustix::fs::{renameat_with, RenameFlags, CWD};
@@ -70,6 +76,8 @@ impl Skipped {
     const CHARACTER: &'static str = "character device";
     const BLOCK: &'static str = "block device";
     const OTHER: &'static str = "special file";
+    const CONFLICT: &'static str = "conflict";
+    const CONFLICT_ALIAS: &'static str = "conflict alias";
     // Metadata only. Whisk never opens or creates any of these objects.
     fn from_header(path: &Path, tag: u8) -> Option<Self> {
         let kind = match tag {

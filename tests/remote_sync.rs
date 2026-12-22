@@ -209,10 +209,21 @@ fn interrupted_copy(base: &Path, mut endpoint: Endpoint) -> io::Result<()> {
         .acknowledge_interrupted_copy(&dst, &recovery, &id, &committed)
         .is_err());
 
+    let pending = recovery.join(".whisk-transaction");
+    let receipt = recovery.join(format!(".whisk-complete-{id}"));
+    fs::create_dir(&pending)?;
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o700))?;
+    for log in ["intent", "installed"] {
+        fs::copy(receipt.join(log), pending.join(log))?;
+    }
+    assert!(endpoint.inspect_copy(&dst, &recovery, &id).is_err());
+    assert!(endpoint
+        .inspect_recovery(&dst, &recovery, &id, &Cancellation::default())
+        .is_err());
+    fs::rename(&pending, base.join("duplicate"))?;
     // Recreate the two crash boundaries after publication, either side of
     // flushing the installed record. Both inspections have identical counts.
-    let pending = recovery.join(".whisk-transaction");
-    fs::rename(recovery.join(format!(".whisk-complete-{id}")), &pending)?;
+    fs::rename(receipt, &pending)?;
     // A second client has no saved preferences. The interlock identifies the
     // outstanding journal and must not replace it with the attempted job.
     fs::write(src.join("later"), b"deferred")?;
@@ -253,6 +264,13 @@ fn interrupted_copy(base: &Path, mut endpoint: Endpoint) -> io::Result<()> {
         .acknowledge_interrupted_copy(&dst, &recovery, &id, &altered)
         .is_err());
     assert_eq!(fs::read(&installed)?, log);
+    let saved = base.join("saved-installed");
+    fs::rename(&installed, &saved)?;
+    fs::copy(&saved, &installed)?;
+    assert!(endpoint
+        .acknowledge_interrupted_copy(&dst, &recovery, &id, &live)
+        .is_err());
+    let live = endpoint.inspect_copy(&dst, &recovery, &id)?;
     endpoint.acknowledge_interrupted_copy(&dst, &recovery, &id, &live)?;
     assert!(!pending.try_exists()?);
     assert_eq!(
@@ -407,6 +425,22 @@ fn round_trip(base: &Path, endpoint: Endpoint) -> io::Result<()> {
         fs::metadata(dst.join("sub/other"))?.ino()
     );
     assert!(!dst.join("skip").exists());
+
+    // The aliases are separated by more than one recovery evidence block.
+    // Rewrite identical bytes and restore mtime: only the inode version drifts.
+    let linked = dst.join("hard");
+    let modified = filetime::FileTime::from_last_modification_time(&fs::metadata(&linked)?);
+    fs::write(&linked, b"two names")?;
+    filetime::set_file_mtime(&linked, modified)?;
+    let report = endpoint.inspect_recovery(&dst, &recovery, &id, &token)?;
+    assert!(report.entries.spilled());
+    assert_eq!(report.outcome.uncertain, 2);
+    assert_eq!(report.outcome.published, result.published - 2);
+    assert_eq!(report.outcome.published_bytes, result.published_bytes - 18);
+    let aliases = report.entries.page(0, 2)?;
+    assert_eq!(aliases[0].path, Path::new("hard"));
+    assert_eq!(aliases[1].path, Path::new("sub/other"));
+    assert!(aliases.iter().all(|row| row.state == "Uncertain"));
 
     // A selected tree spans several ordered DATA batches. Include empty,
     // sparse, and dense payloads, and make every metadata record distinct.
@@ -780,6 +814,41 @@ fn round_trip(base: &Path, endpoint: Endpoint) -> io::Result<()> {
     assert_eq!(fs::read(dst.join("protected"))?, b"outside scope");
     assert!(!dst.join("batch/extra").exists());
 
+    // Check full and partial absence batches, including a whole missing
+    // subtree. A late name in the final partial batch must prevent *all*
+    // displacements, even when it is a dangling link.
+    fs::create_dir(dst.join("batch/obsolete"))?;
+    for i in 0..259 {
+        fs::write(dst.join(format!("batch/obsolete/{i:03}")), b"retain")?;
+        fs::write(dst.join(format!("batch/z{i:03}")), b"retain")?;
+    }
+    let consent = SyncAuthorization {
+        deletions: 519,
+        ..consent
+    };
+    let review = endpoint.compare(&req, &token)?;
+    assert_eq!(review.summary().deletions, 519);
+    let approved = review.approve_sync(&req, consent)?;
+    symlink("missing", src.join("batch/z258"))?;
+    assert!(approved.execute(&req, &recovery).is_err());
+    for i in 0..259 {
+        assert_eq!(
+            fs::read(dst.join(format!("batch/obsolete/{i:03}")))?,
+            b"retain"
+        );
+        assert_eq!(fs::read(dst.join(format!("batch/z{i:03}")))?, b"retain");
+    }
+    fs::remove_file(src.join("batch/z258"))?;
+    assert!(endpoint
+        .compare(&req, &token)?
+        .approve_sync(&req, consent)?
+        .execute(&req, &recovery)?
+        .complete());
+    assert!(!dst.join("batch/obsolete").try_exists()?);
+    for i in 0..259 {
+        assert!(!dst.join(format!("batch/z{i:03}")).try_exists()?);
+    }
+
     req.scope = Scope::Selected(vec!["new".into()]);
     req.mode = Mode::Copy;
     fs::write(src.join("new"), b"content")?;
@@ -858,6 +927,241 @@ fn pinned_browse(base: &Path, ep: &Endpoint) -> io::Result<()> {
     Ok(())
 }
 
+fn streaming_tree(base: &Path, ep: Endpoint) -> io::Result<()> {
+    let mut req = Request::new(
+        base.join("in"),
+        base.join("out"),
+        Scope::Selected(vec!["Code".into()]),
+    );
+    req.mode = Mode::Copy;
+    req.stream_copy = true;
+    req.verify_content = true;
+    let private = base.join("private");
+    let tree = req.source.join("Code");
+    let target = req.destination.join("Code");
+    fs::create_dir_all(tree.join("z/deep"))?;
+    fs::create_dir(&req.destination)?;
+    fs::create_dir(&private)?;
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700))?;
+    for i in 0..1100 {
+        fs::write(tree.join(format!("a{i}")), i.to_string())?;
+    }
+    fs::hard_link(tree.join("a1"), tree.join("z/deep/alias"))?;
+    symlink("../../no//target", tree.join("z/deep/link"))?;
+    assert!(Command::new("mkfifo")
+        .arg(tree.join("pipe"))
+        .status()?
+        .success());
+    let token = Cancellation::default();
+    let begin = || {
+        let review = ep.compare(&req, &token)?;
+        assert!(review.summary().streaming);
+        assert_eq!(review.len(), 1);
+        review.approve_copy(&req)
+    };
+    let job = begin()?;
+    let slot = private.join(format!(".whisk-preparing-{}/tree/Code/a0", job.id()));
+    let result = std::thread::scope(|scope| -> io::Result<_> {
+        let worker = scope.spawn(|| job.execute(&req, &private));
+        let start = std::time::Instant::now();
+        while !worker.is_finished() && start.elapsed().as_secs() < 10 {
+            if fs::read(&slot).is_ok_and(|v| v == b"0") {
+                assert!(!target.try_exists()?);
+                fs::create_dir(&target)?;
+                fs::write(target.join("keep"), b"late")?;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        worker.join().unwrap()
+    });
+    let error = result.unwrap_err();
+    assert!(whisk::sync::is_unpublished(&error), "{error}");
+    assert_eq!(fs::read(target.join("keep"))?, b"late");
+    assert_eq!(fs::read_dir(&target)?.count(), 1);
+    assert_eq!(fs::read_dir(&private)?.count(), 0);
+    fs::remove_dir_all(&target)?;
+    // Move a staged directory away during discovery. Restore it once
+    // the first payload from a later subtree has reached private storage.
+    let first = tree.join("A");
+    let moved = base.join("aside");
+    fs::create_dir(&first)?;
+    fs::write(first.join("important"), b"keep")?;
+    for i in 0..256 {
+        fs::write(tree.join(format!("z/later{i}")), b"later")?;
+    }
+    let job = begin()?;
+    let staged = private.join(format!(".whisk-preparing-{}/tree/Code", job.id()));
+    let id = job.id().to_owned();
+    let receipt = std::thread::scope(|scope| -> io::Result<_> {
+        let worker = scope.spawn(|| job.execute(&req, &private));
+        for (path, src, dst) in [("a0", &first, &moved), ("z/later0", &moved, &first)] {
+            let start = std::time::Instant::now();
+            while !staged.join(path).try_exists()? {
+                assert!(
+                    !worker.is_finished() && start.elapsed().as_secs() < 10,
+                    "{path}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            fs::rename(src, dst)?;
+        }
+        worker.join().unwrap()
+    })?;
+    assert!(receipt.complete());
+    assert!(receipt
+        .skipped
+        .iter()
+        .any(|s| s.path == Path::new("Code/A")));
+    assert!(!target.join("A").try_exists()?);
+    assert_eq!(fs::read(target.join("z/later255"))?, b"later");
+    assert_eq!(fs::read(first.join("important"))?, b"keep");
+    let inspected = if ep.direction == Direction::Push {
+        ep.inspect_copy(&req.destination, &private, &id)?
+    } else {
+        whisk::sync::inspect_copy(&req.destination, &private, &id)?
+    };
+    assert_eq!(inspected, receipt);
+    fs::remove_dir_all(&target)?;
+    fs::remove_dir_all(&first)?;
+    for i in 0..256 {
+        fs::remove_file(tree.join(format!("z/later{i}")))?;
+    }
+    fs::write(tree.join("temporary"), b"removed before discovery")?;
+    let job = begin()?;
+    let id = job.id().to_owned();
+    fs::remove_file(tree.join("temporary"))?;
+    let result = job.execute(&req, &private)?;
+    assert!(result.complete());
+    // After a lost response only the original receipt can establish success.
+    let inspected = if ep.direction == Direction::Push {
+        ep.inspect_copy(&req.destination, &private, &id)?
+    } else {
+        whisk::sync::inspect_copy(&req.destination, &private, &id)?
+    };
+    assert_eq!(inspected, result);
+    assert!(!target.join("temporary").try_exists()?);
+    assert_eq!(result.published, 1105);
+    assert_eq!(result.skipped.len(), 1);
+    assert!(!target.join("pipe").try_exists()?);
+    for i in 0..1100 {
+        assert_eq!(
+            fs::read(target.join(format!("a{i}")))?,
+            i.to_string().as_bytes()
+        );
+    }
+    assert_eq!(
+        fs::metadata(target.join("a1"))?.ino(),
+        fs::metadata(target.join("z/deep/alias"))?.ino()
+    );
+    assert_eq!(
+        fs::read_link(target.join("z/deep/link"))?.as_os_str(),
+        "../../no//target"
+    );
+    assert!(!ep.compare(&req, &token)?.summary().streaming);
+
+    // The same single-selection hint must preserve ordinary file and
+    // read-only folder copies. Only an eligible directory starts a walk.
+    fs::write(req.source.join("single"), b"single")?;
+    let readonly = req.source.join("readonly");
+    fs::create_dir(&readonly)?;
+    fs::write(readonly.join("child"), b"child")?;
+    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o500))?;
+    for (name, rows) in [("single", 1), ("readonly", 2)] {
+        req.scope = Scope::Selected(vec![name.into()]);
+        let review = ep.compare(&req, &token)?;
+        assert!(!review.summary().streaming);
+        assert_eq!(review.len(), rows);
+        let outcome = review.approve_copy(&req)?.execute(&req, &private)?;
+        assert!(outcome.complete() && outcome.skipped.is_empty());
+        assert_eq!(outcome.published, rows);
+    }
+    assert_eq!(fs::read(req.destination.join("single"))?, b"single");
+    assert_eq!(fs::read(req.destination.join("readonly/child"))?, b"child");
+    for path in [readonly, req.destination.join("readonly")] {
+        assert_eq!(path.metadata()?.mode() & 0o777, 0o500);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    let gone = req.source.join("vanished");
+    fs::create_dir(&gone)?;
+    req.scope = Scope::Selected(vec!["vanished".into()]);
+    let review = ep.compare(&req, &token)?;
+    assert!(review.summary().streaming);
+    let approved = review.approve_copy(&req)?;
+    fs::remove_dir(gone)?;
+    let result = approved.execute(&req, &private)?;
+    assert!(result.complete());
+    assert_eq!((result.published, result.published_bytes), (0, 0));
+    assert_eq!(result.skipped.len(), 1);
+    assert!(!req.destination.join("vanished").try_exists()?);
+    Ok(())
+}
+
+fn mixed_probe_rounds(base: &Path) -> io::Result<()> {
+    let mut req = Request::new(base.join("left"), base.join("right"), Scope::All);
+    req.quick_mode = false;
+    req.mode = Mode::Update;
+    let mut expected = Vec::new();
+    for root in [&req.source, &req.destination] {
+        fs::create_dir(root)?;
+    }
+    // Keep 32 tail probes active after retiring head mismatches and tiny
+    // matches. Only one file survives both probes to the full reread.
+    for i in 0..64 {
+        let name = format!("probe-{i:02}");
+        let (size, change, reason, reads) = match i {
+            0 => (
+                16_777_216,
+                Some(32_768),
+                Reason::ContentMismatch,
+                16_777_216 + 2 * 16_384,
+            ),
+            1..=31 => (16_777_216, Some(16_777_215), Reason::TailMismatch, 32_768),
+            32..=47 => (2_097_152, Some(0), Reason::HeadMismatch, 16_384),
+            _ => (8, None, Reason::ContentEqual, 8),
+        };
+        for root in [&req.source, &req.destination] {
+            let path = root.join(&name);
+            let file = fs::File::create(&path)?;
+            file.set_len(size)?;
+            if let Some(offset) = change {
+                file.write_all_at(&[if root == &req.source { 1 } else { 2 }], offset)?;
+            }
+            drop(file);
+            filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_700_000_000, 1))?;
+        }
+        let action = if change.is_some() {
+            Action::Replace
+        } else {
+            Action::Skip
+        };
+        expected.push((PathBuf::from(name), action, reason, reads));
+    }
+    let local = req.compare(&Cancellation::default())?;
+    assert_eq!(local.len(), expected.len());
+    assert_eq!(
+        local.summary().bytes_read_per_side,
+        expected.iter().map(|v| v.3).sum::<u64>()
+    );
+    for (row, want) in local.rows().zip(&expected) {
+        let row = row?;
+        assert_eq!(
+            &(row.path, row.action, row.reason, row.bytes_read_per_side),
+            want
+        );
+    }
+    for direction in [Direction::Push, Direction::Pull] {
+        let review = endpoint(direction).compare(&req, &Cancellation::default())?;
+        assert_eq!(review.len(), local.len());
+        assert_eq!(
+            review.summary().bytes_read_per_side,
+            local.summary().bytes_read_per_side
+        );
+        assert_eq!(review.page(0, 64)?, local.page(0, 64)?);
+    }
+    Ok(())
+}
+
 #[test]
 fn helper_both_directions() -> io::Result<()> {
     // Change PATH only in an isolated child. Neither test mode can connect
@@ -865,7 +1169,12 @@ fn helper_both_directions() -> io::Result<()> {
     if std::env::var_os("WHISK_ENGINE_FIXTURE").is_some() {
         let temp = tempfile::tempdir()?;
         let base = temp.path().canonicalize()?;
+        mixed_probe_rounds(&base)?;
         for direction in [Direction::Push, Direction::Pull] {
+            streaming_tree(
+                &base.join(format!("stream-{direction:?}")),
+                endpoint(direction),
+            )?;
             interrupted_copy(
                 &base.join(format!("interrupted-{direction:?}")),
                 endpoint(direction),

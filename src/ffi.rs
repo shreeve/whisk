@@ -4,8 +4,8 @@ mod browse;
 use crate::job::Cancellation;
 use crate::sync::remote::{Direction, Endpoint, RemoteApproved, RemoteReview, Route};
 use crate::sync::{
-    inspect_copy, Action, ApprovedCopy, CopyOutcome, Mode, Request, Review, Row, Scope, Summary,
-    SyncAuthorization,
+    inspect_recovery_with_cancel, Action, ApprovedCopy, CopyOutcome, Mode, RecoveryAction,
+    RecoveryReport, Request, Review, Row, Scope, Summary, SyncAuthorization,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -26,7 +26,20 @@ enum State {
     Spent,
 }
 
-// The UI gets display totals only. The receiver compares the exact opaque
+impl State {
+    // Retire the single-use authority while keeping immutable log pages.
+    fn retire(&mut self) {
+        match self {
+            Self::Inspected(review) => {
+                *self = Self::Reported(std::mem::take(&mut review.report.outcome.skipped));
+            }
+            Self::Reported(_) => {}
+            _ => *self = Self::Spent,
+        }
+    }
+}
+
+// The UI gets display evidence only. The receiver compares the exact opaque
 // evidence with a live reconciliation under its recovery lock.
 struct Inspection {
     peer: Option<Endpoint>,
@@ -34,7 +47,7 @@ struct Inspection {
     destination: PathBuf,
     recovery: PathBuf,
     id: String,
-    outcome: CopyOutcome,
+    report: RecoveryReport,
 }
 
 fn pinned_socket(peer: Option<&Endpoint>) -> io::Result<Option<(u64, u64)>> {
@@ -72,7 +85,45 @@ const ACTIONS: [Action; 8] = [
 
 // Prefix counts over the final, immutable decisions. Only the display uses
 // this index; approval consumes the original plan, including hidden rows.
-struct ActionIndex(Vec<[usize; ACTIONS.len()]>);
+struct ActionIndex {
+    counts: Vec<[usize; ACTIONS.len()]>,
+    paths: Vec<PathHints>,
+}
+
+// Two bytes per row at full pages. Hash collisions only cause extra reads.
+// Never prune a block containing escaped or non-ASCII display text.
+struct PathHints([u64; 64]);
+
+impl PathHints {
+    fn bit(triple: &[u8]) -> (usize, u64) {
+        let key = u32::from_le_bytes([
+            triple[0].to_ascii_lowercase(),
+            triple[1].to_ascii_lowercase(),
+            triple[2].to_ascii_lowercase(),
+            0,
+        ]);
+        let h = key.wrapping_mul(0x9e37_79b1) >> 20;
+        ((h / 64) as usize, 1 << (h % 64))
+    }
+
+    fn add(&mut self, path: &str) {
+        if !path.bytes().all(|b| (32..=126).contains(&b) && b != b'\\') {
+            self.0.fill(u64::MAX);
+            return;
+        }
+        for triple in path.as_bytes().windows(3) {
+            let (slot, mask) = Self::bit(triple);
+            self.0[slot] |= mask;
+        }
+    }
+
+    fn possible(&self, query: &[u8]) -> bool {
+        query.windows(3).all(|triple| {
+            let (slot, mask) = Self::bit(triple);
+            self.0[slot] & mask != 0
+        })
+    }
+}
 
 impl ActionIndex {
     fn page(
@@ -84,7 +135,7 @@ impl ActionIndex {
         cancel: &Cancellation,
     ) -> io::Result<Vec<Row>> {
         let key = action as usize;
-        let total = self.0.last().map_or(0, |counts| counts[key]);
+        let total = self.counts.last().map_or(0, |counts| counts[key]);
         if offset > total || !(1..=1024).contains(&limit) {
             return Err(invalid());
         }
@@ -92,9 +143,9 @@ impl ActionIndex {
         let mut rows = Vec::with_capacity(end - offset);
         while offset < end {
             cancel.check()?;
-            let block = self.0.partition_point(|counts| counts[key] <= offset);
-            let before = self.0[..block].last().map_or(0, |counts| counts[key]);
-            let count = end.min(self.0[block][key]) - offset;
+            let block = self.counts.partition_point(|counts| counts[key] <= offset);
+            let before = self.counts[..block].last().map_or(0, |counts| counts[key]);
+            let count = end.min(self.counts[block][key]) - offset;
             let page = review.page(block * PAGE, PAGE)?;
             let matches = page.into_iter().filter(|r| r.action == action);
             let start = rows.len();
@@ -137,6 +188,29 @@ struct WhiskJob {
     state: Mutex<State>,
 }
 
+impl WhiskJob {
+    // Cancellation can race inspection or paging. Never wait for a blocking
+    // operation here. The holder checks again after releasing the state lock.
+    fn retire_inspection(&self) {
+        if let Ok(mut state) = self.state.try_lock() {
+            if matches!(*state, State::Inspected(_)) {
+                state.retire();
+            }
+        }
+    }
+
+    fn with_state(&self, run: impl FnOnce(&mut State) -> io::Result<Value>) -> io::Result<Value> {
+        let mut state = self.state.lock().map_err(|_| invalid())?;
+        let result = run(&mut state);
+        let inspected = matches!(*state, State::Inspected(_));
+        drop(state);
+        if inspected && self.cancel.check().is_err() {
+            self.retire_inspection();
+        }
+        result
+    }
+}
+
 #[no_mangle]
 extern "C" fn whisk_job_new_v1() -> *mut WhiskJob {
     catch_unwind(|| {
@@ -166,6 +240,7 @@ unsafe extern "C" fn whisk_job_cancel(job: *const WhiskJob) {
     // SAFETY: the caller retains the job throughout this call.
     if let Some(job) = unsafe { job.as_ref() } {
         job.cancel.cancel();
+        job.retire_inspection();
     }
 }
 
@@ -271,7 +346,9 @@ fn request(input: &str) -> io::Result<(Request, Option<Endpoint>)> {
     if !r.source.is_absolute() || !r.destination.is_absolute() {
         return Err(invalid());
     }
+    r.stream_copy = string("mode")? == "copyTree";
     r.mode = match string("mode")? {
+        "copyTree" => Mode::Copy,
         "copy" => Mode::Copy,
         "update" => Mode::Update,
         "mirror" => Mode::Mirror,
@@ -291,68 +368,115 @@ unsafe fn with_job(
     reply(|| {
         // SAFETY: caller retains the opaque handle throughout this call.
         let job = unsafe { job.as_ref() }.ok_or_else(invalid)?;
-        let mut state = job.state.lock().map_err(|_| invalid())?;
-        if let Err(e) = job.cancel.check() {
-            // An unused approval cannot have reached EXEC. Never make this
-            // inference for a consumed handle or an interrupted inspection.
-            return Err(if matches!(*state, State::Approved(_)) {
-                *state = State::Spent;
-                crate::sync::unpublished(e)
-            } else {
-                e
+        job.with_state(|state| {
+            if let Err(e) = job.cancel.check() {
+                // An unused approval cannot have reached EXEC. Never make this
+                // inference for a consumed handle or an interrupted inspection.
+                return Err(if matches!(*state, State::Approved(_)) {
+                    *state = State::Spent;
+                    crate::sync::unpublished(e)
+                } else {
+                    e
+                });
+            }
+            let result = run(state, &job.cancel).map_err(|error| {
+                // Transport reads must not use Interrupted inside read_exact:
+                // std would retry. Classify cancellation at the job boundary.
+                if job.cancel.check().is_ok() || error.kind() == io::ErrorKind::Interrupted {
+                    return error;
+                }
+                let clean = crate::sync::is_unpublished(&error);
+                let stopped = io::Error::new(io::ErrorKind::Interrupted, error);
+                if clean {
+                    crate::sync::unpublished(stopped)
+                } else {
+                    stopped
+                }
             });
-        }
-        let result = run(&mut state, &job.cancel).map_err(|error| {
-            // Transport reads must not use Interrupted inside read_exact:
-            // std would retry. Classify cancellation at the job boundary.
-            if job.cancel.check().is_ok() || error.kind() == io::ErrorKind::Interrupted {
-                return error;
+            if result.is_err() {
+                state.retire();
             }
-            let clean = crate::sync::is_unpublished(&error);
-            let stopped = io::Error::new(io::ErrorKind::Interrupted, error);
-            if clean {
-                crate::sync::unpublished(stopped)
-            } else {
-                stopped
-            }
-        });
-        if result.is_err() {
-            *state = State::Spent;
-        }
-        result
+            result
+        })
     })
 }
 
 #[no_mangle]
 unsafe extern "C" fn whisk_compare(job: *const WhiskJob, input: *const c_char) -> *mut c_char {
+    unsafe { compare(job, input, None) }
+}
+
+#[no_mangle]
+unsafe extern "C" fn whisk_skip_conflicts(
+    job: *const WhiskJob,
+    input: *const c_char,
+    conflicts: usize,
+) -> *mut c_char {
+    unsafe { compare(job, input, Some(conflicts)) }
+}
+
+unsafe fn compare(
+    job: *const WhiskJob,
+    input: *const c_char,
+    conflicts: Option<usize>,
+) -> *mut c_char {
     unsafe {
         with_job(job, |state, cancel| {
-            if !matches!(state, State::New) {
-                return Err(invalid());
-            }
             let (request, endpoint) = request(text(input)?)?;
-            let review = match endpoint {
-                None => Plan::Local(Box::new(request.compare(cancel)?)),
-                Some(endpoint) => {
+            let review = match (std::mem::replace(state, State::Spent), endpoint, conflicts) {
+                (State::New, None, None) => Plan::Local(Box::new(request.compare(cancel)?)),
+                (State::New, Some(endpoint), None) => {
                     let remote = endpoint.compare(&request, cancel)?;
                     Plan::Remote(endpoint, Box::new(remote))
                 }
+                (State::Reviewed(Plan::Local(r), _), None, Some(count)) => {
+                    Plan::Local(Box::new(r.skip_conflicts(&request, count)?))
+                }
+                (State::Reviewed(Plan::Remote(peer, r), _), Some(live), Some(count))
+                    if live == peer =>
+                {
+                    Plan::Remote(peer, Box::new(r.skip_conflicts(&request, count)?))
+                }
+                _ => return Err(invalid()),
             };
             let (s, len) = review.totals();
-            let mut index = ActionIndex(Vec::with_capacity(len.div_ceil(PAGE)));
+            let mut index = ActionIndex {
+                counts: Vec::with_capacity(len.div_ceil(PAGE)),
+                paths: Vec::new(),
+            };
             let mut totals = [0usize; ACTIONS.len()];
+            let mut skipped_conflicts = 0;
             for offset in (0..len).step_by(PAGE) {
                 cancel.check()?;
+                let mut hints = PathHints([0; 64]);
                 for row in review.page(offset, PAGE)? {
-                    row.path
+                    let path = row
+                        .path
                         .to_str()
                         .ok_or_else(|| io::Error::other("non-UTF-8 path in review"))?;
+                    if len > PAGE {
+                        hints.add(path);
+                    }
                     totals[row.action as usize] += 1;
+                    if matches!(
+                        row.reason,
+                        crate::sync::Reason::SkippedConflict | crate::sync::Reason::ConflictAlias
+                    ) {
+                        if row.action != Action::Protect {
+                            return Err(invalid());
+                        }
+                        skipped_conflicts += 1;
+                    }
                 }
-                index.0.push(totals);
+                index.counts.push(totals);
+                if len > PAGE {
+                    index.paths.push(hints);
+                }
             }
             if totals[Action::Delete as usize] != s.deletions
                 || totals[Action::Conflict as usize] != s.conflicts
+                || skipped_conflicts != s.skipped_conflicts
+                || skipped_conflicts > s.skipped
             {
                 return Err(invalid());
             }
@@ -364,8 +488,9 @@ unsafe extern "C" fn whisk_compare(job: *const WhiskJob, input: *const c_char) -
             let result = json!({
                 "rows": len, "counts": counts, "bytes": s.bytes_to_copy,
                 "deletions": s.deletions, "conflicts": s.conflicts, "skipped": s.skipped,
+                "skippedConflicts": skipped_conflicts,
                 "quickMatches": s.quick_matches, "quickAvailable": s.quick_mode_available,
-                "emptySource": s.empty_source
+                "emptySource": s.empty_source, "streaming": s.streaming
             });
             *state = State::Reviewed(review, index);
             Ok(result)
@@ -422,12 +547,70 @@ unsafe extern "C" fn whisk_action_page(
 }
 
 #[no_mangle]
+unsafe extern "C" fn whisk_search_page(
+    job: *const WhiskJob,
+    action: *const c_char,
+    term: *const c_char,
+    offset: usize,
+) -> *mut c_char {
+    unsafe {
+        with_job(job, |state, cancel| {
+            let State::Reviewed(review, index) = state else {
+                return Err(invalid());
+            };
+            let label = text(action)?;
+            let query = text(term)?.as_bytes();
+            if query.len() < 3 || !query.iter().all(|b| (32..=126).contains(b)) {
+                return Err(invalid());
+            }
+            let action = if label.is_empty() {
+                None
+            } else {
+                Some(
+                    ACTIONS
+                        .into_iter()
+                        .find(|a| format!("{a:?}") == label)
+                        .ok_or_else(invalid)?,
+                )
+            };
+            let len = review.totals().1;
+            let end = |block: usize| {
+                action.map_or_else(
+                    || ((block + 1) * PAGE).min(len),
+                    |a| index.counts[block][a as usize],
+                )
+            };
+            let mut start = offset;
+            if !index.paths.is_empty() {
+                let first = action.map_or_else(
+                    || offset / PAGE,
+                    |a| index.counts.partition_point(|c| c[a as usize] <= offset),
+                );
+                for (block, hints) in index.paths.iter().enumerate().skip(first) {
+                    cancel.check()?;
+                    if end(block) > start && hints.possible(&query[..query.len().min(64)]) {
+                        break;
+                    }
+                    start = end(block);
+                }
+            }
+            let rows = match action {
+                Some(a) => index.page(review, a, start, PAGE, cancel)?,
+                None => review.page(start, PAGE)?,
+            };
+            Ok(json!({"offset":start, "rows":display_rows(rows)}))
+        })
+    }
+}
+
+#[no_mangle]
 unsafe extern "C" fn whisk_approve(
     job: *const WhiskJob,
     input: *const c_char,
     quiescent: u8,
     deletions: usize,
     confirm_empty: u8,
+    skipped_conflicts: usize,
 ) -> *mut c_char {
     unsafe {
         with_job(job, |state, _| {
@@ -440,6 +623,7 @@ unsafe extern "C" fn whisk_approve(
                 || confirm_empty > 1
                 || deletions != summary.deletions
                 || summary.conflicts != 0
+                || summary.skipped_conflicts != skipped_conflicts
             {
                 return Err(invalid());
             }
@@ -473,10 +657,19 @@ unsafe extern "C" fn whisk_approve(
     }
 }
 
+// Recovery paths stay raw in Rust and on SSH. Reserve the byte display
+// prefix in JSON so a literal filename cannot imitate an invalid UTF-8 name.
+fn recovery_path(path: &Path) -> String {
+    match path.to_str() {
+        Some(name) if !name.starts_with("bytes: [") => name.to_owned(),
+        _ => format!("bytes: {:02x?}", path.as_os_str().as_encoded_bytes()),
+    }
+}
+
 fn skipped_rows(rows: &[crate::Skipped]) -> Value {
     Value::Array(
         rows.iter()
-            .map(|s| json!({"path": s.path, "kind": s.kind}))
+            .map(|s| json!({"path": recovery_path(&s.path), "kind": s.kind}))
             .collect(),
     )
 }
@@ -487,25 +680,39 @@ unsafe extern "C" fn whisk_skipped_page(
     offset: usize,
     limit: usize,
 ) -> *mut c_char {
-    unsafe {
-        with_job(job, |state, _| {
-            let rows = match state {
+    // This bounded read uses only immutable in-memory history. Dismissing
+    // a review cancels its authority, never the log's copy of the result.
+    reply(|| {
+        // SAFETY: the caller retains this handle until the page is returned.
+        let job = unsafe { job.as_ref() }.ok_or_else(invalid)?;
+        job.with_state(|state| {
+            let rows = match &*state {
                 State::Reported(rows) => rows,
-                State::Inspected(review) => &review.outcome.skipped,
+                State::Inspected(review) => &review.report.outcome.skipped,
                 _ => return Err(invalid()),
             };
-            if !(1..=256).contains(&limit) || offset > rows.len() {
+            if !(1..=PAGE).contains(&limit) || offset > rows.len() {
                 return Err(invalid());
             }
             Ok(skipped_rows(&rows[offset..rows.len().min(offset + limit)]))
         })
-    }
+    })
 }
 
 fn receipt(outcome: &CopyOutcome) -> Value {
     // Bound display work before allocating JSON. Keep the full outcome for
     // locked reconciliation, including skipped paths outside this window.
     let count = outcome.skipped.len();
+    let conflicts = outcome
+        .skipped
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.kind,
+                crate::Skipped::CONFLICT | crate::Skipped::CONFLICT_ALIAS
+            )
+        })
+        .count();
     let changed = outcome
         .skipped
         .iter()
@@ -516,7 +723,7 @@ fn receipt(outcome: &CopyOutcome) -> Value {
         "published": outcome.published, "publishedBytes": outcome.published_bytes,
         "staged": outcome.staged, "uncertain": outcome.uncertain,
         "complete": outcome.complete(), "pending": outcome.pending, "skipped": skipped,
-        "skippedCount": count, "sourceChanged": changed
+        "skippedCount": count, "skippedConflicts": conflicts, "sourceChanged": changed
     })
 }
 
@@ -596,6 +803,28 @@ unsafe extern "C" fn whisk_inspect(
     recovery: *const c_char,
     id: *const c_char,
 ) -> *mut c_char {
+    unsafe { inspect(job, remote, destination, recovery, id, true) }
+}
+
+#[no_mangle]
+unsafe extern "C" fn whisk_check_receipt(
+    job: *const WhiskJob,
+    remote: *const c_char,
+    destination: *const c_char,
+    recovery: *const c_char,
+    id: *const c_char,
+) -> *mut c_char {
+    unsafe { inspect(job, remote, destination, recovery, id, false) }
+}
+
+unsafe fn inspect(
+    job: *const WhiskJob,
+    remote: *const c_char,
+    destination: *const c_char,
+    recovery: *const c_char,
+    id: *const c_char,
+    details: bool,
+) -> *mut c_char {
     unsafe {
         with_job(job, |state, cancel| {
             if !matches!(state, State::New) {
@@ -617,28 +846,81 @@ unsafe extern "C" fn whisk_inspect(
                 return Err(invalid());
             }
             let socket = pinned_socket(peer.as_ref())?;
-            let outcome = match &peer {
-                Some(p) => p.inspect_copy_with_cancel(destination, recovery, id, cancel)?,
-                None => inspect_copy(destination, recovery, id)?,
+            if !details {
+                let outcome = match &peer {
+                    Some(p) => p.inspect_copy_with_cancel(destination, recovery, id, cancel)?,
+                    None => {
+                        crate::sync::inspect_copy_with_cancel(destination, recovery, id, cancel)?
+                    }
+                };
+                cancel.check()?;
+                if socket != pinned_socket(peer.as_ref())? {
+                    return Err(invalid());
+                }
+                let result = receipt(&outcome);
+                *state = State::Reported(outcome.skipped);
+                return Ok(result);
+            }
+            let report = match &peer {
+                Some(p) => p.inspect_recovery(destination, recovery, id, cancel)?,
+                None => inspect_recovery_with_cancel(destination, recovery, id, cancel)?,
             };
             cancel.check()?;
             if socket != pinned_socket(peer.as_ref())? {
                 return Err(invalid());
             }
-            let result = receipt(&outcome);
-            *state = if outcome.pending && outcome.uncertain == 0 {
-                State::Inspected(Box::new(Inspection {
-                    peer,
-                    socket,
-                    destination: destination.to_owned(),
-                    recovery: recovery.to_owned(),
-                    id: id.to_owned(),
-                    outcome,
-                }))
-            } else {
-                State::Reported(outcome.skipped)
-            };
+            let result = receipt(&report.outcome);
+            *state = State::Inspected(Box::new(Inspection {
+                peer,
+                socket,
+                destination: destination.to_owned(),
+                recovery: recovery.to_owned(),
+                id: id.to_owned(),
+                report,
+            }));
             Ok(result)
+        })
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn whisk_recovery_info(job: *const WhiskJob) -> *mut c_char {
+    unsafe {
+        with_job(job, |state, _| {
+            let State::Inspected(review) = state else {
+                return Err(invalid());
+            };
+            let report = &review.report;
+            Ok(json!({
+                "path": review.recovery.join(&report.folder),
+                "archived": report.archived, "disposable": report.disposable,
+                "archive": report.outcome.pending.then(|| review.recovery.join(format!(".whisk-interrupted-{}", review.id))),
+                "journalBytes": report.journal_bytes,
+                "retainedBytes": report.retained_bytes,
+                "retainedCount": report.retained_count,
+                "entries": report.entries.len(),
+            }))
+        })
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn whisk_recovery_page(
+    job: *const WhiskJob,
+    offset: usize,
+    limit: usize,
+) -> *mut c_char {
+    unsafe {
+        with_job(job, |state, _| {
+            let State::Inspected(review) = state else {
+                return Err(invalid());
+            };
+            let rows = review.report.entries.page(offset, limit)?;
+            Ok(Value::Array(rows.iter().map(|r| json!({
+                "path": recovery_path(&r.path), "action": r.action, "state": r.state,
+                "expected": r.expected, "observed": r.observed, "private": r.private,
+                "installed": r.installed, "live": r.live, "slot": r.slot.as_deref().map(recovery_path), "retained": r.retained
+            })).collect()))
         })
     }
 }
@@ -649,9 +931,36 @@ unsafe extern "C" fn whisk_acknowledge_interrupted_copy(
     id: *const c_char,
     confirmed: u8,
 ) -> *mut c_char {
+    unsafe { manage(job, id, confirmed, RecoveryAction::Acknowledge) }
+}
+
+#[no_mangle]
+unsafe extern "C" fn whisk_archive_uncertain_copy(
+    job: *const WhiskJob,
+    id: *const c_char,
+    confirmed: u8,
+) -> *mut c_char {
+    unsafe { manage(job, id, confirmed, RecoveryAction::ArchiveUncertain) }
+}
+
+#[no_mangle]
+unsafe extern "C" fn whisk_dispose_completed_copy(
+    job: *const WhiskJob,
+    id: *const c_char,
+    confirmed: u8,
+) -> *mut c_char {
+    unsafe { manage(job, id, confirmed, RecoveryAction::DisposeComplete) }
+}
+
+unsafe fn manage(
+    job: *const WhiskJob,
+    id: *const c_char,
+    confirmed: u8,
+    action: RecoveryAction,
+) -> *mut c_char {
     unsafe {
         with_job(job, |state, cancel| {
-            let State::Inspected(review) = std::mem::replace(state, State::Spent) else {
+            let State::Inspected(review) = state else {
                 return Err(invalid());
             };
             let Inspection {
@@ -660,28 +969,31 @@ unsafe extern "C" fn whisk_acknowledge_interrupted_copy(
                 destination,
                 recovery,
                 id: expected,
-                outcome,
-            } = *review;
-            if confirmed != 1 || text(id)? != expected || pinned_socket(peer.as_ref())? != socket {
+                report,
+            } = review.as_ref();
+            if confirmed != 1 || text(id)? != expected || pinned_socket(peer.as_ref())? != *socket {
                 return Err(invalid());
             }
             cancel.check()?;
             match peer {
-                Some(p) => p.acknowledge_interrupted_copy_with_cancel(
-                    &destination,
-                    &recovery,
-                    &expected,
-                    &outcome,
+                Some(p) => {
+                    p.manage_inspected(destination, recovery, expected, report, action, cancel)
+                }
+                None => crate::sync::manage_recovery_with_cancel(
+                    destination,
+                    recovery,
+                    expected,
+                    report,
+                    action,
                     cancel,
-                )?,
-                None => crate::sync::acknowledge_interrupted_copy(
-                    &destination,
-                    &recovery,
-                    &expected,
-                    &outcome,
-                )?,
-            }
-            Ok(json!({"acknowledged": true}))
+                ),
+            }?;
+            state.retire();
+            Ok(match action {
+                RecoveryAction::Acknowledge => json!({"acknowledged": true}),
+                RecoveryAction::ArchiveUncertain => json!({"archived": true}),
+                RecoveryAction::DisposeComplete => json!({"disposed": true}),
+            })
         })
     }
 }
@@ -727,6 +1039,64 @@ mod tests {
             request,
             CString::new(private.to_str().unwrap()).unwrap(),
         )
+    }
+
+    #[test]
+    fn skip_conflicts_copy_requires_fresh_consent_for_every_omission() {
+        let (temp, mut value, recovery) = fixture();
+        value["scope"] = json!("all");
+        let input = CString::new(value.to_string()).unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("in/occupied")).unwrap();
+        fs::write(root.join("in/occupied/hidden"), b"protected").unwrap();
+        fs::hard_link(root.join("in/occupied/hidden"), root.join("in/alias")).unwrap();
+        fs::write(root.join("out/occupied"), b"keep").unwrap();
+        for confirmed in [0, 1, 2] {
+            let job = Job(whisk_job_new_v1());
+            unsafe {
+                let original = read(whisk_compare(job.0, input.as_ptr()));
+                assert_eq!(original["conflicts"], 1);
+                let reduced = read(whisk_skip_conflicts(job.0, input.as_ptr(), 1));
+                assert_eq!(reduced["counts"], json!({"Add": 1, "Protect": 2}));
+                assert_eq!(reduced["skippedConflicts"], 2);
+                assert_eq!(reduced["bytes"], 4);
+                let action = CString::new("Protect").unwrap();
+                let page = read(whisk_action_page(job.0, action.as_ptr(), 0, 2));
+                assert_eq!(page[0]["reason"], "ConflictAlias");
+                assert_eq!(page[1]["reason"], "SkippedConflict");
+                let approval = read(whisk_approve(job.0, input.as_ptr(), 0, 0, 0, confirmed));
+                if confirmed != 2 {
+                    assert!(approval["error"].is_string());
+                    assert!(!root.join("out/one\n☂").exists());
+                    continue;
+                }
+                assert!(approval["id"].is_string());
+                let receipt = read(whisk_execute(job.0, input.as_ptr(), recovery.as_ptr()));
+                assert_eq!(receipt["complete"], true);
+                assert_eq!(receipt["skippedConflicts"], 2);
+                assert_eq!(receipt["sourceChanged"], false);
+                assert_eq!(receipt["skipped"][0]["kind"], "conflict alias");
+                assert_eq!(receipt["skipped"][1]["kind"], "conflict");
+            }
+        }
+        assert_eq!(fs::read(root.join("out/one\n☂")).unwrap(), b"test");
+        assert_eq!(fs::read(root.join("out/occupied")).unwrap(), b"keep");
+        assert!(!root.join("out/alias").exists());
+    }
+
+    #[test]
+    fn recovery_receipt_preserves_binary_names_without_display_collisions() {
+        use std::os::unix::ffi::OsStrExt;
+        let skipped = |path| crate::Skipped {
+            path,
+            kind: "missing source",
+        };
+        let rows = skipped_rows(&[
+            skipped(std::ffi::OsStr::from_bytes(b"a\xff").into()),
+            skipped("bytes: [61, ff]".into()),
+        ]);
+        assert_eq!(rows[0]["path"], "bytes: [61, ff]");
+        assert_ne!(rows[0]["path"], rows[1]["path"]);
     }
 
     #[test]
@@ -806,7 +1176,42 @@ mod tests {
                 assert_eq!(page(label, expected.len(), 1), json!([]));
             }
             assert_eq!(page("Delete", 1, 2)[1]["path"], "f0256");
-            assert!(read(whisk_approve(job.0, input.as_ptr(), 1, 5, 0))["id"].is_string());
+            for label in ["", "Delete", "Add"] {
+                let action = CString::new(label).unwrap();
+                let selected: Vec<_> = rows
+                    .iter()
+                    .filter(|r| label.is_empty() || r["action"] == label)
+                    .collect();
+                for query in ["F0256", "f129", "f01", "missing", "F00"] {
+                    let term = CString::new(query).unwrap();
+                    for offset in [0, 1, 255, 256, 1000]
+                        .into_iter()
+                        .filter(|&n| n < selected.len())
+                    {
+                        let reply = read(whisk_search_page(
+                            job.0,
+                            action.as_ptr(),
+                            term.as_ptr(),
+                            offset,
+                        ));
+                        let start = reply["offset"].as_u64().unwrap() as usize;
+                        assert!((offset..=selected.len()).contains(&start));
+                        assert!(!selected[offset..start].iter().any(|r| r["path"]
+                            .as_str()
+                            .unwrap()
+                            .to_ascii_lowercase()
+                            .contains(&query.to_ascii_lowercase())));
+                        assert_eq!(
+                            reply["rows"],
+                            json!(&selected[start..(start + PAGE).min(selected.len())])
+                        );
+                        if label.is_empty() && query == "missing" && offset == 256 {
+                            assert!(start >= 1024);
+                        }
+                    }
+                }
+            }
+            assert!(read(whisk_approve(job.0, input.as_ptr(), 1, 5, 0, 0))["id"].is_string());
             assert!(page("Add", 0, 1)["error"].is_string());
             // Each invalid request consumes its handle.
             for (name, offset, limit) in [
@@ -835,7 +1240,7 @@ mod tests {
             assert_eq!(read(whisk_compare(job.0, input.as_ptr()))["bytes"], 4);
             assert_eq!(read(whisk_page(job.0, 0, 1))[0]["path"], "one\n☂");
             assert_eq!(read(whisk_page(job.0, 1, 1)), json!([]));
-            let approval = read(whisk_approve(job.0, input.as_ptr(), 0, 0, 0));
+            let approval = read(whisk_approve(job.0, input.as_ptr(), 0, 0, 0, 0));
             let id = CString::new(approval["id"].as_str().unwrap()).unwrap();
             let receipt = read(whisk_execute(job.0, input.as_ptr(), recovery.as_ptr()));
             assert_eq!(
@@ -858,6 +1263,11 @@ mod tests {
                 )),
                 receipt
             );
+            assert_eq!(
+                read(whisk_recovery_page(check.0, 0, 256))[0]["path"],
+                "one\n☂"
+            );
+            assert_eq!(read(whisk_recovery_page(check.0, 1, 1)), json!([]));
             assert!(
                 read(whisk_acknowledge_interrupted_copy(check.0, id.as_ptr(), 1))["error"]
                     .is_string()
@@ -866,6 +1276,126 @@ mod tests {
                 read(whisk_execute(job.0, input.as_ptr(), recovery.as_ptr()))["error"].is_string()
             );
         }
+    }
+
+    #[test]
+    fn cancelled_inspection_releases_spilled_evidence_and_keeps_history() {
+        let (_temp, mut value, recovery) = fixture();
+        value["scope"] = json!("all");
+        let (req, _) = request(&value.to_string()).unwrap();
+        for i in 0..65 {
+            fs::write(req.source.join(format!("f{i}")), b"x").unwrap();
+        }
+        for i in 0..257 {
+            std::os::unix::net::UnixListener::bind(req.source.join(format!("s{i:03}"))).unwrap();
+        }
+        let copy = req
+            .compare(&Cancellation::default())
+            .unwrap()
+            .approve_copy(&req)
+            .unwrap();
+        let id = CString::new(copy.id()).unwrap();
+        let dest = CString::new(req.destination.to_str().unwrap()).unwrap();
+        assert!(copy
+            .execute(&req, Path::new(recovery.to_str().unwrap()))
+            .unwrap()
+            .complete());
+        for during_call in [false, true] {
+            let job = Job(whisk_job_new_v1());
+            unsafe {
+                let receipt = read(whisk_inspect(
+                    job.0,
+                    ptr::null(),
+                    dest.as_ptr(),
+                    recovery.as_ptr(),
+                    id.as_ptr(),
+                ));
+                assert_eq!(receipt["skippedCount"], 257);
+                let state = &(*job.0).state;
+                assert!(
+                    matches!(&*state.lock().unwrap(), State::Inspected(i) if i.report.entries.spilled())
+                );
+                if during_call {
+                    read(with_job(job.0, |_, _| {
+                        whisk_job_cancel(job.0);
+                        Ok(Value::Null)
+                    }));
+                } else {
+                    whisk_job_cancel(job.0);
+                }
+                assert!(
+                    matches!(&*state.lock().unwrap(), State::Reported(rows) if rows.len() == 257)
+                );
+                assert_eq!(read(whisk_skipped_page(job.0, 256, 1))[0]["path"], "s256");
+                assert!(read(whisk_recovery_info(job.0))["error"].is_string());
+            }
+        }
+    }
+
+    #[test]
+    fn lost_reply_receipt_needs_no_recovery_scratch_or_management_authority() {
+        const CHILD: &str = "WHISK_TEST_RECEIPT_ID";
+        if let Ok(id) = std::env::var(CHILD) {
+            let root = std::env::temp_dir();
+            let dest = CString::new(root.to_str().unwrap()).unwrap();
+            let private = CString::new(root.with_file_name("private").to_str().unwrap()).unwrap();
+            let id = CString::new(id).unwrap();
+            let check = |job: &Job| unsafe {
+                read(whisk_inspect(
+                    job.0,
+                    ptr::null(),
+                    dest.as_ptr(),
+                    private.as_ptr(),
+                    id.as_ptr(),
+                ))
+            };
+            // The destination itself is forbidden as an evidence spill directory.
+            assert!(check(&Job(whisk_job_new_v1()))["error"].is_string());
+            let job = Job(whisk_job_new_v1());
+            let result = unsafe {
+                read(whisk_check_receipt(
+                    job.0,
+                    ptr::null(),
+                    dest.as_ptr(),
+                    private.as_ptr(),
+                    id.as_ptr(),
+                ))
+            };
+            assert_eq!(result["complete"], true, "{result}");
+            assert_eq!(result["published"], 65);
+            unsafe {
+                assert_eq!(read(whisk_skipped_page(job.0, 0, 1)), json!([]));
+                assert!(
+                    read(whisk_dispose_completed_copy(job.0, id.as_ptr(), 1))["error"].is_string()
+                );
+            }
+            return;
+        }
+        let (_temp, mut value, private) = fixture();
+        value["scope"] = json!("all");
+        let (req, _) = request(&value.to_string()).unwrap();
+        for i in 0..64 {
+            fs::write(req.source.join(i.to_string()), b"x").unwrap();
+        }
+        let job = req
+            .compare(&Cancellation::default())
+            .unwrap()
+            .approve_copy(&req)
+            .unwrap();
+        let id = job.id().to_owned();
+        let recovery = Path::new(private.to_str().unwrap());
+        job.execute(&req, recovery).unwrap();
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "ffi::tests::lost_reply_receipt_needs_no_recovery_scratch_or_management_authority"
+            ])
+            .env(CHILD, &id)
+            .env("TMPDIR", &req.destination)
+            .status()
+            .unwrap()
+            .success());
+        assert!(recovery.join(format!(".whisk-complete-{id}")).is_dir());
     }
 
     #[test]
@@ -987,7 +1517,7 @@ mod tests {
         unsafe {
             let job = Job(whisk_job_new_v1());
             assert_eq!(read(whisk_compare(job.0, input.as_ptr()))["rows"], 1);
-            let approval = read(whisk_approve(job.0, input.as_ptr(), 0, 0, 0));
+            let approval = read(whisk_approve(job.0, input.as_ptr(), 0, 0, 0, 0));
             let id = CString::new(approval["id"].as_str().unwrap()).unwrap();
             whisk_job_cancel(job.0);
             let result = read(whisk_execute(job.0, input.as_ptr(), recovery.as_ptr()));
@@ -1030,12 +1560,11 @@ mod tests {
                 assert_eq!(read(whisk_compare(job.0, input.as_ptr()))["rows"], 1);
                 let response = match failure {
                     1 => read(whisk_page(job.0, 0, 1025)),
-                    2 => read(whisk_approve(job.0, stale.as_ptr(), 0, 0, 0)),
-                    3 => read(whisk_approve(job.0, ptr::null(), 0, 0, 0)),
+                    2 => read(whisk_approve(job.0, stale.as_ptr(), 0, 0, 0, 0)),
+                    3 => read(whisk_approve(job.0, ptr::null(), 0, 0, 0, 0)),
                     _ => {
-                        assert!(
-                            read(whisk_approve(job.0, input.as_ptr(), 0, 0, 0))["id"].is_string()
-                        );
+                        assert!(read(whisk_approve(job.0, input.as_ptr(), 0, 0, 0, 0))["id"]
+                            .is_string());
                         if failure == 4 {
                             whisk_job_cancel(job.0);
                         }
@@ -1065,7 +1594,7 @@ mod tests {
                 let summary = read(whisk_compare(job.0, input.as_ptr()));
                 assert_eq!(summary["emptySource"], true);
                 assert_eq!(summary["deletions"], 1);
-                let approval = read(whisk_approve(job.0, input.as_ptr(), quiet, count, empty));
+                let approval = read(whisk_approve(job.0, input.as_ptr(), quiet, count, empty, 0));
                 assert_eq!(fs::read(temp.path().join("out/file")).unwrap(), b"test");
                 if (quiet, count, empty) == (1, 1, 1) {
                     assert!(approval["id"].is_string());

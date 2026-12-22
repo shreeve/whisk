@@ -97,6 +97,7 @@ impl Siblings {
             self.store.push(
                 Record {
                     row,
+                    digest: None,
                     source: Some(stamp),
                     destination: None,
                 },

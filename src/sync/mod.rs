@@ -29,14 +29,81 @@ mod stage;
 mod store;
 mod tree;
 mod verify;
+mod walk;
 
 pub use apply::{ApprovedCopy, CopyTotals, SyncAuthorization};
-pub use journal::{acknowledge_interrupted_copy, inspect_copy, CopyOutcome};
+pub use journal::{
+    acknowledge_interrupted_copy, inspect_copy, inspect_recovery, manage_recovery, CopyOutcome,
+    RecoveryAction, RecoveryEntries, RecoveryEntry, RecoveryReport,
+};
+pub(crate) use journal::{
+    inspect_copy_with_cancel, inspect_recovery_with_cancel, manage_recovery_with_cancel,
+};
 
 use crate::job::Cancellation;
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
+
+// A worker can fail while another panics. Join every started thread, even
+// on a spawn error, so scope teardown cannot replace the first error.
+struct Workers<'scope> {
+    handles: Vec<std::thread::ScopedJoinHandle<'scope, io::Result<()>>>,
+    panic_message: &'static str,
+}
+
+impl<'scope> Workers<'scope> {
+    fn new(panic_message: &'static str) -> Self {
+        Self {
+            handles: Vec::with_capacity(4),
+            panic_message,
+        }
+    }
+
+    fn push(
+        &mut self,
+        worker: io::Result<std::thread::ScopedJoinHandle<'scope, io::Result<()>>>,
+    ) -> io::Result<()> {
+        match worker {
+            Ok(handle) => self.handles.push(handle),
+            Err(error) => return self.join().and(Err(error)),
+        }
+        Ok(())
+    }
+
+    fn join(&mut self) -> io::Result<()> {
+        let mut status = Ok(());
+        for handle in self.handles.drain(..) {
+            let result = handle
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other(self.panic_message)));
+            status = status.and(result);
+        }
+        status
+    }
+}
+
+#[test]
+fn worker_errors_join_every_started_thread() -> io::Result<()> {
+    std::thread::scope(|scope| {
+        let mut workers = Workers::new("verification worker panicked");
+        workers.push(Ok(scope.spawn(|| panic!("failed reread"))))?;
+        let caller: io::Result<()> = Err(io::ErrorKind::Interrupted.into());
+        let error = caller.and(workers.join()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+
+        workers.push(Ok(scope.spawn(|| panic!("failed reread"))))?;
+        let error = workers
+            .push(Err(io::ErrorKind::WouldBlock.into()))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "verification worker panicked");
+        let error = workers
+            .push(Err(io::ErrorKind::WouldBlock.into()))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        Ok(())
+    })
+}
 
 // Only the receiver can attest that execution stopped before publication
 // and left no private job behind. Neither errno nor a missing receipt proves it.
@@ -55,7 +122,8 @@ pub(crate) fn unpublished(error: io::Error) -> io::Error {
     io::Error::new(error.kind(), Unpublished(error))
 }
 
-pub(crate) fn is_unpublished(error: &io::Error) -> bool {
+/// True only when the receiver confirms no publication and no private job.
+pub fn is_unpublished(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<Unpublished>())
 }
 
@@ -83,6 +151,9 @@ pub struct Request {
     pub destination: PathBuf,
     pub scope: Scope,
     pub mode: Mode,
+    /// For an explicitly selected, absent writable folder, approve the root
+    /// and discover its contents during private staging. Copy only.
+    pub stream_copy: bool,
     /// Size and precise mtime can miss edits with restored timestamps.
     pub quick_mode: bool,
     /// Compare staged bytes to the source, then check the published content.
@@ -94,12 +165,28 @@ pub struct Request {
 }
 
 impl Request {
+    fn stream_name(&self) -> io::Result<Option<&std::ffi::OsStr>> {
+        if !self.stream_copy {
+            return Ok(None);
+        }
+        if let Scope::Selected(names) = &self.scope {
+            if self.mode == Mode::Copy && names.len() == 1 && self.excluded.is_empty() {
+                scan::check_name(&names[0])?;
+                return Ok(Some(&names[0]));
+            }
+        }
+        Err(io::Error::other(
+            "streaming requires one selected Copy root",
+        ))
+    }
+
     pub fn new(source: impl Into<PathBuf>, destination: impl Into<PathBuf>, scope: Scope) -> Self {
         Self {
             source: source.into(),
             destination: destination.into(),
             scope,
             mode: Mode::Update,
+            stream_copy: false,
             quick_mode: true,
             verify_content: false,
             excluded: Vec::new(),
@@ -114,7 +201,7 @@ impl Request {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Action {
     Add,
     Replace,
@@ -124,6 +211,16 @@ pub enum Action {
     Delete,
     Protect,
     Conflict,
+}
+
+impl Action {
+    // Only an in-scope source entry can establish a nonempty Mirror.
+    fn source_witness(self) -> bool {
+        matches!(
+            self,
+            Self::Add | Self::Replace | Self::Metadata | Self::Skip
+        )
+    }
 }
 
 /// Evidence behind the data decision. A data match can still require Metadata.
@@ -148,6 +245,8 @@ pub enum Reason {
     TailMismatch,
     ContentMismatch,
     ContentEqual,
+    SkippedConflict,
+    ConflictAlias,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -164,22 +263,28 @@ pub struct Row {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Record {
     row: Row,
+    // Private streaming stage only. Never accept a digest from a review.
+    digest: Option<u128>,
     source: Option<scan::Stamp>,
     destination: Option<scan::Stamp>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Eq, PartialEq)]
 pub struct Summary {
+    /// Counts cover only the approved root until staging completes.
+    pub streaming: bool,
     pub bytes_to_copy: u64,
     pub bytes_read_per_side: u64,
     pub deletions: usize,
     pub conflicts: usize,
     pub quick_matches: usize,
-    /// Special source entries, excluding unchanged matches and user exclusions.
+    /// Special source entries and explicitly omitted conflict paths.
     pub skipped: usize,
+    /// Included in skipped; counts conflict roots and withheld hard-link names.
+    pub skipped_conflicts: usize,
     /// Both root filesystems have recognized subsecond timestamp support.
     pub quick_mode_available: bool,
-    /// Mirror of an empty root requires separate confirmation.
+    /// Mirror without an eligible source root entry requires separate confirmation.
     pub empty_source: bool,
 }
 
@@ -228,14 +333,18 @@ impl Review {
     pub fn skipped(&self) -> impl Iterator<Item = io::Result<crate::Skipped>> + '_ {
         records(&self.records).filter_map(|record| match record {
             Err(e) => Some(Err(e)),
-            Ok(record) if record.row.reason == Reason::Special => {
-                let kind = record.source?.kind.skipped()?;
+            Ok(record) => {
+                let kind = match record.row.reason {
+                    Reason::Special => record.source?.kind.skipped()?,
+                    Reason::SkippedConflict => crate::Skipped::CONFLICT,
+                    Reason::ConflictAlias => crate::Skipped::CONFLICT_ALIAS,
+                    _ => return None,
+                };
                 Some(Ok(crate::Skipped {
                     path: record.row.path,
                     kind,
                 }))
             }
-            _ => None,
         })
     }
 

@@ -10,6 +10,10 @@ use std::path::{Component, Path, PathBuf};
 
 #[cfg(target_os = "macos")]
 mod darwin;
+#[cfg(target_os = "macos")]
+mod manifest;
+#[cfg(target_os = "macos")]
+pub(super) use manifest::Manifest;
 mod siblings;
 pub(super) use siblings::Siblings;
 
@@ -186,6 +190,8 @@ pub(super) fn check_name(name: &OsStr) -> io::Result<()> {
 /// Open only the reviewed directory itself. Its children can change its
 /// timestamps, size, and link count while the job is in flight.
 pub(super) fn open_directory(parent: &File, name: &OsStr, id: (u64, u64)) -> io::Result<File> {
+    #[cfg(feature = "profile-sync")]
+    crate::profile::count(&crate::profile::OPENS, 1);
     check_name(name)?;
     let dir = open_child(parent, name, OFlags::RDONLY | OFlags::DIRECTORY)?;
     let stamp = metadata(fs::fstat(&dir)?)?;
@@ -260,6 +266,8 @@ fn lookup_metadata(dir: &File, name: &OsStr) -> io::Result<Stamp> {
 }
 
 pub(super) fn lookup(dir: &File, name: &OsStr) -> io::Result<Stamp> {
+    #[cfg(feature = "profile-sync")]
+    crate::profile::count(&crate::profile::LOOKUPS, 1);
     let mut item = lookup_metadata(dir, name)?;
     if item.kind == Kind::Link {
         let bytes = fs::readlinkat(dir, name, Vec::new())?.into_bytes();
@@ -442,6 +450,10 @@ impl Root {
         cancel: &Cancellation,
         scratch: &dyn Fn() -> io::Result<File>,
     ) -> io::Result<Listing> {
+        #[cfg(feature = "profile-sync")]
+        crate::profile::count(&crate::profile::LISTINGS, 1);
+        #[cfg(feature = "profile-sync")]
+        let _timer = crate::profile::Timer::start(&crate::profile::LIST_NS);
         cancel.check()?;
         // A dup would share the root's enumeration offset with other listings.
         let flags = OFlags::RDONLY | OFlags::DIRECTORY;
@@ -466,6 +478,54 @@ impl Root {
         if actual != *expected {
             return Err(changed(rel.as_os_str()));
         }
+        self.read_sorted(dir, expected, cancel, scratch)
+    }
+
+    // An approved folder pins identity and mode. Its first inventory pins
+    // the listing version when enumeration starts, including after a wait
+    // for the receiver. Use the already checked parent for the open.
+    pub(super) fn list_live(
+        &self,
+        parent: &File,
+        name: &OsStr,
+        expected: &Stamp,
+        cancel: &Cancellation,
+        scratch: &dyn Fn() -> io::Result<File>,
+    ) -> io::Result<Option<Listing>> {
+        #[cfg(feature = "profile-sync")]
+        crate::profile::count(&crate::profile::LISTINGS, 1);
+        #[cfg(feature = "profile-sync")]
+        let _timer = crate::profile::Timer::start(&crate::profile::LIST_NS);
+        cancel.check()?;
+        check_name(name)?;
+        let dir = match open_child(parent, name, OFlags::RDONLY | OFlags::DIRECTORY) {
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && !source_present(parent, name, expected)? =>
+            {
+                return Ok(None)
+            }
+            result => result?,
+        };
+        let live = metadata(fs::fstat(&dir)?)?;
+        if expected.kind != Kind::Dir
+            || live.links == 0
+            || (live.dev, live.ino, live.mode) != (expected.dev, expected.ino, expected.mode)
+        {
+            return Err(changed(name));
+        }
+        let listing = self.read_sorted(dir, &live, cancel, scratch)?;
+        check_dir(&listing.dir, &live)?;
+        Ok(Some(listing))
+    }
+
+    fn read_sorted(
+        &self,
+        dir: File,
+        expected: &Stamp,
+        cancel: &Cancellation,
+        scratch: &dyn Fn() -> io::Result<File>,
+    ) -> io::Result<Listing> {
         let mut entries = Siblings::default();
         let mut add = |name: &OsStr, packed: Option<Stamp>| -> io::Result<()> {
             cancel.check()?;
@@ -500,9 +560,30 @@ impl Root {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct ListingChanged;
+
+impl std::fmt::Display for ListingChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("directory changed during sync scan")
+    }
+}
+
+impl std::error::Error for ListingChanged {}
+
 pub(super) fn check_dir(dir: &File, expected: &Stamp) -> io::Result<()> {
-    if expected.kind != Kind::Dir || metadata(fs::fstat(dir)?)? != *expected {
-        return Err(io::Error::other("directory changed during sync scan"));
+    let live = metadata(fs::fstat(dir)?)?;
+    if expected.kind != Kind::Dir || live != *expected {
+        if expected.kind == Kind::Dir
+            && live.kind == Kind::Dir
+            && live.links > 0
+            && (live.dev, live.ino, live.mode) == (expected.dev, expected.ino, expected.mode)
+        {
+            return Err(io::Error::other(ListingChanged));
+        }
+        return Err(io::Error::other(
+            "directory identity or permissions changed during sync scan",
+        ));
     }
     Ok(())
 }
@@ -558,6 +639,19 @@ pub(super) fn source_after_read(
     Ok(true)
 }
 
+// The raw join found no literal destination entry. A successful lookup
+// means the receiver resolves a different spelling (or the listing changed).
+// Use the directory's own equivalence rules, including per-directory Linux
+// casefolding, without following links or opening payloads.
+pub(super) fn check_unmatched_name(dir: &File, name: &OsStr) -> io::Result<()> {
+    check_name(name)?;
+    match lookup_metadata(dir, name) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => Err(io::Error::other(format!("sync name collision: {name:?}"))),
+    }
+}
+
 pub(super) fn check_aliases(
     left: &[(OsString, Stamp)],
     right: &[(OsString, Stamp)],
@@ -599,6 +693,8 @@ pub(super) fn check_aliases(
             }
         }
     }
+    // Linux uses check_unmatched_name at the join, where the receiver's
+    // directory descriptor is available even across spilled windows.
     #[cfg(target_os = "linux")]
     let _ = (left, right);
     Ok(())

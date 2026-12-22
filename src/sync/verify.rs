@@ -133,21 +133,15 @@ pub(super) fn reread(
             let width = jobs.len().div_ceil(4);
             let mut chunks = jobs.chunks(width).zip(buffers);
             let (first, scratch) = chunks.next().unwrap();
-            let mut workers = Vec::with_capacity(3);
+            let mut workers = super::Workers::new("verification worker panicked");
             for (chunk, buffer) in chunks {
                 workers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                     #[cfg(target_os = "macos")]
                     let _policy = scan::inhibit_hydration()?;
                     run(chunk, buffer)
-                })?);
+                }))?;
             }
-            run(first, scratch)?;
-            for worker in workers {
-                worker
-                    .join()
-                    .map_err(|_| io::Error::other("verification worker panicked"))??;
-            }
-            Ok(())
+            run(first, scratch).and(workers.join())
         })?;
     }
     jobs.clear();

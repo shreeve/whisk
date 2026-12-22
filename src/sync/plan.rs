@@ -26,16 +26,33 @@ struct Reader {
     results: mpsc::Receiver<io::Result<Listing>>,
 }
 
-impl Reader {
-    fn start<'scope, 'env>(
-        scope: &'scope thread::Scope<'scope, 'env>,
+struct Readers<'scope, 'env> {
+    scope: &'scope thread::Scope<'scope, 'env>,
+    workers: super::Workers<'scope>,
+}
+
+// The planner owns the request and reply channels. Drop both ends on its
+// side before joining, including when a later reader cannot start.
+fn with_readers<'env>(
+    plan: impl for<'scope> FnOnce(&mut Readers<'scope, 'env>) -> io::Result<()>,
+) -> io::Result<()> {
+    thread::scope(|scope| {
+        let mut readers = Readers {
+            scope,
+            workers: super::Workers::new("directory reader panicked"),
+        };
+        plan(&mut readers).and(readers.workers.join())
+    })
+}
+
+impl<'scope, 'env> Readers<'scope, 'env> {
+    fn start(
+        &mut self,
         root: &'scope Root,
         cancel: &'scope Cancellation,
         scratch: &'scope (dyn Fn() -> io::Result<File> + Sync),
-    ) -> io::Result<Self> {
-        let (jobs, input) = mpsc::sync_channel::<(PathBuf, Stamp)>(1);
-        let (output, results) = mpsc::sync_channel(1);
-        thread::Builder::new().spawn_scoped(scope, move || {
+    ) -> io::Result<Reader> {
+        self.spawn(move |input, output| {
             #[cfg(target_os = "macos")]
             let _policy = match scan::inhibit_hydration() {
                 Ok(policy) => policy,
@@ -52,10 +69,47 @@ impl Reader {
                     break;
                 }
             }
-        })?;
-        Ok(Self { jobs, results })
+        })
     }
 
+    fn spawn(
+        &mut self,
+        run: impl FnOnce(mpsc::Receiver<(PathBuf, Stamp)>, mpsc::SyncSender<io::Result<Listing>>)
+            + Send
+            + 'scope,
+    ) -> io::Result<Reader> {
+        let (jobs, input) = mpsc::sync_channel::<(PathBuf, Stamp)>(1);
+        let (output, results) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new().spawn_scoped(self.scope, move || {
+            run(input, output);
+            Ok(())
+        })?;
+        self.workers.handles.push(worker);
+        Ok(Reader { jobs, results })
+    }
+}
+
+#[test]
+fn directory_reader_failure_cannot_escape_review() {
+    for caller_failed in [false, true] {
+        let error = with_readers(|readers| {
+            let _waiting = readers.spawn(|input, _| assert!(input.recv().is_err()))?;
+            let _failed = readers.spawn(|_, _| panic!("listing failed"))?;
+            if caller_failed {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        if caller_failed {
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        } else {
+            assert_eq!(error.to_string(), "directory reader panicked");
+        }
+    }
+}
+
+impl Reader {
     fn submit(&self, path: &Path, stamp: &Stamp) -> io::Result<()> {
         self.jobs
             .send((path.to_owned(), stamp.clone()))
@@ -141,6 +195,7 @@ pub(super) fn build_from(
     cancel.check()?;
     let destination = Root::open(&request.destination)?;
     source.check_pair(&destination)?;
+    let stream = request.stream_name()?;
     let mut planner = Planner::new(request, cancel, &source, &destination)?;
     let precise = source.precise() && precise_times(&destination.fd);
     planner.review.summary.quick_mode_available = precise;
@@ -156,12 +211,11 @@ pub(super) fn build_from(
     // Keep at most one additional sibling pair in flight. A depth-first
     // descent may delay consuming that pair; its stack index stays fixed.
     let scratch = || source.scratch(&destination);
-    thread::scope(|scope| -> io::Result<()> {
+    with_readers(|readers| {
         // Keep the peer connection on the calling thread. While the source
         // lists remotely, the local worker can already list the destination.
         let remote = source.is_remote();
-        let worker = Reader::start(
-            scope,
+        let worker = readers.start(
             if remote {
                 &destination
             } else {
@@ -174,6 +228,18 @@ pub(super) fn build_from(
         let mut ahead = None;
         while let Some(directory) = planner.pending.pop() {
             cancel.check()?;
+            if stream == Some(directory.path.as_os_str())
+                && directory.destination.is_none()
+                && directory
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| s.mode & 0o200 != 0)
+                && planner.review.len() == 1
+                && planner.pending.is_empty()
+            {
+                planner.review.summary.streaming = true;
+                break;
+            }
             if let Some((left, right)) = &extra {
                 if ahead == Some(planner.pending.len()) {
                     let a = left.receive()?;
@@ -218,8 +284,8 @@ pub(super) fn build_from(
                         if let (Some(a), Some(b)) = (&next.source, &next.destination) {
                             if extra.is_none() {
                                 extra = Some((
-                                    Reader::start(scope, source.local()?, cancel, &scratch)?,
-                                    Reader::start(scope, &destination, cancel, &scratch)?,
+                                    readers.start(source.local()?, cancel, &scratch)?,
+                                    readers.start(&destination, cancel, &scratch)?,
                                 ));
                             }
                             let (left, right) = extra.as_ref().unwrap();
@@ -257,6 +323,161 @@ pub(super) fn build_from(
     destination.revalidate()?;
     cancel.check()?;
     Ok(planner.review)
+}
+
+fn changes_parent(action: Action, source: Option<&Stamp>) -> bool {
+    matches!(action, Action::Add | Action::Replace | Action::Delete)
+        || (action == Action::Metadata && source.is_some_and(|s| s.kind == Kind::Link))
+}
+
+struct SelectedLinks {
+    destination: Option<(u64, u64)>,
+    action: Action,
+    count: u64,
+    split: bool,
+}
+
+// Both the receiver and a push controller derive the same omissions from
+// the original rows. An unseen hard link could be inside a blocked subtree.
+pub(super) struct Reduction {
+    groups: HashMap<(u64, u64), SelectedLinks>,
+    hidden_subtree: bool,
+    pub(super) summary: super::Summary,
+}
+
+impl Reduction {
+    pub(super) fn new(original: &super::Summary) -> Self {
+        Self {
+            groups: HashMap::new(),
+            hidden_subtree: false,
+            summary: super::Summary {
+                empty_source: true,
+                quick_mode_available: original.quick_mode_available,
+                ..Default::default()
+            },
+        }
+    }
+
+    pub(super) fn observe(&mut self, item: &Record) {
+        let Some(s) = &item.source else { return };
+        let action = item.row.action;
+        if s.kind == Kind::Dir && matches!(action, Action::Conflict | Action::Protect) {
+            self.hidden_subtree = true;
+        }
+        if s.kind == Kind::File && s.links > 1 {
+            let destination = item.destination.as_ref().map(|d| (d.dev, d.ino));
+            let group = self.groups.entry((s.dev, s.ino)).or_insert(SelectedLinks {
+                destination,
+                action,
+                count: 0,
+                split: false,
+            });
+            group.count += 1;
+            group.split |= group.destination != destination || group.action != action;
+        }
+    }
+
+    pub(super) fn reduce(&mut self, item: &mut Record) -> io::Result<()> {
+        let alias = item
+            .source
+            .as_ref()
+            .filter(|s| s.kind == Kind::File && s.links > 1)
+            .is_some_and(|s| {
+                let group = &self.groups[&(s.dev, s.ino)];
+                // Unselected source names grant no authority. If the walk
+                // stopped at a protected directory, a missing alias might
+                // belong to that subtree. Never split a selected group.
+                group.split
+                    || group.count > s.links
+                    || (self.hidden_subtree && group.count != s.links)
+                    || item
+                        .destination
+                        .as_ref()
+                        .is_some_and(|d| d.links != group.count)
+            });
+        let row = &mut item.row;
+        let totals = &mut self.summary;
+        if row.action == Action::Conflict || (alias && row.action != Action::Protect) {
+            row.reason = if row.action == Action::Conflict {
+                Reason::SkippedConflict
+            } else {
+                Reason::ConflictAlias
+            };
+            row.action = Action::Protect;
+            row.bytes_to_copy = 0;
+            totals.skipped += 1;
+            totals.skipped_conflicts += 1;
+        }
+        if row.path.parent() == Some(Path::new("")) && row.action.source_witness() {
+            totals.empty_source = false;
+        }
+        totals.bytes_to_copy = checked_sum(totals.bytes_to_copy, row.bytes_to_copy)?;
+        totals.bytes_read_per_side =
+            checked_sum(totals.bytes_read_per_side, row.bytes_read_per_side)?;
+        totals.deletions += usize::from(row.action == Action::Delete);
+        totals.quick_matches += usize::from(row.reason == Reason::QuickMatch);
+        totals.skipped += usize::from(row.reason == Reason::Special && item.source.is_some());
+        Ok(())
+    }
+}
+
+impl Review {
+    /// Consume a blocked review and return a fresh preview only. The receiver
+    /// must reproduce every decision and identity before reducing authority.
+    pub fn skip_conflicts(self, current: &Request, conflicts: usize) -> io::Result<Self> {
+        self.current(current)?;
+        if conflicts == 0 || conflicts != self.summary.conflicts {
+            return Err(io::Error::other("conflict count does not match the review"));
+        }
+        #[cfg(target_os = "macos")]
+        let _policy = scan::inhibit_hydration()?;
+        self.source.revalidate()?;
+        self.destination.revalidate()?;
+        let mut fresh = build_from(current, &self.cancel, self.source.pin()?)?;
+        let stale = || io::Error::other("folders changed; preview again");
+        if fresh.destination.initial != self.destination.initial
+            || fresh.len() != self.len()
+            || fresh.summary.conflicts != conflicts
+        {
+            return Err(stale());
+        }
+        let mut reduction = Reduction::new(&fresh.summary);
+        for (old, live) in super::records(&self.records).zip(super::records(&fresh.records)) {
+            self.cancel.check()?;
+            let item = live?;
+            if old? != item {
+                return Err(stale());
+            }
+            reduction.observe(&item);
+        }
+        drop(self);
+        let mut reduced = Store::new();
+        let mut restore = HashMap::new();
+        for item in super::records(&fresh.records) {
+            fresh.cancel.check()?;
+            let mut item = item?;
+            reduction.reduce(&mut item)?;
+            let row = &mut item.row;
+            // Restore a matched parent's timestamp only if a surviving child
+            // still changes its directory entry. Keep real metadata changes.
+            if fresh.records.restores_directory(reduced.len(), row) {
+                row.action = Action::Skip;
+                restore.insert(row.path.clone(), reduced.len());
+            } else if changes_parent(row.action, item.source.as_ref()) {
+                if let Some(index) = restore.remove(row.path.parent().unwrap()) {
+                    reduced.restore_directory(index);
+                }
+            }
+            reduced.push(item, || fresh.source.scratch(&fresh.destination))?;
+        }
+        reduced.finish()?;
+        fresh.summary = reduction.summary;
+        fresh.records = reduced;
+        fresh.source.revalidate()?;
+        fresh.destination.revalidate()?;
+        fresh.cancel.check()?;
+        Ok(fresh)
+    }
 }
 
 impl<'a> Planner<'a> {
@@ -337,10 +558,22 @@ impl<'a> Planner<'a> {
         let start = self.pending.len();
         let mut found = 0;
         if top {
-            self.review.summary.empty_source = a.len() == 0;
+            self.review.summary.empty_source = true;
         }
+        // An exclusion can protect a destination-only tree even when there
+        // is no source entry to trigger a spelling check.
+        let mut unmatched = if self.request.mode == Mode::Mirror && b.len() != 0 {
+            self.excluded.clone()
+        } else {
+            HashSet::new()
+        };
         let scratch = || source.scratch(destination);
         a.windows(b, self.cancel, &scratch, |mut a, mut b| {
+            if !unmatched.is_empty() {
+                for (name, _) in &b {
+                    unmatched.remove(name.as_os_str());
+                }
+            }
             if top {
                 if let Some(names) = &self.selected {
                     a.retain(|(n, _)| names.contains(n.as_os_str()));
@@ -356,6 +589,12 @@ impl<'a> Planner<'a> {
                 &scratch,
             )
         })?;
+        if let Some(dir) = &dst {
+            for name in unmatched {
+                self.cancel.check()?;
+                scan::check_unmatched_name(dir, name)?;
+            }
+        }
         if top
             && self
                 .selected
@@ -434,6 +673,12 @@ impl<'a> Planner<'a> {
                 }
             };
             let path = parent.path.join(&name);
+            // A source spelling protected now or by a later reduction must
+            // never resolve to a different row proposed for Mirror deletion.
+            #[cfg(target_os = "linux")]
+            if let Some(dir) = dst.filter(|_| self.request.mode == Mode::Mirror && d.is_none()) {
+                scan::check_unmatched_name(dir, &name)?;
+            }
             let (mut action, mut reason, read) = self
                 .decide(&name, s.as_ref(), d.as_ref(), src, dst)
                 .map_err(|e| io::Error::new(e.kind(), format!("comparison of {path:?}: {e}")))?;
@@ -475,9 +720,7 @@ impl<'a> Planner<'a> {
                 }
             }
             if let Some(index) = parent.matched_row {
-                if matches!(action, Action::Add | Action::Replace | Action::Delete)
-                    || (action == Action::Metadata && s.as_ref().unwrap().kind == Kind::Link)
-                {
+                if changes_parent(action, s.as_ref()) {
                     self.review.records.restore_directory(index);
                 }
             }
@@ -502,6 +745,9 @@ impl<'a> Planner<'a> {
                 });
             }
             let totals = &mut self.review.summary;
+            if parent.path.as_os_str().is_empty() && action.source_witness() {
+                totals.empty_source = false;
+            }
             totals.bytes_read_per_side = checked_sum(totals.bytes_read_per_side, read)?;
             totals.bytes_to_copy = checked_sum(totals.bytes_to_copy, copy)?;
             totals.deletions += usize::from(action == Action::Delete);
@@ -518,6 +764,7 @@ impl<'a> Planner<'a> {
             self.review.records.push(
                 Record {
                     row,
+                    digest: None,
                     source: s,
                     destination: d,
                 },
@@ -588,8 +835,8 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
-    // Only dispatch candidates which actually require descriptor I/O. Keep
-    // large sequential reads inline and bound each window by source rows.
+    // Only dispatch candidates which require descriptor I/O. Each window
+    // shares one lock for large whole-file reads across all four workers.
     fn local_window(
         &mut self,
         dirs: (&File, &File),
@@ -611,11 +858,7 @@ impl<'a> Planner<'a> {
                 continue;
             }
             let data_match = s.size == 0 || self.quick_match(s, d);
-            if data_match {
-                if s.plain && d.plain || s.mode != d.mode || s.mtime != d.mtime {
-                    continue;
-                }
-            } else if s.size > 1024 * 1024 {
+            if data_match && (s.plain && d.plain || s.mode != d.mode || s.mtime != d.mtime) {
                 continue;
             }
             queue.push((name, s, d, data_match, None));
@@ -626,16 +869,22 @@ impl<'a> Planner<'a> {
         let cancel = self.cancel;
         let width = queue.len().div_ceil(4);
         thread::scope(|scope| -> io::Result<()> {
-            let mut workers = Vec::new();
+            let mut workers = super::Workers::new("comparison worker panicked");
+            let serial = std::sync::Arc::new(std::sync::Mutex::new(()));
             for chunk in queue.chunks_mut(width) {
-                workers.push(thread::Builder::new().spawn_scoped(
-                    scope,
-                    move || -> io::Result<()> {
+                let serial = serial.clone();
+                let worker =
+                    thread::Builder::new().spawn_scoped(scope, move || -> io::Result<()> {
                         #[cfg(target_os = "macos")]
                         let _policy = scan::inhibit_hydration()?;
                         let mut comparator = None;
                         for (name, s, d, data_match, result) in chunk {
                             cancel.check()?;
+                            // Leave unopened large pairs for the ordered join while a
+                            // survivor needs a full read. Never repeat a completed probe.
+                            if !*data_match && Comparator::defer(&serial, s.size)? {
+                                continue;
+                            }
                             *result = Some(
                                 compare_pair(
                                     dirs,
@@ -643,7 +892,8 @@ impl<'a> Planner<'a> {
                                     s,
                                     d,
                                     (!*data_match).then(|| {
-                                        comparator.get_or_insert_with(Comparator::default)
+                                        comparator
+                                            .get_or_insert_with(|| Comparator::worker(&serial))
                                     }),
                                     cancel,
                                 )
@@ -653,18 +903,15 @@ impl<'a> Planner<'a> {
                             );
                         }
                         Ok(())
-                    },
-                )?);
+                    });
+                workers.push(worker)?;
             }
-            for worker in workers {
-                worker
-                    .join()
-                    .map_err(|_| io::Error::other("comparison worker panicked"))??;
-            }
-            Ok(())
+            workers.join()
         })?;
         for (name, _, _, _, result) in queue {
-            self.comparisons.insert(name.clone(), result.unwrap());
+            if let Some(result) = result {
+                self.comparisons.insert(name.clone(), result);
+            }
         }
         Ok(())
     }

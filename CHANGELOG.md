@@ -4,8 +4,24 @@ Dates use Mountain Time.
 
 ## Unreleased
 
-- Whisk 0.4.0 provides [reviewed Copy, Update, and Mirror](docs/engine.md) through Rust and a C interface for PairSync. One destination writer handles local storage, authenticated SSH, and verified Thunderbolt TLS. Standalone addition-only copy uses `WHISK-8`. The private `pairsync/0.4.0/engine-11` peer requires matching support for comparison and preparation progress and a job-specific response confirming a clean stop before publication. Match the static library and helper at build time.
+- Return a broken SSH pipe as an error to native macOS clients. On a full disk or quota, check the open partial file before cleanup. Read a final job-specific receiver diagnostic even when the upload stops mid-file.
+- Explain unreachable Thunderbolt data routes in PairSync, retain the operating system error, and show how to choose SSH manually.
+- Reconcile both inodes after interrupted linked replacements. Keep skipped paths readable after cancellation and receipt disposal without retaining recovery permissions.
+- Start a single new writable folder Copy with a root approval. Discover descendants on the source host while staging in private storage. Publish by exclusive rename after a complete inventory and validation. Report growing counts and preserve an interrupted scan for read-only inspection.
+- Enforce inventory-only Copy reviews on the source helper. Reserve comparison digests for Update and Mirror.
+- Reject separate in-place metadata and verification requests during Copy. Keep optional verification in the approved file transfer.
+- Compare short ranges of large files concurrently during local APFS and remote Update and Mirror reviews. Keep large whole-file reads sequential.
+- Join every comparison worker on failure so a later worker panic cannot mask a cancellation or an earlier comparison error.
+- Recheck the source endpoint after validating a sealed folder so a moved source parent stops publication.
+- Check and remove independent private files with up to four workers when stopping a large streaming Copy. Recheck the recovery path and private containers for every removal. Preserve the preparation if a container moves or a staged file changes.
+- Receive the complete directory or symlink metadata reply before creating the private name, so a disconnect during that reply leaves no unrecorded slot.
+- Whisk 0.4.0 provides [reviewed Copy, Update, and Mirror](docs/engine.md) through Rust and a C interface for PairSync. One destination writer handles local storage, authenticated SSH, and verified Thunderbolt TLS. Standalone addition-only copy uses `WHISK-8`. The private `pairsync/0.4.0/engine-13` peer requires matching request, summary, streaming, progress, and recovery frames. Match the static library and helper at build time.
 - Check private hard-link names created ahead of their review batch during cancellation. Preserve uncertain objects. Interrupt stalled SSH and Thunderbolt transfers on cancellation.
+- Publish up to 128 independent new writable folders in review order. Account for a stop between renames, including a source folder that disappears after its sibling arrives.
+- Keep whole-folder publication when Update or Mirror also selects unchanged regular files.
+- Inspect affected paths and retained storage. Preserve all interrupted data when releasing a reviewed lock. Retire completed receipts only with explicit consent and fresh evidence.
+- Confirm a lost reply with a read-only receipt check. Recheck the journal identity and keep skipped paths available without storing a detailed report.
+- Review a reduced scope after skipping conflicts. Protect affected descendants and aliases. Batch remote Mirror absence checks, and overlap small installs within mixed file batches.
 
 - Publish a single new owner-writable directory by exclusive root rename, including linked files, across Copy, Update, and Mirror. Compare selected source aliases against the destination group and require every destination name for changes. Check all private names and directory inventories, restore directory metadata, and seal late source withdrawals before activation. PairSync packages only the private `whisk-engine` entry point.
 

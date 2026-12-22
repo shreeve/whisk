@@ -66,6 +66,35 @@ pub(super) struct Targets {
     absent_dirs: HashSet<PathBuf>,
 }
 
+// Only use across a read-only pass. Each pass must drain its own evidence
+// before it succeeds. Publication uses a fresh synchronous check per name.
+#[derive(Default)]
+pub(super) struct Absences {
+    paths: Vec<PathBuf>,
+    bytes: usize,
+}
+
+impl Absences {
+    pub(super) fn finish(&mut self, source: &Source) -> io::Result<()> {
+        if !self.paths.is_empty() {
+            source.absent(&self.paths)?;
+            self.paths.clear();
+            self.bytes = 0;
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, source: &Source, path: &Path) -> io::Result<()> {
+        let bytes = path.as_os_str().len() + 4;
+        if self.paths.len() == 128 || self.bytes + bytes > 32_768 {
+            self.finish(source)?;
+        }
+        self.paths.push(path.to_owned());
+        self.bytes += bytes;
+        Ok(())
+    }
+}
+
 impl Targets {
     pub(super) fn remember(&mut self, item: &Record) -> io::Result<()> {
         let path = &item.row.path;
@@ -110,7 +139,13 @@ impl Targets {
 
     // For a destination-only subtree prove absence at its first missing
     // source component. A lost source parent is never deletion consent.
-    pub(super) fn check_extra(&self, src: &Source, inputs: &Tree, path: &Path) -> io::Result<()> {
+    pub(super) fn check_extra(
+        &self,
+        src: &Source,
+        inputs: &Tree,
+        path: &Path,
+        batch: Option<&mut Absences>,
+    ) -> io::Result<()> {
         let mut absent = path;
         while let Some(parent) = absent.parent() {
             if !self.absent_dirs.contains(parent) {
@@ -119,7 +154,10 @@ impl Targets {
             absent = parent;
         }
         if src.is_remote() {
-            return src.absent(absent);
+            return match batch {
+                Some(checks) => checks.push(src, absent),
+                None => src.absent(&[absent.to_owned()]),
+            };
         }
         let parent = inputs.parent(src.local()?, absent)?;
         journal::absent(&parent, absent.file_name().unwrap())

@@ -110,7 +110,7 @@ export Home = component
               summary 'How does Whisk work with PairSync?'
               p
                 a href: 'https://shreeve.github.io/pairsync/', 'PairSync'
-                ' can use Whisk to send new items over Thunderbolt. Whisk reports the active file and bytes transferred through --json. Use 0.2.1 or later for files of 8 GiB or more. '
+                ' can use Whisk to send new items over Thunderbolt. Whisk reports the active file and bytes transferred through --json. Use 0.2.1 or later for files of 8,589,934,592 bytes (about 8.59 GB) or more. '
                 a href: "#{REPO}/blob/main/CHANGELOG.md", 'Release notes'
             details
               summary 'What runs on the remote host?'

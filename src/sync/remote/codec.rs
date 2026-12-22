@@ -9,6 +9,20 @@ pub(super) fn invalid() -> io::Error {
 }
 
 pub(super) fn send(w: &mut impl Write, tag: &[u8; 4], data: &[u8]) -> io::Result<()> {
+    #[cfg(feature = "profile-sync")]
+    {
+        use crate::profile as p;
+        match tag {
+            b"STAT" => p::count(&p::STAT, 1),
+            b"MISS" => p::count(&p::MISS, 1),
+            b"NEXT" => p::count(&p::NEXT, 1),
+            b"HASH" => p::count(&p::HASH, 1),
+            b"DATA" => p::count(&p::DATA, 1),
+            b"LIST" | b"PAIR" => p::count(&p::LIST, 1),
+            b"META" => p::count(&p::META, 1),
+            _ => (),
+        }
+    }
     // A per-name version check should wake the SSH process only once.
     if data.is_empty() {
         w.write_all(tag)?;
@@ -93,6 +107,9 @@ pub(super) fn get_record(r: &mut impl Read) -> io::Result<Record> {
     let mut data = vec![0; len];
     r.read_exact(&mut data)?;
     let record = store::decode(&data)?;
+    if record.digest.is_some() {
+        return Err(invalid());
+    }
     for stamp in [&record.source, &record.destination].into_iter().flatten() {
         if stamp.links == 0
             || stamp.mode & !0o7777 != 0
@@ -111,6 +128,7 @@ pub(super) fn put_entry(data: &mut Vec<u8>, path: &Path, stamp: &Stamp) -> io::R
     store::encode(
         data,
         &Record {
+            digest: None,
             row: Row {
                 path: path.to_owned(),
                 action: Action::Add,
@@ -146,6 +164,7 @@ pub(super) fn put_request(
         req.mode as u8,
         req.quick_mode.into(),
         req.verify_content.into(),
+        req.stream_copy.into(),
     ];
     for revision in req.pane_revisions {
         data.extend_from_slice(&revision.to_be_bytes());
@@ -186,6 +205,7 @@ pub(super) fn request(r: &mut impl Read) -> io::Result<(Direction, Request)> {
         .ok_or_else(invalid)?;
     let quick_mode = flag(r)?;
     let verify_content = flag(r)?;
+    let stream_copy = flag(r)?;
     let pane_revisions = [number(r)?, number(r)?];
     let source = path(r)?;
     let destination = path(r)?;
@@ -219,6 +239,7 @@ pub(super) fn request(r: &mut impl Read) -> io::Result<(Direction, Request)> {
             mode,
             quick_mode,
             verify_content,
+            stream_copy,
             pane_revisions,
         },
     ))
@@ -232,10 +253,15 @@ pub(super) fn put_summary(data: &mut Vec<u8>, s: &Summary) {
         s.conflicts as u64,
         s.quick_matches as u64,
         s.skipped as u64,
+        s.skipped_conflicts as u64,
     ] {
         data.extend_from_slice(&n.to_be_bytes());
     }
-    data.extend_from_slice(&[s.quick_mode_available.into(), s.empty_source.into()]);
+    data.extend_from_slice(&[
+        s.quick_mode_available.into(),
+        s.empty_source.into(),
+        s.streaming.into(),
+    ]);
 }
 
 pub(super) fn summary(r: &mut impl Read) -> io::Result<Summary> {
@@ -246,12 +272,14 @@ pub(super) fn summary(r: &mut impl Read) -> io::Result<Summary> {
         conflicts: number(r)? as usize,
         quick_matches: number(r)? as usize,
         skipped: number(r)? as usize,
+        skipped_conflicts: number(r)? as usize,
         quick_mode_available: flag(r)?,
         empty_source: flag(r)?,
+        streaming: flag(r)?,
     })
 }
 
-const SKIPS: [&str; 7] = [
+const SKIPS: [&str; 9] = [
     crate::Skipped::PIPE,
     crate::Skipped::SOCKET,
     crate::Skipped::CHARACTER,
@@ -259,6 +287,8 @@ const SKIPS: [&str; 7] = [
     crate::Skipped::OTHER,
     "missing source",
     "changed source",
+    crate::Skipped::CONFLICT,
+    crate::Skipped::CONFLICT_ALIAS,
 ];
 
 pub(super) fn put_outcome(w: &mut impl Write, value: &CopyOutcome) -> io::Result<()> {

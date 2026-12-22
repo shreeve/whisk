@@ -99,6 +99,13 @@ impl Store {
         self.deletions[index / 64] |= 1 << (index % 64);
     }
 
+    // A matched directory promoted from Skip, not an independent metadata edit.
+    pub(super) fn restores_directory(&self, index: usize, row: &Row) -> bool {
+        row.action == Action::Metadata
+            && row.reason == Reason::Directory
+            && self.deletions[index / 64] & (1 << (index % 64)) != 0
+    }
+
     pub(super) fn block_link_change(&mut self, index: usize) {
         self.deletions[index / 64] |= 1 << (index % 64);
     }
@@ -196,7 +203,13 @@ pub(super) fn encode(out: &mut Vec<u8>, record: &Record) -> io::Result<()> {
     let start = out.len();
     out.extend_from_slice(&[0; 4]);
     let row = &record.row;
-    out.extend_from_slice(&[row.action as u8, row.reason as u8]);
+    out.extend_from_slice(&[
+        row.action as u8 | (u8::from(record.digest.is_some()) << 7),
+        row.reason as u8,
+    ]);
+    if let Some(digest) = record.digest {
+        out.extend_from_slice(&digest.to_ne_bytes());
+    }
     out.extend_from_slice(&row.bytes_to_copy.to_ne_bytes());
     out.extend_from_slice(&row.bytes_read_per_side.to_ne_bytes());
     for stamp in [&record.source, &record.destination] {
@@ -301,6 +314,12 @@ pub(super) fn decode(mut data: &[u8]) -> io::Result<Record> {
     use Action::*;
     use Reason::*;
     let [action, reason] = take(&mut data)?;
+    let digest = if action & 0x80 != 0 {
+        Some(u128::from_ne_bytes(take(&mut data)?))
+    } else {
+        None
+    };
+    let action = action & 0x7f;
     let action = [
         Add, Replace, Metadata, Skip, Keep, Delete, Protect, Conflict,
     ]
@@ -327,6 +346,8 @@ pub(super) fn decode(mut data: &[u8]) -> io::Result<Record> {
         TailMismatch,
         ContentMismatch,
         ContentEqual,
+        SkippedConflict,
+        ConflictAlias,
     ]
     .into_iter()
     .find(|&r| r as u8 == reason)
@@ -339,6 +360,7 @@ pub(super) fn decode(mut data: &[u8]) -> io::Result<Record> {
         return Err(invalid());
     }
     Ok(Record {
+        digest,
         row: Row {
             path: OsString::from_vec(data.to_vec()).into(),
             action,
@@ -357,6 +379,7 @@ mod tests {
 
     fn deletion(index: usize) -> Record {
         Record {
+            digest: None,
             row: Row {
                 path: format!("dir/{index}").into(),
                 action: Action::Delete,

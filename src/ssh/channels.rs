@@ -45,12 +45,22 @@ impl Session {
         let mut child = cmd
             .spawn()
             .map_err(|e| io::Error::new(e.kind(), format!("starting ssh: {e}")))?;
-        Ok(Self {
+        let session = Self {
             tx: child.stdin.take(),
             rx: child.stdout.take().unwrap(),
             child,
             cancel: None,
-        })
+        };
+        // An embedded client can have the default SIGPIPE disposition. Keep
+        // EPIPE local to this pipe without changing the host's signal handlers.
+        #[cfg(target_os = "macos")]
+        if let Some(tx) = &session.tx {
+            // SAFETY: tx owns the live write descriptor through this call.
+            if unsafe { libc::fcntl(tx.as_raw_fd(), libc::F_SETNOSIGPIPE, 1) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(session)
     }
 
     // A mux master can retain both of the child's pipe ends. Killing the
@@ -67,23 +77,38 @@ impl Session {
     // On a failed push, SSH can still carry the receiver's explanation.
     // Bound the read even if the remote helper is hung or disconnected.
     pub fn push_error(&mut self, original: io::Error) -> io::Error {
+        let Some(mut reply) = self.failure_reader(&original) else {
+            return original;
+        };
+        wire::expect(&mut reply, b"FAIL")
+            .and_then(|_| wire::failure(&mut reply))
+            .unwrap_or(original)
+    }
+
+    pub(super) fn failure_reader(&mut self, error: &io::Error) -> Option<impl Read + '_> {
         use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, WouldBlock};
         use rustix::fs::{fcntl_setfl, OFlags};
         if !matches!(
-            original.kind(),
+            error.kind(),
             BrokenPipe | ConnectionAborted | ConnectionReset
-        ) || fcntl_setfl(&self.rx, OFlags::NONBLOCK).is_err()
-        {
-            return original;
+        ) {
+            return None;
         }
+        fcntl_setfl(&self.rx, OFlags::NONBLOCK).ok()?;
         self.tx.take();
         let until = Instant::now() + Duration::from_secs(2);
-        struct Reply<'a>(&'a mut ChildStdout, Instant);
+        struct Reply<'a>(&'a mut ChildStdout, Instant, Option<&'a Cancellation>);
         impl Read for Reply<'_> {
             fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
                 loop {
+                    if self.2.is_some_and(|cancel| cancel.check().is_err()) {
+                        return Err(ConnectionAborted.into());
+                    }
+                    if Instant::now() >= self.1 {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
                     match self.0.read(buf) {
-                        Err(e) if e.kind() == WouldBlock && Instant::now() < self.1 => {
+                        Err(e) if e.kind() == WouldBlock => {
                             thread::sleep(Duration::from_millis(5));
                         }
                         result => return result,
@@ -91,10 +116,7 @@ impl Session {
                 }
             }
         }
-        let mut reply = Reply(&mut self.rx, until);
-        wire::expect(&mut reply, b"FAIL")
-            .and_then(|_| wire::failure(&mut reply))
-            .unwrap_or(original)
+        Some(Reply(&mut self.rx, until, self.cancel.as_ref()))
     }
 
     pub fn finish(mut self) -> io::Result<()> {
@@ -363,6 +385,45 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(1));
             result.unwrap_err()
         })
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn closed_ssh_input_returns_broken_pipe_in_a_native_host() -> io::Result<()> {
+        const CHILD: &str = "WHISK_TEST_NATIVE_SIGPIPE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "ssh::channels::tests::closed_ssh_input_returns_broken_pipe_in_a_native_host",
+                ])
+                .env(CHILD, "1")
+                .status()?;
+            assert!(status.success(), "native caller exited with {status}");
+            return Ok(());
+        }
+        // A Swift host does not run Rust's startup code that ignores SIGPIPE.
+        // Change the disposition only in this isolated test process.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        let mut ssh = stalled("exit 0", &Cancellation::default())?;
+        assert!(ssh.child.wait()?.success());
+        assert_eq!(
+            ssh.write_all(b"payload").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_stalled_receiver_diagnostic() -> io::Result<()> {
+        let cancel = Cancellation::default();
+        let mut ssh = stalled("exec <&-; exec sleep 3", &cancel)?;
+        let mut reply = ssh
+            .failure_reader(&io::ErrorKind::BrokenPipe.into())
+            .unwrap();
+        let error = cancel_during(&cancel, || reply.read_exact(&mut [0]));
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        Ok(())
     }
 
     #[test]

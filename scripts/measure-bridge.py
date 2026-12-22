@@ -10,21 +10,57 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import statistics
 import subprocess as sp
 import tempfile
 import time
 
 
+def dense_inventory(source, names, size):
+    rows = []
+    for name in names:
+        info = (source / name).lstat()
+        assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size == size
+        rows.append(f"{name} {info.st_size} {info.st_mode} {info.st_mtime_ns}")
+    return rows
+
+
+def check_dense_inventory(remote, destination, stream, expected):
+    inventory = """
+    Dir.chdir(ARGV.fetch(0))
+    if ARGV.fetch(1) == "1"
+      abort unless Dir.children(".") == ["dense"] && File.lstat("dense").directory?
+      Dir.chdir("dense")
+    end
+    Dir.children(".").sort.each do |name|
+      abort unless /\\Afile[0-9]{4}\\z/.match?(name)
+      s = File.lstat(name)
+      abort name unless s.file? && s.nlink == 1
+      puts [name, s.size, s.mode, s.mtime.to_i * 1_000_000_000 + s.mtime.nsec].join(" ")
+    end
+    """
+    actual = remote(shlex.join(["/usr/bin/ruby", "--disable-gems", "-e", inventory,
+                                destination, str(int(stream))])).splitlines()
+    assert actual == expected, "dense receiver inventory or metadata mismatch"
+
+
 def main(host, sustained=False, engine=False, small=False, mixed=False, rounds=3, connected_only=False,
-         compare=False, small_count=2048, comparisons=1):
+         compare=False, small_count=2048, comparisons=1, mixed_clone_push=False, dense_clone_push=False,
+         stream=False):
     if not __debug__ or not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_@.+-]+', host):
         raise ValueError("expected a trusted SSH host with assertions enabled")
     binary = Path(os.getenv("WHISK_BIN", Path(__file__).resolve().parents[1] / "target/release/whisk"))
     ssh = ["ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=8"]
+    if dense_clone_push and not engine:
+        raise ValueError("--400gb-clone-push requires --engine")
+    sustained = sustained or dense_clone_push
     size = 400_000_000_000 if sustained else 6 * 1024**3
     if small:
         size = small_count * 4096
+    mixed = mixed or mixed_clone_push
+    if stream and not (engine and (dense_clone_push or mixed)):
+        raise ValueError("--stream requires --engine and a mixed or --400gb-clone-push fixture")
     if mixed:
         if not engine:
             raise ValueError("--mixed requires --engine")
@@ -51,7 +87,17 @@ def main(host, sustained=False, engine=False, small=False, mixed=False, rounds=3
     with tempfile.TemporaryDirectory(prefix="wbench-", dir="/private/tmp") as tmp:
         root = Path(tmp)
         control = root / "ctl"
-        assert shutil.disk_usage(root).free > (8_000_000_000 if sustained else 2 * size) + 20_000_000_000
+        if dense_clone_push:
+            # A 1 GB working set plus private tails and filesystem overhead.
+            assert shutil.disk_usage(root).free > 12_000_000_000
+            print("400 GB warm upload: 2,000 files, five APFS seeds, distinct final blocks", flush=True)
+        elif mixed_clone_push:
+            # Explicitly separate this warm-source, upload-only trial. The
+            # working set is 100 large files, 18,000 tiny files, and metadata.
+            assert shutil.disk_usage(root).free > 2_500_000_000
+            print("Mixed upload: APFS clones of 100 large files; 18,000 distinct tiny files")
+        else:
+            assert shutil.disk_usage(root).free > (8_000_000_000 if sustained else 2 * size) + 20_000_000_000
         sp.run([*ssh, "-S", control, "-M", "-Nf", host], check=True, timeout=20)
 
         def remote(cmd):
@@ -72,6 +118,9 @@ def main(host, sustained=False, engine=False, small=False, mixed=False, rounds=3
                 shutil.copy2(harness,root/"trial")
             assert int(remote(f"df -k {folder}").splitlines()[-1].split()[3]) * 1024 > size + (100_000_000_000 if sustained else 20_000_000_000)
             names = [f"file{i:04}" for i in range(small_count if small else 200 if sustained else 4)]
+            if dense_clone_push:
+                names = [f"file{i:04}" for i in range(2000)]
+                prefixes = []
             if mixed:
                 # One percent of the 400 GB mixed workload, with every tenth
                 # file large. Each file gets independent reproducible bytes.
@@ -80,7 +129,38 @@ def main(host, sustained=False, engine=False, small=False, mixed=False, rounds=3
                 for i in range(200):
                     (root / "mixed" / f"g{i:03}").mkdir()
             expected = []
+            if mixed_clone_push or sustained:
+                clone = ctypes.CDLL(None, use_errno=True).clonefile
+                clone.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
             for i, name in enumerate(names):
+                if dense_clone_push:
+                    assert shutil.disk_usage(root).free > 10_000_000_000
+                    prefix = size // len(names) - 4096
+                    seed = i % 5
+                    if i < 5:
+                        digest = hashlib.sha256()
+                        with (root / name).open("xb") as out:
+                            for pos in range(0, prefix, 1_000_000):
+                                block = os.urandom(min(1_000_000, prefix - pos))
+                                assert out.write(block) == len(block)
+                                digest.update(block)
+                        prefixes.append(digest)
+                    else:
+                        assert clone(os.fsencode(root / names[seed]), os.fsencode(root / name), 0) == 0, ctypes.get_errno()
+                    tail = i.to_bytes(8, "big") * 512
+                    with (root / name).open("r+b") as out:
+                        out.seek(prefix)
+                        assert out.write(tail) == len(tail)
+                    digest = prefixes[seed].copy()
+                    digest.update(tail)
+                    expected.append(digest.hexdigest())
+                    continue
+                if mixed_clone_push and i % 1000 == 0:
+                    assert shutil.disk_usage(root).free > 2_000_000_000
+                if mixed_clone_push and i >= 1000 and i % 10 == 9:
+                    assert clone(os.fsencode(root / names[i % 1000]), os.fsencode(root / name), 0) == 0, ctypes.get_errno()
+                    expected.append(expected[i % 1000])
+                    continue
                 if mixed:
                     length = 1_963_136 if i % 10 == 9 else 4096
                     data = hashlib.shake_256(f"whisk-mixed-1:{i}".encode()).digest(length)
@@ -88,8 +168,6 @@ def main(host, sustained=False, engine=False, small=False, mixed=False, rounds=3
                     expected.append(hashlib.sha256(data).hexdigest())
                     continue
                 if sustained and i >= 4:
-                    clone = ctypes.CDLL(None, use_errno=True).clonefile
-                    clone.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
                     assert clone(os.fsencode(root / names[i % 4]), os.fsencode(root / name), 0) == 0, ctypes.get_errno()
                     expected.append(expected[i % 4])
                     continue
@@ -105,9 +183,18 @@ def main(host, sustained=False, engine=False, small=False, mixed=False, rounds=3
                 expected.append(digest.hexdigest())
             assert len({(root / n).stat().st_ino for n in names}) == len(names)
             assert sum((root / n).stat().st_size for n in names) == size
+            if dense_clone_push:
+                assert len(set(expected)) == len(names)
+                assert shutil.disk_usage(root).free > 10_000_000_000
             if engine:
+                source = root / "input"
+                if stream and dense_clone_push:
+                    source /= "dense"
+                    source.mkdir()
                 for n in (["mixed"] if mixed else names):
-                    (root / n).rename(root / "input" / n)
+                    (root / n).rename(source / n)
+                if sustained:
+                    inventory = dense_inventory(source, names, size // len(names))
 
             def trial(connected, push):
                 opts = ["--ssh-control", control] if connected else []
@@ -124,7 +211,7 @@ def main(host, sustained=False, engine=False, small=False, mixed=False, rounds=3
                     env = dict(os.environ,BENCH_LOCAL=tmp,BENCH_REMOTE=folder,BENCH_BRIDGE=peer,
                                BENCH_HOST=login if connected else host,BENCH_HELPER=str(root/"whisk"),
                                BENCH_DIRECTION="push" if push else "pull",BENCH_SIZE=str(size),BENCH_COUNT=str(len(names)),
-                               BENCH_MIXED=str(int(mixed)))
+                               BENCH_MIXED=str(int(mixed)), BENCH_STREAM=str(int(stream)))
                     env.pop("BENCH_CONTROL",None)
                     env.pop("BENCH_COMPARE",None)
                     if connected:
@@ -168,7 +255,12 @@ def main(host, sustained=False, engine=False, small=False, mixed=False, rounds=3
                         hashes = sp.check_output([*verify, root / "back"], text=True, timeout=100)
                     assert hashes.splitlines() == expected
                 elif push:
-                    hashes = remote(f"cd {folder}/dest && /usr/bin/openssl dgst -sha256 file????").splitlines()
+                    destination = f"{folder}/dest"
+                    if engine and sustained:
+                        check_dense_inventory(remote, destination, stream, inventory)
+                        if stream:
+                            destination += "/dense"
+                    hashes = remote(f"cd {destination} && /usr/bin/openssl dgst -sha256 file????").splitlines()
                     assert [h.split()[-1] for h in hashes] == expected
                 else:
                     for n, wanted in zip(names, expected):
@@ -194,12 +286,14 @@ def main(host, sustained=False, engine=False, small=False, mixed=False, rounds=3
                 trial(True, True)
                 return
             sessions = [True] if connected_only else [False, True]
-            samples = {(c,p): [] for c in sessions for p in [True, False]}
+            directions = [True] if mixed_clone_push else [True, False]
+            samples = {(c,p): [] for c in sessions for p in directions}
             for i in range(rounds):
                 for connected in (sessions if i % 2 == 0 else reversed(sessions)):
-                    for push in [True, False]:
+                    for push in directions:
                         samples[connected, push].append(trial(connected, push))
-                    shutil.rmtree(root / "back")
+                    if not mixed_clone_push:
+                        shutil.rmtree(root / "back")
                     remote(f"rm -r {folder}/dest")
             for key, values in samples.items():
                 print(f"connected={key[0]} push={key[1]} median={statistics.median(values):.3f} GB/s")
@@ -215,6 +309,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("host")
     parser.add_argument("--engine",action="store_true")
+    parser.add_argument("--stream", action="store_true",
+                        help="stream one selected folder on mixed and 400 GB clone-backed runs")
     parser.add_argument("--connected-only",action="store_true")
     parser.add_argument("--compare",action="store_true")
     parser.add_argument("--comparisons",type=int,choices=range(1,11),default=1)
@@ -222,6 +318,10 @@ if __name__ == "__main__":
     parser.add_argument("--rounds",type=int,choices=range(1,11),default=3)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--400gb-push",dest="sustained",action="store_true")
+    group.add_argument("--400gb-clone-push", dest="dense_clone_push", action="store_true",
+                       help="reviewed warm upload of 2,000 distinct 200 MB files sharing five APFS seeds")
     group.add_argument("--small",action="store_true")
     group.add_argument("--mixed",action="store_true")
+    group.add_argument("--mixed-clone-push", action="store_true",
+                       help="upload only, using 100 distinct large files and 1,900 APFS clones")
     main(**vars(parser.parse_args()))

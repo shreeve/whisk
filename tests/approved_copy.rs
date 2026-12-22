@@ -54,6 +54,564 @@ impl Fixture {
 }
 
 #[test]
+fn streaming_folder_stages_before_last_listing_then_stops_on_conflict() -> std::io::Result<()> {
+    let mut f = Fixture::new();
+    let tree = f.request.source.join("Code");
+    fs::create_dir_all(tree.join("z"))?;
+    for i in 0..768 {
+        fs::write(tree.join(format!("a{i}")), b"copy")?;
+    }
+    fs::write(tree.join("z/blocked"), b"stop")?;
+    fs::set_permissions(tree.join("z/blocked"), fs::Permissions::from_mode(0o4700))?;
+    f.request.scope = Scope::Selected(vec!["Code".into()]);
+    let reviewed = f.request.compare(&f.cancel)?;
+    assert!(reviewed.blocked());
+    fs::set_permissions(tree.join("z/blocked"), fs::Permissions::from_mode(0o700))?;
+    f.request.stream_copy = true;
+    let review = f.request.compare(&f.cancel)?;
+    assert_eq!(review.len(), 1);
+    assert!(review.summary().streaming);
+    let job = review.approve_copy(&f.request)?;
+    let private = f
+        .recovery
+        .join(format!(".whisk-preparing-{}/tree/Code/a0", job.id()));
+    let mut early = false;
+    let error = job
+        .execute_with_totals(&f.request, &f.recovery, |_| {
+            assert!(!f.request.destination.join("Code").exists());
+            if !early && private.exists() {
+                assert_eq!(fs::read(&private).unwrap(), b"copy");
+                // The bounded queue cannot have reached z yet. Only a later
+                // listing can discover this conflict after actual private data.
+                fs::set_permissions(tree.join("z/blocked"), fs::Permissions::from_mode(0o4700))
+                    .unwrap();
+                early = true;
+            }
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("blocked"), "{error}");
+    assert!(early);
+    assert_eq!(fs::read_dir(&f.recovery)?.count(), 0);
+    assert_eq!(fs::read_dir(&f.request.destination)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn streaming_authority_requires_the_exact_new_writable_root() -> std::io::Result<()> {
+    let mut f = Fixture::new();
+    let tree = f.request.source.join("Code");
+    fs::create_dir(&tree)?;
+    fs::write(tree.join("payload"), b"data")?;
+    f.request.stream_copy = true;
+    assert!(f.request.compare(&f.cancel).is_err());
+    f.request.scope = Scope::Selected(vec!["one".into(), "Code".into()]);
+    assert!(f.request.compare(&f.cancel).is_err());
+    f.request.scope = Scope::Selected(vec!["one".into()]);
+    assert!(!f.request.compare(&f.cancel)?.summary().streaming);
+    f.request.scope = Scope::Selected(vec!["Code".into()]);
+    for mode in [Mode::Update, Mode::Mirror] {
+        f.request.mode = mode;
+        assert!(f.request.compare(&f.cancel).is_err());
+    }
+    f.request.mode = Mode::Copy;
+    f.request.excluded.push("payload".into());
+    assert!(f.request.compare(&f.cancel).is_err());
+    f.request.excluded.clear();
+    fs::set_permissions(&tree, fs::Permissions::from_mode(0o500))?;
+    let full = f.request.compare(&f.cancel)?;
+    assert!(!full.summary().streaming);
+    assert_eq!(full.len(), 2);
+    fs::set_permissions(&tree, fs::Permissions::from_mode(0o700))?;
+    let job = f.approve();
+    let mut changed = f.request.clone();
+    changed.stream_copy = false;
+    assert!(job.execute(&changed, &f.recovery).is_err());
+    let job = f.approve();
+    fs::rename(&tree, f.request.source.join("moved"))?;
+    symlink("moved", &tree)?;
+    assert!(job.execute(&f.request, &f.recovery).is_err());
+    assert_eq!(fs::read_dir(&f.recovery)?.count(), 0);
+    assert_eq!(fs::read_dir(&f.request.destination)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn streaming_checks_a_live_folder_when_its_listing_begins() -> std::io::Result<()> {
+    let mut f = Fixture::new();
+    f.request.scope = Scope::Selected(vec!["Code".into()]);
+    f.request.stream_copy = true;
+    let tree = f.request.source.join("Code");
+    fs::create_dir(&tree)?;
+    fs::write(tree.join("temporary"), b"temporary")?;
+    fs::write(tree.join("keep"), b"data")?;
+    let job = f.approve();
+    // Descendants have not been inventoried. The approved folder identity
+    // stays the same, even though an editor removed a temporary file.
+    fs::remove_file(tree.join("temporary"))?;
+    let receipt = job.execute(&f.request, &f.recovery)?;
+    assert!(receipt.complete() && receipt.skipped.is_empty());
+    assert_eq!(receipt.published, 2);
+    assert_eq!(fs::read(f.request.destination.join("Code/keep"))?, b"data");
+    assert!(!f.request.destination.join("Code/temporary").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn streaming_edits_missing_items_and_discovery_cancellation() -> std::io::Result<()> {
+    for cancel in [true, false] {
+        let mut f = Fixture::new();
+        f.request.scope = Scope::Selected(vec!["Code".into()]);
+        f.request.stream_copy = true;
+        f.request.verify_content = true;
+        let tree = f.request.source.join("Code");
+        fs::create_dir(&tree)?;
+        for i in 0..520 {
+            fs::write(tree.join(format!("f{i:03}")), b"data")?;
+        }
+        let job = f.approve();
+        let id = job.id().to_owned();
+        let slot = f
+            .recovery
+            .join(format!(".whisk-preparing-{id}/tree/Code/f000"));
+        let mut triggered = false;
+        let result = job.execute_with_totals(&f.request, &f.recovery, |_| {
+            if !triggered && slot.exists() {
+                assert_eq!(f.cancel.progress().phase, whisk::job::Phase::Streaming);
+                triggered = true;
+                if cancel {
+                    f.cancel.cancel();
+                } else {
+                    fs::remove_file(tree.join("f000")).unwrap();
+                    fs::write(tree.join("f300"), b"edit").unwrap();
+                    fs::write(tree.join("f501"), b"longer").unwrap();
+                    fs::write(tree.join("late"), b"outside").unwrap();
+                }
+            }
+        });
+        assert!(triggered);
+        let target = f.request.destination.join("Code");
+        if cancel {
+            let e = result.unwrap_err();
+            assert!(whisk::sync::is_unpublished(&e), "{e}");
+            assert!(!target.exists());
+            assert_eq!(fs::read_dir(&f.recovery)?.count(), 0);
+        } else {
+            let receipt = result?;
+            assert!(receipt.complete());
+            assert_eq!((receipt.published, receipt.published_bytes), (519, 518 * 4));
+            assert_eq!(receipt.skipped.len(), 2);
+            for path in ["late", "f000", "f501"] {
+                assert!(!target.join(path).exists());
+            }
+            assert_eq!(fs::read(target.join("f300"))?, b"edit");
+            assert_eq!(fs::read(target.join("f519"))?, b"data");
+            assert_eq!(
+                inspect_copy(&f.request.destination, &f.recovery, &id)?,
+                receipt
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn streaming_cancel_cleans_nested_files_with_deferred_links() -> std::io::Result<()> {
+    let mut f = Fixture::new();
+    f.request.scope = Scope::Selected(vec!["Code".into()]);
+    f.request.stream_copy = true;
+    let tree = f.request.source.join("Code");
+    fs::create_dir(&tree)?;
+    fs::write(tree.join("leader"), b"original")?;
+    symlink("leader", tree.join("link"))?;
+    for i in 0..20 {
+        let folder = tree.join(format!("d{i:02}"));
+        fs::create_dir(&folder)?;
+        for j in 0..128 {
+            fs::write(folder.join(format!("f{j:03}")), [i, j])?;
+        }
+    }
+    fs::hard_link(tree.join("leader"), tree.join("d19/alias"))?;
+    let job = f.approve();
+    let slot = f
+        .recovery
+        .join(format!(".whisk-preparing-{}/tree/Code", job.id()));
+    let mut stopped = false;
+    let result = job.execute_with_totals(&f.request, &f.recovery, |_| {
+        if !stopped && slot.join("d16/f127").try_exists().unwrap() {
+            assert_eq!(fs::read(slot.join("d16/f127")).unwrap(), [16, 127]);
+            assert_eq!(
+                fs::read_link(slot.join("link")).unwrap(),
+                PathBuf::from("leader")
+            );
+            assert!(!slot.join("leader").try_exists().unwrap());
+            stopped = true;
+            f.cancel.cancel();
+        }
+    });
+    assert!(stopped);
+    let error = result.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+    assert!(whisk::sync::is_unpublished(&error), "{error}");
+    assert_eq!(fs::read_dir(&f.recovery)?.count(), 0);
+    assert_eq!(fs::read_dir(&f.request.destination)?.count(), 0);
+    assert_eq!(fs::metadata(tree.join("leader"))?.nlink(), 2);
+    assert_eq!(fs::read(tree.join("d19/alias"))?, b"original");
+    assert_eq!(fs::read_link(tree.join("link"))?, PathBuf::from("leader"));
+    for i in 0..20 {
+        for j in 0..128 {
+            assert_eq!(fs::read(tree.join(format!("d{i:02}/f{j:03}")))?, [i, j]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn streaming_cancel_during_collection_cleans_installed_aliases_and_parallel_files(
+) -> std::io::Result<()> {
+    let mut f = Fixture::new();
+    f.request.scope = Scope::Selected(vec!["Code".into()]);
+    f.request.stream_copy = true;
+    let tree = f.request.source.join("Code");
+    fs::create_dir_all(tree.join("sub"))?;
+    fs::write(tree.join("first"), b"linked")?;
+    fs::hard_link(tree.join("first"), tree.join("sub/alias"))?;
+    symlink("../first", tree.join("sub/link"))?;
+    for i in 0..2048u32 {
+        fs::write(tree.join(format!("f{i}")), i.to_le_bytes())?;
+    }
+    // A second deferred leader has only one name in scope. Withdrawing it
+    // calls the totals observer inside collect, after the first group lands.
+    let outside = f.request.source.join("outside");
+    fs::write(&outside, b"outside")?;
+    fs::hard_link(&outside, tree.join("z"))?;
+    let job = f.approve();
+    let slot = f
+        .recovery
+        .join(format!(".whisk-preparing-{}/tree/Code", job.id()));
+    let mut removed = false;
+    let mut stopped = false;
+    let result = job.execute_with_totals(&f.request, &f.recovery, |totals| {
+        if !removed && totals.entries == 2048 + 6 {
+            fs::remove_file(tree.join("z")).unwrap();
+            removed = true;
+        } else if removed && totals.entries == 2048 + 5 {
+            let first = fs::metadata(slot.join("first")).unwrap();
+            assert_eq!(first.nlink(), 2);
+            assert_eq!(
+                first.ino(),
+                fs::metadata(slot.join("sub/alias")).unwrap().ino()
+            );
+            assert_eq!(
+                fs::read_link(slot.join("sub/link")).unwrap(),
+                PathBuf::from("../first")
+            );
+            assert_eq!(fs::read_dir(&slot).unwrap().count(), 2050);
+            stopped = true;
+            f.cancel.cancel();
+        }
+    });
+    assert!(removed && stopped, "{result:?}");
+    let err = result.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+    assert!(whisk::sync::is_unpublished(&err), "{err}");
+    assert_eq!(fs::read_dir(&f.recovery)?.count(), 0);
+    assert_eq!(fs::read_dir(&f.request.destination)?.count(), 0);
+    assert_eq!(fs::read(&outside)?, b"outside");
+    assert_eq!(fs::metadata(tree.join("first"))?.nlink(), 2);
+    assert_eq!(fs::read(tree.join("sub/alias"))?, b"linked");
+    for i in 0..2048u32 {
+        assert_eq!(fs::read(tree.join(format!("f{i}")))?, i.to_le_bytes());
+    }
+    Ok(())
+}
+
+#[test]
+fn streaming_cancel_stops_removing_a_tree_moved_during_cleanup() -> std::io::Result<()> {
+    for container in ["tree", "preparation", "recovery"] {
+        let mut f = Fixture::new();
+        f.request.scope = Scope::Selected(vec!["Code".into()]);
+        f.request.stream_copy = true;
+        let source = f.request.source.join("Code");
+        fs::create_dir(&source)?;
+        for i in 0..2304 {
+            fs::write(source.join(format!("f{i:04}")), i.to_string())?;
+        }
+        let job = f.approve();
+        let prep = f.recovery.join(format!(".whisk-preparing-{}", job.id()));
+        let tree = prep.join("tree");
+        let last = tree.join("Code/f2047");
+        let moving = match container {
+            "tree" => &tree,
+            "preparation" => &prep,
+            _ => &f.recovery,
+        };
+        let moved = f.recovery.with_file_name("moved");
+        let mut watcher = None;
+        let failure = job.execute_with_totals(&f.request, &f.recovery, |_| {
+            if watcher.is_some() || !last.try_exists().unwrap() {
+                return;
+            }
+            let (ready, start) = std::sync::mpsc::sync_channel(0);
+            let marker = last.clone();
+            let from = moving.clone();
+            let to = moved.clone();
+            watcher = Some(std::thread::spawn(move || {
+                assert!(marker.is_file());
+                ready.send(()).unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while marker.try_exists().unwrap() {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                fs::rename(from, to).unwrap();
+            }));
+            start.recv().unwrap();
+            f.cancel.cancel();
+        });
+        watcher.unwrap().join().unwrap();
+        let err = failure.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert!(!whisk::sync::is_unpublished(&err));
+        let remaining = moved.join(tree.strip_prefix(moving).unwrap()).join("Code");
+        assert!(remaining.join("f0000").is_file(), "{container}: {err}");
+        assert_eq!(fs::read(remaining.join("f0000"))?, b"0");
+        assert_eq!(fs::read(source.join("f0000"))?, b"0");
+        assert_eq!(fs::read_dir(&f.request.destination)?.count(), 0);
+        let intent = prep.join("intent");
+        assert!(intent
+            .strip_prefix(moving)
+            .map_or(intent.is_file(), |p| moved.join(p).is_file()));
+    }
+    Ok(())
+}
+
+#[test]
+fn streaming_cancel_preserves_unrecognized_private_files() -> std::io::Result<()> {
+    for (count, alias) in [(256, false), (256, true), (2048, false), (2048, true)] {
+        let mut f = Fixture::new();
+        f.request.scope = Scope::Selected(vec!["Code".into()]);
+        f.request.stream_copy = true;
+        let tree = f.request.source.join("Code");
+        fs::create_dir(&tree)?;
+        for i in 0..count + 256 {
+            fs::write(tree.join(format!("f{i:04}")), b"original")?;
+        }
+        let job = f.approve();
+        let preparation = f.recovery.join(format!(".whisk-preparing-{}", job.id()));
+        let slot = preparation.join("tree/Code");
+        let name = format!("f{:04}", count / 2);
+        let private = slot.join(&name);
+        let last = slot.join(format!("f{:04}", count - 1));
+        let outside = f.request.source.join("outside");
+        let mut stopped = false;
+        let result = job.execute_with_totals(&f.request, &f.recovery, |_| {
+            if !stopped && last.try_exists().unwrap() {
+                assert_eq!(fs::read_dir(&slot).unwrap().count(), count);
+                assert_eq!(fs::read(&private).unwrap(), b"original");
+                if alias {
+                    fs::hard_link(&private, &outside).unwrap();
+                } else {
+                    fs::rename(&private, &outside).unwrap();
+                    fs::write(&private, b"unrecognized").unwrap();
+                }
+                stopped = true;
+                f.cancel.cancel();
+            }
+        });
+        assert!(stopped);
+        let error = result.unwrap_err();
+        assert!(!whisk::sync::is_unpublished(&error));
+        assert_eq!(fs::read_dir(&f.request.destination)?.count(), 0);
+        assert_eq!(fs::read(&outside)?, b"original");
+        assert_eq!(fs::read(tree.join(name))?, b"original");
+        let expected: &[u8] = if alias { b"original" } else { b"unrecognized" };
+        assert_eq!(fs::read(&private)?, expected);
+        assert!(preparation.join("intent").is_file());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "release timing of checked cleanup on disposable storage"]
+fn streaming_cancel_after_many_private_files() -> std::io::Result<()> {
+    for count in [128, 256, 512, 1_024, 2_048, 8_192, 32_768] {
+        let mut f = Fixture::new();
+        f.request.scope = Scope::Selected(vec!["Code".into()]);
+        f.request.stream_copy = true;
+        f.request.verify_content = false;
+        let tree = f.request.source.join("Code");
+        fs::create_dir(&tree)?;
+        for i in 0..count + 256 {
+            fs::write(tree.join(format!("f{i:06}")), i.to_string())?;
+        }
+        for _ in 0..3 {
+            f.cancel = Cancellation::default();
+            let job = f.approve();
+            let slot = f
+                .recovery
+                .join(format!(".whisk-preparing-{}/tree/Code", job.id()));
+            let last = slot.join(format!("f{:06}", count - 1));
+            let mut start = None;
+            let result = job.execute_with_totals(&f.request, &f.recovery, |_| {
+                if start.is_none() && last.try_exists().unwrap() {
+                    assert_eq!(fs::read_dir(&slot).unwrap().count(), count);
+                    assert_eq!(f.cancel.progress().phase, whisk::job::Phase::Streaming);
+                    assert!(!f.request.destination.join("Code").try_exists().unwrap());
+                    start = Some(std::time::Instant::now());
+                    f.cancel.cancel();
+                }
+            });
+            let elapsed = start.expect("cancellation point not reached").elapsed();
+            let error = result.unwrap_err();
+            assert!(whisk::sync::is_unpublished(&error), "{error}");
+            assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+            assert_eq!(fs::read_dir(&f.recovery)?.count(), 0);
+            assert_eq!(fs::read_dir(&f.request.destination)?.count(), 0);
+            assert_eq!(fs::read_dir(&tree)?.count(), count + 256);
+            for i in 0..count + 256 {
+                assert_eq!(
+                    fs::read(tree.join(format!("f{i:06}")))?,
+                    i.to_string().as_bytes()
+                );
+            }
+            println!(
+                "staged={count} cleanup_ms={:.3}",
+                elapsed.as_secs_f64() * 1e3
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn streaming_withdraws_an_unlisted_subtree_and_keeps_its_sibling() -> std::io::Result<()> {
+    let mut f = Fixture::new();
+    f.request.scope = Scope::Selected(vec!["Code".into()]);
+    f.request.stream_copy = true;
+    let tree = f.request.source.join("Code");
+    fs::create_dir_all(tree.join("a"))?;
+    fs::create_dir_all(tree.join("z"))?;
+    fs::write(tree.join("z/keep"), b"keep")?;
+    // Block further discovery on the one-page queue until the receiver
+    // sees the first page. Only the name of "a" has been offered.
+    for i in 0..512 {
+        fs::write(tree.join(format!("b{i}")), b"x")?;
+    }
+    let job = f.approve();
+    let id = job.id().to_owned();
+    let mut removed = false;
+    let receipt = job.execute_with_totals(&f.request, &f.recovery, |totals| {
+        if !removed && totals.entries > 1 {
+            fs::remove_dir(tree.join("a")).unwrap();
+            removed = true;
+        }
+    })?;
+    assert!(removed && receipt.complete());
+    assert_eq!((receipt.published, receipt.published_bytes), (515, 516));
+    assert_eq!(receipt.skipped.len(), 1);
+    assert_eq!(receipt.skipped[0].path, PathBuf::from("Code/a"));
+    assert!(!f.request.destination.join("Code/a").try_exists()?);
+    assert_eq!(
+        fs::read(f.request.destination.join("Code/z/keep"))?,
+        b"keep"
+    );
+    assert_eq!(
+        inspect_copy(&f.request.destination, &f.recovery, &id)?,
+        receipt
+    );
+    Ok(())
+}
+
+#[test]
+fn changed_reservation_during_discovery_preserves_private_evidence() -> std::io::Result<()> {
+    let mut f = Fixture::new();
+    f.request.scope = Scope::Selected(vec!["Code".into()]);
+    f.request.stream_copy = true;
+    fs::create_dir(f.request.source.join("Code"))?;
+    fs::write(f.request.source.join("Code/file"), b"private")?;
+    let job = f.approve();
+    let dir = f.recovery.join(format!(".whisk-preparing-{}", job.id()));
+    let intent = dir.join("intent");
+    let mut changed = false;
+    let result = job.execute_with_totals(&f.request, &f.recovery, |totals| {
+        if !changed && totals.entries > 1 {
+            fs::write(&intent, b"changed").unwrap();
+            changed = true;
+        }
+    });
+    assert!(changed);
+    assert!(!whisk::sync::is_unpublished(&result.unwrap_err()));
+    assert!(!f.request.destination.join("Code").try_exists()?);
+    assert_eq!(fs::read(intent)?, b"changed");
+    assert_eq!(fs::read(dir.join("tree/Code/file"))?, b"private");
+    Ok(())
+}
+
+#[test]
+fn interrupted_discovery_has_inspectable_read_only_reservation() -> std::io::Result<()> {
+    let mut f = Fixture::new();
+    f.request.scope = Scope::Selected(vec!["Code".into()]);
+    f.request.stream_copy = true;
+    let tree = f.request.source.join("Code");
+    fs::create_dir(&tree)?;
+    for i in 0..270 {
+        fs::write(tree.join(i.to_string()), b"file")?;
+    }
+    let job = f.approve();
+    let id = job.id().to_owned();
+    let folder = f.recovery.join(format!(".whisk-preparing-{id}"));
+    let slot = folder.join("tree/Code/0");
+    let stopped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        job.execute_with_totals(&f.request, &f.recovery, |_| {
+            if slot.exists() {
+                panic!("interrupt during private staging");
+            }
+        })
+    }));
+    assert!(stopped.is_err());
+    let dest = &f.request.destination;
+    let report = whisk::sync::inspect_recovery(dest, &f.recovery, &id)?;
+    assert!(!report.outcome.complete() && !report.outcome.pending && !report.disposable);
+    assert_eq!(report.outcome.uncertain, 1);
+    let staged = slot.parent().unwrap();
+    let count = fs::read_dir(staged)?.count();
+    assert!(count > 0);
+    assert_eq!(report.retained_count, count + 1);
+    assert_eq!(report.retained_bytes, count as u64 * 4);
+    let nested = staged.join("nested");
+    fs::create_dir(&nested)?;
+    fs::hard_link(&slot, nested.join("alias"))?;
+    std::os::unix::fs::symlink("/outside", nested.join("link"))?;
+    fs::write(nested.join("data"), b"more")?;
+    let report = whisk::sync::inspect_recovery(dest, &f.recovery, &id)?;
+    assert_eq!(report.retained_count, count + 5);
+    assert_eq!(report.retained_bytes, count as u64 * 4 + 8 + 4);
+    assert_eq!(
+        report.entries.page(0, 1)?[0].retained,
+        Some(report.retained_bytes)
+    );
+    assert_eq!(
+        report.entries.page(0, 1)?[0].path,
+        std::path::Path::new("Code")
+    );
+    use whisk::sync::RecoveryAction;
+    for action in [
+        RecoveryAction::Acknowledge,
+        RecoveryAction::ArchiveUncertain,
+        RecoveryAction::DisposeComplete,
+    ] {
+        let inspected = whisk::sync::inspect_recovery(dest, &f.recovery, &id)?;
+        assert!(whisk::sync::manage_recovery(dest, &f.recovery, &id, inspected, action).is_err());
+    }
+    assert!(!dest.join("Code").exists());
+    assert_eq!(fs::read(&slot)?, b"file");
+    fs::write(folder.join("intent"), b"broken")?;
+    assert!(inspect_copy(dest, &f.recovery, &id).is_err());
+    assert_eq!(fs::read(slot)?, b"file");
+    Ok(())
+}
+
+#[test]
 fn publish_only_reviewed_files_and_query_after_lost_acknowledgment() {
     let mut f = Fixture::new();
     fs::write(f.request.source.join("two\nnames"), b"second").unwrap();
@@ -657,6 +1215,11 @@ fn require_private_disjoint_storage_and_no_outstanding_journal() {
     assert!(f.approve().execute(&f.request, &f.recovery).is_err());
     fs::set_permissions(&f.recovery, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(f.recovery.join(".stage-unresolved"), b"inspect").unwrap();
-    assert!(f.approve().execute(&f.request, &f.recovery).is_err());
+    let error = f.approve().execute(&f.request, &f.recovery).unwrap_err();
+    assert!(error.to_string().contains(".stage-"), "{error}");
+    assert_eq!(
+        fs::read(f.recovery.join(".stage-unresolved")).unwrap(),
+        b"inspect"
+    );
     assert!(!f.request.destination.join("one").exists());
 }

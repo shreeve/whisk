@@ -283,6 +283,15 @@ impl Incoming {
         Self::read(r, 1)
     }
 
+    pub(super) fn non_regular(r: &mut impl Read, kind: super::Kind) -> io::Result<Self> {
+        match kind {
+            super::Kind::Dir => Self::read(r, 2),
+            #[cfg(target_os = "macos")]
+            super::Kind::Link => Self::read(r, 3),
+            _ => Err(unsupported()),
+        }
+    }
+
     fn read(r: &mut impl Read, kind: u8) -> io::Result<Self> {
         let wanted = Record::read(r, kind)?;
         #[cfg(target_os = "macos")]
@@ -314,6 +323,8 @@ impl Incoming {
         destination: Destination<'_>,
         cancel: &Cancellation,
     ) -> io::Result<()> {
+        #[cfg(feature = "profile-sync")]
+        let _timer = crate::profile::Timer::start(&crate::profile::METADATA_APPLY_NS);
         if self.kind != destination.kind {
             return Err(invalid());
         }

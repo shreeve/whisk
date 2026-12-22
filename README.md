@@ -137,7 +137,7 @@ Remote-to-remote copies and ignore files are planned.
 
 ## Development
 
-The [Whisk 0.4 Rust library](docs/engine.md) compares and executes reviewed Copy, Update, and Mirror jobs on local storage, SSH, and verified Thunderbolt. PairSync links the library and supplies a [matching private helper](docs/engine.md#peer-and-packaging-boundary). The development CLI supports addition-only copy.
+The [Whisk 0.4 Rust library](docs/engine.md) compares and executes reviewed Copy, Update, and Mirror jobs on local storage, SSH, and verified Thunderbolt. PairSync links the library and supplies a [matching private helper](docs/engine.md#peer-and-packaging-boundary). For one selected new writable folder, [streaming Copy](docs/engine.md#streaming-copy) stages files as the source scans and publishes the checked folder in one step. The development CLI supports addition-only copy.
 
 Start with [HANDOFF.md](HANDOFF.md) for the source map, integration contracts, and test matrix. See the [macOS release guide](docs/releasing.md) for packaging, signing and updating the Homebrew cask.
 

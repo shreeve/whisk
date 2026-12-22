@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
-pub(super) const PROTOCOL: &str = concat!("pairsync/", env!("CARGO_PKG_VERSION"), "/engine-11");
+pub(super) const PROTOCOL: &str = concat!("pairsync/", env!("CARGO_PKG_VERSION"), "/engine-13");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Route {
@@ -46,6 +46,24 @@ fn endpoint(address: &str) -> Option<(IpAddr, Option<&str>)> {
         return None;
     }
     Some((IpAddr::V6(ip), Some(zone)))
+}
+
+fn route_error(error: io::Error) -> io::Error {
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EHOSTUNREACH | libc::ENETUNREACH)
+    ) {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "Couldn’t reach the other Mac over Thunderbolt. Check the cable and Local Network access. \
+                 To try SSH, turn off “Use a verified Thunderbolt data connection” in PairSync Settings → Sync \
+                 and try again. {error}"
+            ),
+        )
+    } else {
+        error
+    }
 }
 
 impl Connection {
@@ -113,7 +131,7 @@ impl Connection {
                 let bridge = bridge.unwrap();
                 ssh.write_all(&[Mode::Direct as u8])?;
                 ssh.write_all(&bridge.ip.octets())?;
-                Some(direct::pinned(&mut ssh, &bridge, peer, cancel)?)
+                Some(direct::pinned(&mut ssh, &bridge, peer, cancel).map_err(route_error)?)
             }
         };
         wire::expect(&mut ssh, b"RDY!")?;
@@ -176,6 +194,16 @@ impl Connection {
         }
     }
 
+    // Terminal read only. The SSH reader may already have the next request
+    // or part of the receiver's response buffered, even with a TLS payload.
+    pub(crate) fn failure_reader(&mut self, error: &io::Error) -> Option<impl Read + '_> {
+        let Control::Client(ssh) = &mut self.control else {
+            return None;
+        };
+        let buffered = io::Cursor::new(ssh.buffer().to_vec());
+        Some(buffered.chain(ssh.get_mut().failure_reader(error)?))
+    }
+
     pub(crate) fn finish(self) -> io::Result<()> {
         match self.control {
             Control::Client(ssh) => {
@@ -224,6 +252,32 @@ impl Write for Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_route_failure_keeps_the_diagnostic_and_suggests_ssh() {
+        for code in [libc::EHOSTUNREACH, libc::ENETUNREACH] {
+            let error = io::Error::from_raw_os_error(code);
+            let diagnostic = error.to_string();
+            let kind = error.kind();
+            let failure = route_error(error);
+            assert_eq!(failure.kind(), kind);
+            let message = failure.to_string();
+            for detail in [
+                "Thunderbolt",
+                "Local Network",
+                "SSH",
+                "Settings → Sync",
+                &diagnostic,
+            ] {
+                assert!(message.contains(detail), "{message}");
+            }
+        }
+        let cancelled = route_error(io::Error::from(io::ErrorKind::Interrupted));
+        assert_eq!(cancelled.kind(), io::ErrorKind::Interrupted);
+        assert!(!cancelled.to_string().contains("SSH"));
+        let rejected = route_error(io::Error::other("unexpected pinned SSH endpoint"));
+        assert_eq!(rejected.to_string(), "unexpected pinned SSH endpoint");
+    }
 
     #[test]
     fn scoped_link_local_addresses_keep_their_pin() {

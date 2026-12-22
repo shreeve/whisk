@@ -42,6 +42,340 @@ impl Pair {
     }
 }
 
+fn protected_root(excluded: bool) -> Pair {
+    let mut p = Pair::new();
+    p.request.mode = Mode::Mirror;
+    let name = p.request.source.join("protected");
+    if excluded {
+        p.request.excluded.push("protected".into());
+        fs::write(name, b"excluded").unwrap();
+    } else {
+        assert!(std::process::Command::new("mkfifo")
+            .arg(name)
+            .status()
+            .unwrap()
+            .success());
+    }
+    fs::write(p.request.destination.join("extra"), b"keep").unwrap();
+    p
+}
+
+#[test]
+fn review_boundary_mirror_protected_roots_require_empty_consent() {
+    for excluded in [false, true] {
+        let p = protected_root(excluded);
+        let review = p.request.compare(&Cancellation::default()).unwrap();
+        assert_eq!(review.summary().deletions, 1);
+        assert!(review.summary().empty_source);
+        let mut consent = SyncAuthorization {
+            quiescent: true,
+            deletions: 1,
+            confirm_empty: false,
+        };
+        assert!(review.approve_sync(&p.request, consent).is_err());
+        consent.confirm_empty = true;
+        let job = p
+            .request
+            .compare(&Cancellation::default())
+            .unwrap()
+            .approve_sync(&p.request, consent)
+            .unwrap();
+        assert!(job.execute(&p.request, &p.recovery).unwrap().complete());
+        assert!(!p.request.destination.join("extra").exists());
+    }
+}
+
+#[test]
+fn review_boundary_mirror_protected_roots_are_not_live_witnesses() {
+    for excluded in [false, true] {
+        let p = protected_root(excluded);
+        let extra = p.request.destination.join("extra");
+        let live = p.request.source.join("transferable");
+        fs::write(&live, b"witness").unwrap();
+        let job = p.approve(1);
+        fs::remove_file(live).unwrap();
+        assert!(job.execute(&p.request, &p.recovery).is_err());
+        assert_eq!(fs::read(extra).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn review_boundary_mirror_destination_equivalence_protects_exclusions_and_conflicts() {
+    let mut p = Pair::new();
+    p.request.mode = Mode::Mirror;
+    let (src, dst) = (&p.request.source, &p.request.destination);
+    fs::create_dir(dst.join("FOO")).unwrap();
+    fs::write(dst.join("FOO/child"), b"keep").unwrap();
+    fs::write(src.join("witness"), b"copy").unwrap();
+    let aliases = dst.join("foo").exists();
+    p.request.excluded.push("foo".into());
+    let result = p.request.compare(&Cancellation::default());
+    assert_eq!(result.is_err(), aliases);
+    p.request.excluded.clear();
+    fs::write(src.join("foo"), b"privileged").unwrap();
+    fs::set_permissions(src.join("foo"), fs::Permissions::from_mode(0o4700)).unwrap();
+    let result = p.request.compare(&Cancellation::default());
+    assert_eq!(result.is_err(), aliases || cfg!(target_os = "macos"));
+    assert_eq!(fs::read(dst.join("FOO/child")).unwrap(), b"keep");
+}
+
+#[test]
+fn skip_conflicts_rechecks_exact_scope_and_protects_aliases_and_subtrees() {
+    use whisk::sync::{Action, Reason};
+    let mut p = Pair::new();
+    p.request.mode = Mode::Mirror;
+    let (src, dst) = (&p.request.source, &p.request.destination);
+    fs::write(src.join("incoming"), b"new").unwrap();
+    fs::write(src.join("blocked"), b"source").unwrap();
+    fs::hard_link(src.join("blocked"), src.join("alias")).unwrap();
+    fs::create_dir_all(dst.join("blocked/sub")).unwrap();
+    fs::write(dst.join("blocked/sub/child"), b"keep").unwrap();
+    fs::create_dir(dst.join("extra")).unwrap();
+    fs::hard_link(dst.join("blocked/sub/child"), dst.join("extra/link")).unwrap();
+    fs::write(dst.join("extra/remove"), b"remove").unwrap();
+    let compare = || p.request.compare(&Cancellation::default()).unwrap();
+    let auth = SyncAuthorization {
+        quiescent: true,
+        deletions: 1,
+        confirm_empty: false,
+    };
+    assert_eq!(compare().summary().conflicts, 2);
+    assert!(compare().approve_sync(&p.request, auth).is_err());
+    assert!(compare().skip_conflicts(&p.request, 1).is_err());
+    let mut stale = p.request.clone();
+    stale.pane_revisions[0] += 1;
+    assert!(compare().skip_conflicts(&stale, 2).is_err());
+    let old = compare();
+    fs::write(src.join("incoming"), b"edited").unwrap();
+    assert!(old.skip_conflicts(&p.request, 2).is_err());
+    let reduce = || compare().skip_conflicts(&p.request, 2).unwrap();
+    let review = reduce();
+    assert_eq!(review.summary().conflicts, 0);
+    assert_eq!(review.summary().skipped_conflicts, 3);
+    assert_eq!(review.summary().bytes_to_copy, 6);
+    assert_eq!(review.summary().deletions, 1);
+    let rows = review.page(0, 100).unwrap();
+    assert!(!rows.iter().any(|r| r.path.starts_with("blocked/sub")));
+    assert!(rows.iter().any(|r| r.path == std::path::Path::new("extra")
+        && r.action == Action::Protect
+        && r.reason == Reason::ProtectedChild));
+    assert!(review
+        .approve_sync(
+            &p.request,
+            SyncAuthorization {
+                deletions: 2,
+                ..auth
+            }
+        )
+        .is_err());
+    let job = reduce().approve_sync(&p.request, auth).unwrap();
+    let id = job.id().to_owned();
+    let result = job.execute(&p.request, &p.recovery).unwrap();
+    assert!(result.complete());
+    assert_eq!(result.published, 2);
+    assert_eq!(result.skipped.len(), 3);
+    assert_eq!(result.skipped[0].kind, "conflict alias");
+    assert_eq!(result.skipped[1].kind, "conflict");
+    assert_eq!(result.skipped[2].kind, "conflict");
+    assert_eq!(inspect_copy(dst, &p.recovery, &id).unwrap(), result);
+    assert_eq!(fs::read(dst.join("incoming")).unwrap(), b"edited");
+    assert!(!dst.join("extra/remove").exists());
+    assert!(!dst.join("alias").exists());
+    assert_eq!(fs::read(dst.join("blocked/sub/child")).unwrap(), b"keep");
+    assert_eq!(fs::metadata(dst.join("extra/link")).unwrap().nlink(), 2);
+}
+
+#[test]
+fn skip_conflicts_keeps_complete_groups_and_the_original_selection() {
+    let mut p = Pair::new();
+    p.request.mode = Mode::Copy;
+    p.request.scope = Scope::Selected(vec!["a".into(), "b".into(), "occupied".into()]);
+    let (src, dst) = (&p.request.source, &p.request.destination);
+    fs::write(src.join("a"), b"copy").unwrap();
+    fs::hard_link(src.join("a"), src.join("b")).unwrap();
+    fs::write(src.join("unselected"), b"outside").unwrap();
+    fs::write(src.join("occupied"), b"source").unwrap();
+    fs::write(dst.join("occupied"), b"keep").unwrap();
+    let review = p
+        .request
+        .compare(&Cancellation::default())
+        .unwrap()
+        .skip_conflicts(&p.request, 1)
+        .unwrap();
+    assert_eq!(review.summary().skipped_conflicts, 1);
+    let job = review.approve_copy(&p.request).unwrap();
+    let receipt = job.execute(&p.request, &p.recovery).unwrap();
+    assert!(receipt.complete());
+    assert_eq!(receipt.published, 2);
+    assert_eq!(fs::read(dst.join("a")).unwrap(), b"copy");
+    assert_eq!(
+        fs::metadata(dst.join("a")).unwrap().ino(),
+        fs::metadata(dst.join("b")).unwrap().ino()
+    );
+    assert!(!dst.join("unselected").exists());
+    assert_eq!(fs::read(dst.join("occupied")).unwrap(), b"keep");
+}
+
+#[test]
+fn unrelated_conflict_preserves_selected_links_and_unchanged_matches() {
+    use whisk::sync::Action;
+    for mode in [Mode::Copy, Mode::Update, Mode::Mirror] {
+        let mut p = Pair::new();
+        p.request.mode = mode;
+        let (src, dst) = (&p.request.source, &p.request.destination);
+        fs::write(src.join("a"), b"copy").unwrap();
+        fs::hard_link(src.join("a"), src.join("outside")).unwrap();
+        fs::write(src.join("blocked"), b"source").unwrap();
+        fs::create_dir(dst.join("blocked")).unwrap();
+        let mut names = vec!["a".into(), "blocked".into()];
+        if mode != Mode::Copy {
+            names.push("equal".into());
+            fs::write(src.join("equal"), b"same").unwrap();
+            fs::hard_link(src.join("equal"), src.join("another")).unwrap();
+            fs::copy(src.join("equal"), dst.join("equal")).unwrap();
+            for root in [src, dst] {
+                filetime::set_file_mtime(
+                    root.join("equal"),
+                    filetime::FileTime::from_unix_time(1_700_000_000, 0),
+                )
+                .unwrap();
+            }
+        }
+        p.request.scope = Scope::Selected(names);
+        let review = p
+            .request
+            .compare(&Cancellation::default())
+            .unwrap()
+            .skip_conflicts(&p.request, 1)
+            .unwrap();
+        assert_eq!(review.summary().skipped_conflicts, 1, "{mode:?}");
+        let rows = review.page(0, 3).unwrap();
+        assert_eq!(rows[0].action, Action::Add);
+        assert_eq!(rows[1].action, Action::Protect);
+        let job = if mode == Mode::Copy {
+            review.approve_copy(&p.request).unwrap()
+        } else {
+            assert_eq!(rows[2].action, Action::Skip);
+            review
+                .approve_sync(&p.request, SyncAuthorization::default())
+                .unwrap()
+        };
+        let receipt = job.execute(&p.request, &p.recovery).unwrap();
+        assert!(receipt.complete());
+        assert_eq!((receipt.published, receipt.skipped.len()), (1, 1));
+        assert_eq!(fs::read(dst.join("a")).unwrap(), b"copy");
+        assert_eq!(dst.join("a").metadata().unwrap().nlink(), 1);
+        assert!(!dst.join("outside").exists());
+        assert!(dst.join("blocked").is_dir());
+    }
+}
+
+#[test]
+fn conflict_subtree_can_hide_a_source_alias() {
+    let p = Pair::new();
+    let (src, dst) = (&p.request.source, &p.request.destination);
+    fs::write(src.join("a"), b"keep").unwrap();
+    fs::create_dir(src.join("blocked")).unwrap();
+    fs::hard_link(src.join("a"), src.join("blocked/alias")).unwrap();
+    fs::write(dst.join("blocked"), b"untouched").unwrap();
+    let review = p
+        .request
+        .compare(&Cancellation::default())
+        .unwrap()
+        .skip_conflicts(&p.request, 1)
+        .unwrap();
+    assert_eq!(review.summary().skipped_conflicts, 2);
+    assert_eq!(review.summary().bytes_to_copy, 0);
+    assert_eq!(
+        review.page(0, 1).unwrap()[0].reason,
+        whisk::sync::Reason::ConflictAlias
+    );
+}
+
+#[test]
+fn skip_conflicts_never_counts_a_protected_name_as_a_live_mirror_witness() {
+    let mut p = Pair::new();
+    p.request.mode = Mode::Mirror;
+    let (src, dst) = (&p.request.source, &p.request.destination);
+    fs::write(src.join("blocked"), b"source").unwrap();
+    fs::create_dir(dst.join("blocked")).unwrap();
+    fs::write(src.join("remaining"), b"only surviving name").unwrap();
+    fs::write(dst.join("remove"), b"extra").unwrap();
+    let review = p
+        .request
+        .compare(&Cancellation::default())
+        .unwrap()
+        .skip_conflicts(&p.request, 1)
+        .unwrap();
+    assert!(!review.summary().empty_source);
+    let job = review
+        .approve_sync(
+            &p.request,
+            SyncAuthorization {
+                quiescent: true,
+                deletions: 1,
+                confirm_empty: false,
+            },
+        )
+        .unwrap();
+    fs::remove_file(src.join("remaining")).unwrap();
+    assert!(job.execute(&p.request, &p.recovery).is_err());
+    assert_eq!(fs::read(dst.join("remove")).unwrap(), b"extra");
+}
+
+#[test]
+fn skip_conflicts_drops_parent_timestamp_restore_for_withheld_alias() {
+    let p = Pair::new();
+    let (src, dst) = (&p.request.source, &p.request.destination);
+    fs::create_dir(src.join("folder")).unwrap();
+    fs::create_dir(dst.join("folder")).unwrap();
+    fs::write(src.join("blocked"), b"source").unwrap();
+    fs::create_dir(dst.join("blocked")).unwrap();
+    fs::hard_link(src.join("blocked"), src.join("folder/alias")).unwrap();
+    for root in [src, dst] {
+        filetime::set_file_mtime(
+            root.join("folder"),
+            filetime::FileTime::from_unix_time(1_700_000_000, 0),
+        )
+        .unwrap();
+    }
+    let review = p
+        .request
+        .compare(&Cancellation::default())
+        .unwrap()
+        .skip_conflicts(&p.request, 1)
+        .unwrap();
+    let folder = review.page(1, 1).unwrap().pop().unwrap();
+    assert_eq!(folder.path, PathBuf::from("folder"));
+    assert_eq!(folder.action, whisk::sync::Action::Skip);
+}
+
+#[test]
+fn skip_conflicts_requires_empty_consent_when_only_protected_source_remains() {
+    let mut p = Pair::new();
+    p.request.mode = Mode::Mirror;
+    fs::write(p.request.source.join("blocked"), b"source").unwrap();
+    fs::create_dir(p.request.destination.join("blocked")).unwrap();
+    fs::write(p.request.destination.join("remove"), b"extra").unwrap();
+    let review = p
+        .request
+        .compare(&Cancellation::default())
+        .unwrap()
+        .skip_conflicts(&p.request, 1)
+        .unwrap();
+    assert!(review.summary().empty_source);
+    assert!(review
+        .approve_sync(
+            &p.request,
+            SyncAuthorization {
+                quiescent: true,
+                deletions: 1,
+                confirm_empty: false,
+            }
+        )
+        .is_err());
+}
+
 #[test]
 fn update_add_replace_and_metadata_without_copying_matched_data() {
     let mut p = Pair::new();

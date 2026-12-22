@@ -46,8 +46,11 @@ fn measure_reviewed_bridge() -> io::Result<()> {
         )
     };
     let mixed = var("BENCH_MIXED") == "1";
+    let stream = env::var("BENCH_STREAM").as_deref() == Ok("1");
     let scope = if mixed {
         Scope::Selected(vec!["mixed".into()])
+    } else if stream {
+        Scope::Selected(vec!["dense".into()])
     } else {
         Scope::All
     };
@@ -55,7 +58,7 @@ fn measure_reviewed_bridge() -> io::Result<()> {
     request.mode = Mode::Copy;
     let count: usize = var("BENCH_COUNT").parse().unwrap();
     let size: u64 = var("BENCH_SIZE").parse().unwrap();
-    let entries = count + if mixed { 201 } else { 0 };
+    let entries = count + if mixed { 201 } else { usize::from(stream) };
     let full = size + if mixed { 2_000 * 16_384 } else { 0 };
     if let Ok(repeats) = env::var("BENCH_COMPARE") {
         request.mode = Mode::Update;
@@ -83,16 +86,22 @@ fn measure_reviewed_bridge() -> io::Result<()> {
         }
         return Ok(());
     }
+    request.stream_copy = stream;
     let start = Instant::now();
     let cancel = Cancellation::default();
     let review = endpoint.compare(&request, &cancel)?;
     assert!(matches!(review.transport(), Transport::Thunderbolt(_, ip) if ip == peer));
-    assert_eq!(review.summary().bytes_to_copy, size);
-    assert_eq!(review.len(), entries);
+    assert_eq!(review.summary().streaming, stream);
+    assert_eq!(
+        review.summary().bytes_to_copy,
+        if stream { 0 } else { size }
+    );
+    assert_eq!(review.len(), if stream { 1 } else { entries });
     for (index, row) in review.rows().enumerate() {
         let row = row?;
         assert_eq!(row.action, Action::Add);
         let path = match index {
+            0 if stream && !mixed => "dense".to_owned(),
             _ if !mixed => format!("file{index:04}"),
             0 => "mixed".to_owned(),
             1..=200 => format!("mixed/g{:03}", index - 1),

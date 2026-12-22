@@ -24,6 +24,7 @@ pub enum Phase {
     Staging,
     Publishing,
     Verifying,
+    Streaming,
 }
 
 #[derive(Debug, Default)]
@@ -37,6 +38,29 @@ struct State {
 /// for the controller and workers. No signals or process-wide state are needed.
 #[derive(Clone, Debug, Default)]
 pub struct Cancellation(Arc<State>);
+
+#[test]
+fn streaming_progress_can_outpace_the_last_receiver_snapshot() {
+    let cancel = Cancellation::default();
+    // A second page with a long file can arrive inside the 100 ms
+    // reporting interval. The prior page's budget must not stall the UI.
+    cancel.report(Progress {
+        phase: Phase::Streaming,
+        bytes: 8,
+        processed: 8,
+        ..Progress::default()
+    });
+    cancel.advance(1_048_576);
+    assert_eq!(cancel.progress().processed, 1_048_584);
+    assert!(cancel.progress().bytes >= cancel.progress().processed);
+    cancel.report(Progress {
+        phase: Phase::Staging,
+        bytes: 16,
+        ..Progress::default()
+    });
+    cancel.advance(24);
+    assert_eq!(cancel.progress().processed, 16);
+}
 
 impl Cancellation {
     pub fn cancel(&self) {
@@ -76,6 +100,12 @@ impl Cancellation {
 
     pub(crate) fn advance(&self, bytes: usize) {
         let mut p = self.0.progress.lock().unwrap_or_else(|e| e.into_inner());
-        p.processed = p.processed.saturating_add(bytes as u64).min(p.bytes);
+        let advanced = p.processed.saturating_add(bytes as u64);
+        if p.phase == Phase::Streaming {
+            // The sender can be a page ahead of a throttled PROG frame.
+            // The next receiver snapshot accounts for retries and withdrawals.
+            p.bytes = p.bytes.max(advanced);
+        }
+        p.processed = advanced.min(p.bytes);
     }
 }

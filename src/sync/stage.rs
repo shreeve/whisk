@@ -1,5 +1,6 @@
 //! Construct one addition in the caller's private, pinned staging directory.
-//! The caller accounts for the slot even on failure. Never remove it here.
+//! The caller accounts for completed slots. Only discard a partial payload
+//! after checking the private name against the open single-link file.
 use super::scan::{self, Kind, Stamp};
 use crate::job::Cancellation;
 use filetime::{set_file_handle_times, FileTime};
@@ -88,7 +89,8 @@ pub(super) fn with_private_file<T>(
 ) -> io::Result<T> {
     with_close(file, |file| {
         let result = work(file);
-        // Cancellation and a broken stream leave an incomplete payload.
+        // Cancellation, a broken stream, or storage exhaustion can leave
+        // an incomplete payload. Require the same pinned single-link name.
         // Preserve a failed inspection as evidence even for our own file.
         if result.as_ref().is_err_and(|e| {
             matches!(
@@ -99,7 +101,7 @@ pub(super) fn with_private_file<T>(
                     | io::ErrorKind::UnexpectedEof
                     | io::ErrorKind::BrokenPipe
                     | io::ErrorKind::TimedOut
-            )
+            ) || matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))
         }) {
             if let Ok(stat) = fs::fstat(file) {
                 if let Ok(stamp) = scan::metadata(stat) {
@@ -109,6 +111,48 @@ pub(super) fn with_private_file<T>(
         }
         result
     })
+}
+
+#[test]
+fn exhausted_storage_discards_only_the_open_single_link_slot() -> io::Result<()> {
+    use std::io::Write;
+    for code in [libc::ENOSPC, libc::EDQUOT] {
+        for change in ["none", "substitute", "alias"] {
+            let temp = tempfile::tempdir()?;
+            let dir = File::open(temp.path())?;
+            let path = temp.path().join("slot");
+            let other = temp.path().join("other");
+            let file = File::options().write(true).create_new(true).open(&path)?;
+            let result: io::Result<()> =
+                with_private_file(&dir, OsStr::new("slot"), file, |mut fd| {
+                    fd.write_all(b"partial")?;
+                    match change {
+                        "substitute" => {
+                            std::fs::rename(&path, &other)?;
+                            std::fs::write(&path, b"other")?;
+                        }
+                        "alias" => std::fs::hard_link(&path, &other)?,
+                        _ => {}
+                    }
+                    Err(io::Error::from_raw_os_error(code))
+                });
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(code));
+            if change == "none" {
+                assert!(!path.try_exists()?);
+            } else {
+                assert_eq!(std::fs::read(other)?, b"partial");
+                assert_eq!(
+                    std::fs::read(path)?,
+                    if change == "alias" {
+                        &b"partial"[..]
+                    } else {
+                        b"other"
+                    }
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn unsupported_seek(err: Errno) -> bool {
@@ -651,6 +695,8 @@ pub(super) fn regular(
         #[cfg(target_os = "linux")]
         let cloned = false;
         let staged = if cloned {
+            #[cfg(feature = "profile-sync")]
+            crate::profile::count(&crate::profile::CLONES, 1);
             let stamp = scan::lookup(stage_parent, slot)?;
             if stamp.links != 1 || (stamp.dev, stamp.ino) == (expected.dev, expected.ino) {
                 return Err(io::Error::other("unexpected cloned file identity"));

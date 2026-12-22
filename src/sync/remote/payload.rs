@@ -639,6 +639,10 @@ pub(super) struct Small {
 }
 
 impl Small {
+    pub(super) fn fits(stamp: &Stamp) -> bool {
+        stamp.kind == Kind::File && stamp.size <= SMALL as u64
+    }
+
     pub(super) fn receive(
         &mut self,
         io: &mut Connection,
@@ -647,7 +651,7 @@ impl Small {
         verify: bool,
         cancel: &Cancellation,
     ) -> io::Result<(Staged, Option<Frame>)> {
-        if stamp.kind != Kind::File || stamp.size > SMALL as u64 {
+        if !Self::fits(stamp) {
             return Err(invalid());
         }
         self.scratch.resize((stamp.size as usize).max(1), 0);
@@ -706,11 +710,47 @@ fn non_regular(
     slot: &OsStr,
     cancel: &Cancellation,
 ) -> io::Result<Stamp> {
+    // Finish the potentially blocking reply before creating any private name.
+    // An interrupted connection cannot supply a stamp for the cleanup pass.
     cancel.check()?;
+    let incoming = match &tag(io)? {
+        b"ATTR" => Some(attrs::Incoming::non_regular(io, stamp.kind)?),
+        #[cfg(target_os = "linux")]
+        b"NONE" if stamp.kind == Kind::Link => None,
+        _ => return Err(unsupported()),
+    };
+    expect(io, b"OKAY")?;
+    cancel.check()?;
+    install_non_regular(incoming, stamp, dir, slot, cancel)
+}
+
+fn install_non_regular(
+    incoming: Option<attrs::Incoming>,
+    stamp: &Stamp,
+    dir: &File,
+    slot: &OsStr,
+    cancel: &Cancellation,
+) -> io::Result<Stamp> {
+    let install = |file: Option<&File>, created: &Stamp| {
+        let result = match (incoming, file) {
+            (Some(attrs), Some(file)) => attrs.apply(attrs::Destination::new(file)?, cancel),
+            (None, None) => Ok(()),
+            _ => Err(unsupported()),
+        };
+        // apply can observe cancellation between creation and the first
+        // metadata write. Remove only an unchanged, exclusively created slot.
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::Interrupted)
+        {
+            stage::remove_slot(dir, slot, created)?;
+        }
+        result
+    };
     match stamp.kind {
         Kind::Dir => {
             let (file, actual) = tree::new_directory(dir, slot, stamp)?;
-            receive_metadata(io, Some(attrs::Destination::new(&file)?), cancel)?;
+            install(Some(&file), &actual)?;
             let live = scan::lookup(dir, slot)?;
             if (live.dev, live.ino, live.mode) != (actual.dev, actual.ino, actual.mode) {
                 return Err(invalid());
@@ -721,12 +761,12 @@ fn non_regular(
             use rustix::fs::{AtFlags, Timestamps, UTIME_OMIT};
             fs::symlinkat(stamp.target.as_deref().ok_or_else(invalid)?, dir, slot)?;
             let original = scan::lookup(dir, slot)?;
+            if original.kind != Kind::Link || original.links != 1 || original.target != stamp.target
+            {
+                return Err(invalid());
+            }
             let file = metadata_file(dir, slot, &original)?;
-            receive_metadata(
-                io,
-                file.as_ref().map(attrs::Destination::new).transpose()?,
-                cancel,
-            )?;
+            install(file.as_ref(), &original)?;
             #[cfg(target_os = "macos")]
             if scan::lookup(dir, slot)?.mode != stamp.mode {
                 fs::chmodat(
@@ -762,6 +802,107 @@ mod tests {
     use super::*;
     use std::io::Read;
     use tempfile::NamedTempFile;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cancelled_setgid_metadata_removes_the_probed_slot() -> io::Result<()> {
+        use std::os::unix::fs::{fchown, MetadataExt};
+        let tmp = tempfile::tempdir()?;
+        let root = File::open(tmp.path())?;
+        // Darwin inherits the parent's group. Trigger the setgid probe when
+        // the test account belongs to another group as well.
+        let groups = std::process::Command::new("/usr/bin/id")
+            .arg("-G")
+            .output()?;
+        assert!(groups.status.success());
+        // SAFETY: getegid takes no arguments.
+        let primary = unsafe { libc::getegid() };
+        if let Some(group) = String::from_utf8_lossy(&groups.stdout)
+            .split_whitespace()
+            .map(|s| s.parse::<u32>().unwrap())
+            .find(|&g| g != primary)
+        {
+            fchown(&root, None, Some(group))?;
+            assert_eq!(root.metadata()?.gid(), group);
+        }
+        let mut stamp = scan::metadata(fs::fstat(&root)?)?;
+        stamp.mode = 0o2700;
+        let mut data = Vec::new();
+        attrs::send(&mut data, &root)?;
+        let incoming = attrs::Incoming::non_regular(&mut data.as_slice(), Kind::Dir)?;
+        let cancel = Cancellation::default();
+        cancel.cancel();
+        let error = install_non_regular(Some(incoming), &stamp, &root, OsStr::new("slot"), &cancel)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}");
+        assert_eq!(std::fs::read_dir(tmp.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_metadata_leaves_no_unrecorded_private_slot() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = File::open(tmp.path())?;
+        std::fs::create_dir(tmp.path().join("folder"))?;
+        std::os::unix::fs::symlink("../absent//literal", tmp.path().join("link"))?;
+        for name in ["folder", "link"] {
+            let name = OsStr::new(name);
+            let stamp = scan::lookup(&root, name)?;
+            let mut data = Vec::new();
+            if let Some(file) = metadata_file(&root, name, &stamp)? {
+                data.extend_from_slice(b"ATTR");
+                attrs::send(&mut data, &file)?;
+            } else {
+                data.extend_from_slice(b"NONE");
+            }
+            for tail in [b"OKA".as_slice(), b"GONE", b"FAIL\0\0\0\x05stale"] {
+                let reply = [data.as_slice(), tail].concat();
+                let mut input = Connection::fixture(io::Cursor::new(reply));
+                non_regular(
+                    &mut input,
+                    &stamp,
+                    &root,
+                    OsStr::new("slot"),
+                    &Cancellation::default(),
+                )
+                .unwrap_err();
+                assert_eq!(
+                    scan::lookup(&root, OsStr::new("slot")).unwrap_err().kind(),
+                    io::ErrorKind::NotFound
+                );
+                assert_eq!(scan::lookup(&root, name)?, stamp);
+            }
+            for cancel_at_ack in [true, false] {
+                let cancel = Cancellation::default();
+                let token = cancel.clone();
+                let mut ack = b"OKAY".as_slice();
+                let tail = Input(move |buf: &mut [u8]| {
+                    if !cancel_at_ack {
+                        return Ok(0);
+                    }
+                    token.cancel();
+                    ack.read(buf)
+                });
+                let mut input = Connection::fixture(io::Cursor::new(data.clone()).chain(tail));
+                let err = non_regular(&mut input, &stamp, &root, OsStr::new("slot"), &cancel)
+                    .unwrap_err();
+                let expected = if cancel_at_ack {
+                    io::ErrorKind::Interrupted
+                } else {
+                    io::ErrorKind::UnexpectedEof
+                };
+                assert_eq!(err.kind(), expected);
+                assert_eq!(
+                    std::fs::symlink_metadata(tmp.path().join("slot"))
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::NotFound
+                );
+                assert_eq!(scan::lookup(&root, name)?, stamp);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn incomplete_metadata_reply_preserves_live_destination() -> io::Result<()> {

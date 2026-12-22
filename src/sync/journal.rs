@@ -1,20 +1,38 @@
 //! A job records private slot identities before the first rename. Reconciliation
 //! only observes names. It never replays a write or removes an uncertain object.
+mod evidence;
 use super::scan::{self, Kind, Root, Stamp};
 use super::tree::{self, Tree};
 use super::{mutation, store::Store, Action, CopyTotals, Record};
+use crate::job::Cancellation;
 use crate::Skipped;
+pub use evidence::RecoveryEntries;
 use rustix::fs::{self, flock, openat, renameat_with, FlockOperation, Mode, OFlags, RenameFlags};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
 
 const PENDING: &str = ".whisk-transaction";
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_BARRIER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// The test hook affects only the executing thread. The normal path always
+// propagates sync errors, including an error after the final receipt rename.
+fn barrier(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_BARRIER.with(|n| n.replace(n.get().saturating_sub(1)) == 1) {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    file.sync_all()
+}
+
 const TREE_ADD: u8 = 4;
 const DIRECTORY: OFlags = OFlags::DIRECTORY
     .union(OFlags::CLOEXEC)
@@ -29,8 +47,8 @@ pub struct CopyOutcome {
     pub published_bytes: u64,
     pub staged: usize,
     pub uncertain: usize,
-    /// Source special files, vanished entries, and unstable files. Display the count
-    /// even when zero entries were published, and log every path and type.
+    /// Special files, vanished or unstable sources, and approved conflict omissions.
+    /// Display the count even when nothing was published, and log every path and type.
     pub skipped: Vec<Skipped>,
     /// Only the active transaction can be acknowledged after inspection.
     pub pending: bool,
@@ -49,12 +67,116 @@ impl CopyOutcome {
     }
 }
 
+/// Display evidence from a single locked inspection. Slot names are relative
+/// to the job folder. Byte counts are logical sizes, not reclaimable blocks.
+#[derive(Debug, Eq, PartialEq)]
+pub struct RecoveryEntry {
+    pub path: PathBuf,
+    pub action: &'static str,
+    pub state: &'static str,
+    pub installed: bool,
+    pub expected: String,
+    pub observed: Option<String>,
+    pub private: Option<String>,
+    pub live: Option<u64>,
+    pub slot: Option<PathBuf>,
+    pub retained: Option<u64>,
+}
+
+fn description(s: &Stamp, metadata: Option<(u32, Time)>, changed: Option<Time>) -> String {
+    let (mode, modified) = metadata.unwrap_or((s.mode, s.mtime));
+    let mut text = format!(
+        "{:?} · {} bytes · inode {} · {} links · mode {:04o} · modified {}.{:09}",
+        s.kind, s.size, s.ino, s.links, mode, modified.0, modified.1
+    );
+    if let Some((sec, ns)) = changed {
+        text.push_str(&format!(" · changed {sec}.{ns:09}"));
+    }
+    if let Some(target) = &s.target {
+        text.push_str(&format!(" → {target:?}"));
+    }
+    text
+}
+
+fn observed_description(s: &Stamp) -> String {
+    description(s, None, Some(s.ctime))
+}
+
+pub(super) const ACTIONS: [&str; 4] = ["Add", "Replace", "Metadata", "Delete"];
+pub(super) const STATES: [&str; 3] = ["Uncertain", "Staged", "Published"];
+
+#[derive(Debug)]
+pub struct RecoveryReport {
+    pub outcome: CopyOutcome,
+    pub folder: String,
+    pub archived: bool,
+    pub disposable: bool,
+    pub journal_bytes: u64,
+    pub retained_bytes: u64,
+    pub retained_count: usize,
+    pub entries: RecoveryEntries,
+    pub(super) proof: u64,
+}
+
+/// Each action requires its own explicit consent. None resumes a transfer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryAction {
+    Acknowledge,
+    ArchiveUncertain,
+    DisposeComplete,
+}
+
+#[derive(Default)]
+struct Observations<'a> {
+    proof: u64,
+    collect_rows: Option<&'a Root>,
+    current: Option<RecoveryEntry>,
+    entries: RecoveryEntries,
+    retained_bytes: u64,
+    retained_count: usize,
+    linked: std::collections::HashSet<(u64, u64)>,
+}
+
+impl Observations<'_> {
+    fn finish_row(&mut self, dest: &Root) -> io::Result<()> {
+        if let Some(row) = self.current.take() {
+            self.entries
+                .push(row, &[dest, self.collect_rows.ok_or_else(invalid)?])?;
+        }
+        Ok(())
+    }
+
+    // Include absence, order, and the exact observed version of each name.
+    // In particular, equal displayed totals don't authorize a changed slot.
+    fn bind(&mut self, stamp: Option<&Stamp>) -> io::Result<()> {
+        let bytes = serde_json::to_vec(&stamp.map(|s| (displaced(s), s.ctime, s.kind as u8)))?;
+        self.proof = xxh3_64_with_seed(&bytes, self.proof);
+        Ok(())
+    }
+
+    fn retain(&mut self, stamp: &Stamp) -> io::Result<()> {
+        self.retained_count += 1;
+        if stamp.kind != Kind::Dir
+            && (stamp.links == 1 || self.linked.insert((stamp.dev, stamp.ino)))
+        {
+            self.retained_bytes = self
+                .retained_bytes
+                .checked_add(stamp.size)
+                .ok_or_else(invalid)?;
+        }
+        Ok(())
+    }
+}
+
 fn invalid() -> io::Error {
     io::Error::other("unrecognized or incomplete copy journal; preserve the private folder")
 }
 
 fn private(file: &File, directory: bool) -> io::Result<()> {
-    let m = file.metadata()?;
+    private_metadata(&file.metadata()?, directory)
+}
+
+fn private_metadata(m: &std::fs::Metadata, directory: bool) -> io::Result<()> {
     // SAFETY: geteuid takes no arguments and has no side effects.
     if m.uid() != unsafe { libc::geteuid() }
         || m.mode() & 0o077 != 0
@@ -62,6 +184,18 @@ fn private(file: &File, directory: bool) -> io::Result<()> {
         || (!directory && (!m.is_file() || m.nlink() != 1))
     {
         return Err(io::Error::other("expected owner-only recovery storage"));
+    }
+    Ok(())
+}
+
+fn check_container(root: &Root, dir: &File, name: &str) -> io::Result<()> {
+    root.check_identity()?;
+    private(&root.fd, true)?;
+    let m = dir.metadata()?;
+    private_metadata(&m, true)?;
+    let named = scan::lookup(&root.fd, OsStr::new(name))?;
+    if (named.dev, named.ino) != (m.dev(), m.ino()) {
+        return Err(invalid());
     }
     Ok(())
 }
@@ -211,10 +345,52 @@ impl Log {
         if self.buf.len() + 18 > MAX_LINE {
             return Err(io::Error::other("copy journal record too large"));
         }
-        self.checksum = xxh3_64_with_seed(&self.buf, self.checksum);
+        // Let BufWriter flush only between records. A process exit must not
+        // strand JSON on disk while its checksum is still in user space.
+        let checksum = xxh3_64_with_seed(&self.buf, self.checksum);
+        writeln!(self.buf, " {checksum:016x}")?;
         self.file.write_all(&self.buf)?;
-        writeln!(self.file, " {:016x}", self.checksum)
+        self.checksum = checksum;
+        Ok(())
     }
+}
+
+#[test]
+fn buffered_journal_prefix_ends_at_a_checked_record() -> io::Result<()> {
+    let seed = xxh3_64(b"job");
+    for capacity in [1, 24, 54, 55, 56, 82, 128, 8192] {
+        let mut log = Log {
+            file: BufWriter::with_capacity(capacity, tempfile::tempfile()?),
+            buf: Vec::new(),
+            checksum: seed,
+        };
+        let record = |i: usize| {
+            (
+                i,
+                Some((1_700_000_000_i64, 123_456_789_i64)),
+                false,
+                None::<Time>,
+            )
+        };
+        for i in 0..300 {
+            log.append(|buf| serde_json::to_writer(buf, &record(i)))?;
+        }
+        // Simulate process exit without flushing the user-space tail.
+        let (mut file, pending) = log.file.into_parts();
+        assert!(pending.unwrap().len() <= capacity);
+        file.rewind()?;
+        let mut input = BufReader::new(file);
+        let mut buf = Vec::new();
+        let mut sum = seed;
+        let mut i = 0;
+        while !input.fill_buf()?.is_empty() {
+            line(&mut input, &mut buf, &mut sum)?;
+            assert_eq!(buf, serde_json::to_vec(&record(i))?);
+            i += 1;
+        }
+        assert!((1..=300).contains(&i));
+    }
+    Ok(())
 }
 
 fn create(dir: &File, name: &str, id: &str) -> io::Result<Log> {
@@ -238,6 +414,29 @@ pub(super) struct Transaction {
     slots: usize,
     retired: Store,
     displaced_groups: HashMap<(u64, u64), (Stamp, Vec<usize>)>,
+}
+
+// Open descriptors survive a move. Check each live attachment again for
+// every destructive cleanup step, including each worker's next private file.
+pub(super) struct Cleanup<'a> {
+    pub(super) root: &'a Root,
+    pub(super) tx: &'a Transaction,
+    pub(super) branch: Option<&'a tree::Branch>,
+}
+
+impl Cleanup<'_> {
+    pub(super) fn check(&self) -> io::Result<()> {
+        check_container(self.root, &self.tx.dir, &self.tx.name)?;
+        if let Some(tree) = self.branch {
+            tree.check_location(&self.tx.dir)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove_tree(&self, path: &Path, stamp: &Stamp) -> io::Result<()> {
+        self.check()?;
+        self.branch.ok_or_else(invalid)?.remove(path, stamp)
+    }
 }
 
 impl Transaction {
@@ -280,7 +479,7 @@ impl Transaction {
         root.revalidate()?;
         if outstanding {
             return Err(super::unpublished(io::Error::other(
-                "inspect outstanding recovery work before copying",
+                "The recovery folder contains .stage- entries. Preserve them and check their origin before copying. Whisk cannot inspect them by job ID.",
             )));
         }
         // A preparatory stage cannot have published anything. Only the
@@ -293,43 +492,9 @@ impl Transaction {
         }
         let dir = openat(&root.fd, name.as_str(), DIRECTORY, Mode::empty())?.into();
         private(&dir, true)?;
-        let mut intent = create(&dir, "intent", id)?;
+        let intent = create(&dir, "intent", id)?;
         let installed = create(&dir, "installed", id)?;
-        intent.append(|buf| {
-            serde_json::to_writer(
-                buf,
-                &(
-                    id,
-                    dest.initial.dev,
-                    dest.initial.ino,
-                    count,
-                    review.summary.skipped,
-                    anchors,
-                ),
-            )
-        })?;
-        if review.summary.skipped > 0 {
-            for item in review.skipped() {
-                review.cancel.check()?;
-                let item = item?;
-                intent.append(|buf| {
-                    serde_json::to_writer(buf, &(item.path.as_os_str().as_bytes(), item.kind))
-                })?;
-            }
-        }
-        if anchors > 0 {
-            for item in super::records(&review.records) {
-                review.cancel.check()?;
-                let item = item?;
-                if let Some(d) = item.destination.filter(|d| d.kind == Kind::Dir) {
-                    intent.append(|buf| {
-                        serde_json::to_writer(buf, &(item.row.path.as_os_str().as_bytes(), d.ino))
-                    })?;
-                }
-            }
-        }
-        intent.file.flush()?;
-        Ok(Self {
+        let mut tx = Self {
             name,
             dir,
             intent,
@@ -339,7 +504,97 @@ impl Transaction {
             slots: 0,
             retired: Store::new(),
             displaced_groups: HashMap::new(),
+        };
+        // A streaming preparation has an identity but no final counts yet.
+        // It cannot activate until the ordinary complete intent is sealed.
+        if review.summary.streaming {
+            let name = review.request.stream_name()?.ok_or_else(invalid)?;
+            tx.intent.append(|buf| {
+                serde_json::to_writer(
+                    buf,
+                    &(id, dest.initial.dev, dest.initial.ino, name.as_bytes()),
+                )
+            })?;
+            tx.intent.file.flush()?;
+            tx.intent_stamp = Some(scan::metadata(fs::fstat(tx.intent.file.get_ref())?)?);
+            tx.check_location(root)?;
+        } else {
+            tx.header(dest, id, count, review.summary.skipped, anchors)?;
+            if review.summary.skipped > 0 {
+                for item in review.skipped() {
+                    review.cancel.check()?;
+                    let item = item?;
+                    tx.skipped(&item.path, item.kind)?;
+                }
+            }
+        }
+        if anchors > 0 {
+            for item in super::records(&review.records) {
+                review.cancel.check()?;
+                let item = item?;
+                if let Some(d) = item.destination.filter(|d| d.kind == Kind::Dir) {
+                    tx.intent.append(|buf| {
+                        serde_json::to_writer(buf, &(item.row.path.as_os_str().as_bytes(), d.ino))
+                    })?;
+                }
+            }
+        }
+        tx.intent.file.flush()?;
+        Ok(tx)
+    }
+
+    // The final intent uses the same format as any reviewed tree. A torn
+    // rewrite remains an incomplete preparation with no cleanup authority.
+    // prepare() syncs the complete intent and both directories before any
+    // activation. The provisional record only supports process interruption.
+    pub(super) fn finish_discovery(
+        &mut self,
+        dest: &Root,
+        id: &str,
+        count: usize,
+        skipped: usize,
+    ) -> io::Result<()> {
+        let stamp = self.intent_stamp.as_ref().ok_or_else(invalid)?;
+        scan::check_regular(
+            &self.dir,
+            OsStr::new("intent"),
+            self.intent.file.get_ref(),
+            stamp,
+        )?;
+        self.intent.file.rewind()?;
+        self.intent_stamp = None;
+        self.intent.checksum = xxh3_64(id.as_bytes());
+        // The first tree row includes the same root name. Together with
+        // the header it always overwrites the entire provisional record.
+        self.header(dest, id, count, skipped, 0)
+    }
+
+    fn header(
+        &mut self,
+        dest: &Root,
+        id: &str,
+        count: usize,
+        skipped: usize,
+        anchors: usize,
+    ) -> io::Result<()> {
+        self.intent.append(|buf| {
+            serde_json::to_writer(
+                buf,
+                &(
+                    id,
+                    dest.initial.dev,
+                    dest.initial.ino,
+                    count,
+                    skipped,
+                    anchors,
+                ),
+            )
         })
+    }
+
+    pub(super) fn skipped(&mut self, path: &Path, kind: &str) -> io::Result<()> {
+        self.intent
+            .append(|buf| serde_json::to_writer(buf, &(path.as_os_str().as_bytes(), kind)))
     }
 
     pub(super) fn record(
@@ -430,6 +685,7 @@ impl Transaction {
         self.retired.push(
             Record {
                 row,
+                digest: None,
                 source: None,
                 destination: Some(stamp),
             },
@@ -438,13 +694,7 @@ impl Transaction {
     }
 
     pub(super) fn check_location(&self, root: &Root) -> io::Result<()> {
-        root.check_identity()?;
-        let m = self.dir.metadata()?;
-        let named = scan::lookup(&root.fd, OsStr::new(&self.name))?;
-        if (named.dev, named.ino) != (m.dev(), m.ino()) {
-            return Err(invalid());
-        }
-        private(&self.dir, true)?;
+        check_container(root, &self.dir, &self.name)?;
         if let Some(stamp) = &self.intent_stamp {
             scan::check_regular(
                 &self.dir,
@@ -463,11 +713,10 @@ impl Transaction {
         let name = OsStr::new("installed");
         let stamp = scan::lookup(&self.dir, name)?;
         if stamp.links != 1
-            || (self.name != PENDING
-                && self
-                    .tree_seal
-                    .as_ref()
-                    .map_or(stamp.size != 0, |s| s != &stamp))
+            || self
+                .tree_seal
+                .as_ref()
+                .map_or(self.name != PENDING && stamp.size != 0, |s| s != &stamp)
         {
             return Err(invalid());
         }
@@ -479,7 +728,7 @@ impl Transaction {
             self.slots = 1;
         }
         self.intent.file.flush()?;
-        self.intent.file.get_ref().sync_all()?;
+        barrier(self.intent.file.get_ref())?;
         let stamp = scan::lookup(&self.dir, OsStr::new("intent"))?;
         if stamp.links != 1 {
             return Err(invalid());
@@ -487,8 +736,8 @@ impl Transaction {
         self.intent_stamp = Some(stamp);
         self.check_location(root)?;
         check_count(&self.dir, self.slots)?;
-        self.dir.sync_all()?;
-        root.fd.sync_all()
+        barrier(&self.dir)?;
+        barrier(&root.fd)
     }
 
     pub(super) fn activate(&mut self, root: &Root) -> io::Result<()> {
@@ -502,7 +751,7 @@ impl Transaction {
             RenameFlags::NOREPLACE,
         )?;
         self.name = PENDING.to_owned();
-        root.fd.sync_all()?;
+        barrier(&root.fd)?;
         self.check_location(root)
     }
 
@@ -523,11 +772,11 @@ impl Transaction {
             RenameFlags::NOREPLACE,
         )?;
         self.name = name;
-        root.fd.sync_all()?;
+        barrier(&root.fd)?;
         self.check_location(root)
     }
 
-    // The single root rename can make all children visible before the first
+    // A root rename can make all its children visible before the first
     // installed row. Persist withdrawals before activation so inspection on
     // either side of the rename never has to infer skips from absence.
     pub(super) fn seal_tree(
@@ -547,7 +796,7 @@ impl Transaction {
 
     pub(super) fn flush_tree(&mut self) -> io::Result<()> {
         self.installed.file.flush()?;
-        self.installed.file.get_ref().sync_all()?;
+        barrier(self.installed.file.get_ref())?;
         self.tree_seal = Some(scan::lookup(&self.dir, OsStr::new("installed"))?);
         Ok(())
     }
@@ -558,13 +807,12 @@ impl Transaction {
         if self.name == PENDING {
             return Err(invalid());
         }
-        check_count(&self.dir, 0)?;
+        let logs = [
+            scan::metadata(fs::fstat(self.installed.file.get_ref())?)?,
+            scan::metadata(fs::fstat(self.intent.file.get_ref())?)?,
+        ];
         self.check_location(root)?;
-        for file in ["installed", "intent"] {
-            fs::unlinkat(&self.dir, file, fs::AtFlags::empty())?;
-        }
-        fs::unlinkat(&root.fd, self.name.as_str(), fs::AtFlags::REMOVEDIR)?;
-        Ok(())
+        remove_logs(root, &self.dir, &self.name, &logs, |_| Ok(()))
     }
 
     pub(super) fn check_slot(&self, index: usize, expected: &Stamp) -> io::Result<String> {
@@ -588,6 +836,9 @@ impl Transaction {
         edited: bool,
         parent: Option<&tree::Parent<'_>>,
     ) -> io::Result<()> {
+        // Publication checks the seal through the last root rename. The
+        // first installation record starts a new version of this log.
+        self.tree_seal = None;
         let touched = match parent {
             None | Some(tree::Parent::Root(_)) => None,
             Some(dir) => Some(scan::metadata(fs::fstat(&**dir)?)?.ctime),
@@ -603,10 +854,11 @@ impl Transaction {
         dest: &Root,
         id: &str,
         totals: CopyTotals,
+        cancel: &Cancellation,
         verify: impl FnMut(&OsStr, Option<&Stamp>, bool, Option<(u128, Time)>) -> io::Result<()>,
     ) -> io::Result<CopyOutcome> {
         self.installed.file.flush()?;
-        self.installed.file.get_ref().sync_all()?;
+        barrier(self.installed.file.get_ref())?;
         self.check_location(root)?;
         self.retired.finish()?;
         let mut count = self.retired.len();
@@ -620,7 +872,7 @@ impl Transaction {
             count += slots.len();
         }
         check_count(&self.dir, count)?;
-        let mut outcome = reconcile(&self.dir, dest, id, true, verify)?;
+        let mut outcome = reconcile(&self.dir, dest, id, true, None, cancel, verify)?;
         if outcome.planned != totals.entries
             || outcome.bytes_to_copy != totals.bytes
             || outcome.published != outcome.planned
@@ -664,7 +916,7 @@ impl Transaction {
             receipt(id)?.as_str(),
             RenameFlags::NOREPLACE,
         )?;
-        root.fd.sync_all()?;
+        barrier(&root.fd)?;
         outcome.committed = true;
         Ok(outcome)
     }
@@ -676,6 +928,12 @@ fn check_count(dir: &File, expected: usize) -> io::Result<()> {
         let entry = entry?;
         match entry.file_name().to_bytes() {
             b"." | b".." | b"intent" | b"installed" => continue,
+            name if name.starts_with(b"restore-delete-acl-") => {
+                return Err(io::Error::other(format!(
+                    "Restore and verify directory delete protection before releasing this job. Preserve {} and all recovery files.",
+                    String::from_utf8_lossy(name)
+                )));
+            }
             _ => slots += 1,
         }
     }
@@ -699,16 +957,22 @@ type Header = (String, u64, u64, usize, usize, usize);
 // This is only a hint: inspection still has to reconcile the full journal.
 fn pending_id(root: &Root, dest: &Root) -> io::Result<(String, bool)> {
     let dir = openat(&root.fd, PENDING, DIRECTORY, Mode::empty())?.into();
-    private(&dir, true)?;
-    let mut intent = reader(&dir, "intent")?;
+    let (job, dev, ino, ..) = pending_header(&dir)?;
+    Ok((job, (dev, ino) == (dest.initial.dev, dest.initial.ino)))
+}
+
+fn pending_header(dir: &File) -> io::Result<Header> {
+    private(dir, true)?;
+    let mut intent = reader(dir, "intent")?;
     let mut buf = Vec::new();
     let stored = read_record(&mut intent, &mut buf)?;
-    let (job, dev, ino, ..): Header = serde_json::from_slice(&buf)?;
-    receipt(&job)?;
+    let header: Header = serde_json::from_slice(&buf)?;
+    let job = &header.0;
+    receipt(job)?;
     if xxh3_64_with_seed(&buf, xxh3_64(job.as_bytes())) != stored {
         return Err(invalid());
     }
-    Ok((job, (dev, ino) == (dest.initial.dev, dest.initial.ino)))
+    Ok(header)
 }
 
 fn read_record(input: &mut BufReader<File>, buf: &mut Vec<u8>) -> io::Result<u64> {
@@ -765,11 +1029,27 @@ type Entry = (
     Option<Slot>,
 );
 
+// A rename changes the version of every name for the same inode. Defer
+// counting published aliases until we know the last installed version.
+#[derive(Default)]
+struct LinkGroup {
+    links: u64,
+    seen: u64,
+    observed: Option<Time>,
+    recorded: Option<Time>,
+    drift: bool,
+    published: usize,
+    bytes: u64,
+    rows: Vec<usize>,
+}
+
 fn reconcile(
     dir: &File,
     dest: &Root,
     id: &str,
     require_installed: bool,
+    mut observations: Option<&mut Observations>,
+    cancel: &Cancellation,
     mut verify: impl FnMut(&OsStr, Option<&Stamp>, bool, Option<(u128, Time)>) -> io::Result<()>,
 ) -> io::Result<CopyOutcome> {
     let mut intent = reader(dir, "intent")?;
@@ -778,7 +1058,6 @@ fn reconcile(
     let mut intent_sum = xxh3_64(id.as_bytes());
     let mut installed_sum = intent_sum;
     let mut private_slots = 0;
-    let mut observed = 0;
     line(&mut intent, &mut buf, &mut intent_sum)?;
     let (job, dev, ino, count, skipped, anchors): Header = serde_json::from_slice(&buf)?;
     if job != id || (dev, ino) != (dest.initial.dev, dest.initial.ino) {
@@ -797,6 +1076,7 @@ fn reconcile(
         evidence: (0, 0, 0, 0),
     };
     for _ in 0..skipped {
+        cancel.check()?;
         line(&mut intent, &mut buf, &mut intent_sum)?;
         let (bytes, label): (Vec<u8>, String) = serde_json::from_slice(&buf)?;
         let name = OsStr::from_bytes(&bytes);
@@ -807,6 +1087,8 @@ fn reconcile(
             Skipped::BLOCK,
             Skipped::CHARACTER,
             Skipped::OTHER,
+            Skipped::CONFLICT,
+            Skipped::CONFLICT_ALIAS,
         ]
         .into_iter()
         .find(|&kind| kind == label)
@@ -821,6 +1103,7 @@ fn reconcile(
     let mut previous = None;
     let mut directories = Tree::default();
     for _ in 0..anchors {
+        cancel.check()?;
         line(&mut intent, &mut buf, &mut intent_sum)?;
         let (bytes, ino): (Vec<u8>, u64) = serde_json::from_slice(&buf)?;
         let path = Path::new(OsStr::from_bytes(&bytes));
@@ -830,7 +1113,11 @@ fn reconcile(
         directories.remember(path, &stamp)?;
     }
     let mut unavailable = std::collections::HashSet::new();
-    let mut branch = None;
+    let mut nested_job = false;
+    let mut roots = std::collections::HashSet::new();
+    let mut private_roots = std::collections::HashSet::new();
+    let mut retiring = std::collections::HashSet::new();
+    let mut retired_dirs = std::collections::HashSet::new();
     let mut container = None;
     let mut private_dirs = Tree::default();
     let mut private_entries = 0usize;
@@ -839,6 +1126,7 @@ fn reconcile(
     let mut groups = std::collections::HashMap::new();
     let mut touched = HashMap::new();
     for i in 0..count {
+        cancel.check()?;
         line(&mut intent, &mut buf, &mut intent_sum)?;
         let (bytes, operation, original, desired, link, directory, digest, mut edited, staged): Entry =
             serde_json::from_slice(&buf)?;
@@ -858,13 +1146,14 @@ fn reconcile(
             if directory.is_none() || path.parent() != Some(Path::new("")) || anchors != 0 {
                 return Err(invalid());
             }
-            branch = Some(path.to_owned());
+            nested_job = true;
             line(&mut installed, &mut buf, &mut installed_sum)?;
             let removed: usize = serde_json::from_slice(&buf)?;
             if removed > count {
                 return Err(invalid());
             }
             for _ in 0..removed {
+                cancel.check()?;
                 line(&mut installed, &mut buf, &mut installed_sum)?;
                 let (raw, changed): (Vec<u8>, bool) = serde_json::from_slice(&buf)?;
                 if withdrawals
@@ -876,19 +1165,37 @@ fn reconcile(
             }
             if !require_installed {
                 if let Some(s) = optional(dir, OsStr::new("tree"))? {
+                    if let Some(o) = observations.as_deref_mut() {
+                        o.bind(Some(&s))?;
+                    }
                     let base = scan::open_directory(dir, OsStr::new("tree"), (s.dev, s.ino))?;
                     private(&base, true)?;
                     private_slots = 1;
                     private_entries = tree::count_children(&base)?;
-                    if private_entries > 1 {
+                    if private_entries > 128 {
                         return Err(invalid());
                     }
                     container = Some(base);
                 }
             }
         }
-        if nested != branch.is_some() || branch.as_ref().is_some_and(|p| !path.starts_with(p)) {
+        if nested != nested_job {
             return Err(invalid());
+        }
+        if nested {
+            let root = path.iter().next().ok_or_else(invalid)?;
+            if path == Path::new(root) {
+                if directory.is_none() || roots.len() >= 128 || !roots.insert(root.to_owned()) {
+                    return Err(invalid());
+                }
+                if let Some(base) = &container {
+                    if optional(base, root)?.is_some() {
+                        private_roots.insert(root.to_owned());
+                    }
+                }
+            } else if !roots.contains(root) {
+                return Err(invalid());
+            }
         }
         let (rank, kind) = match (directory.is_some(), link) {
             (true, false) => (0, Kind::Dir),
@@ -951,7 +1258,7 @@ fn reconcile(
         } else {
             None
         };
-        let stamp = if let Some(changed) = withdrawals.remove(name) {
+        let mut stamp = if let Some(changed) = withdrawals.remove(name) {
             if expected.is_none()
                 || matches!(stamp, Some(Some(_)))
                 || (stamp.is_some() && changed != edited)
@@ -964,10 +1271,50 @@ fn reconcile(
             stamp
         };
         let slot = if nested {
-            // One exclusive rename moves the entire tree. A crash can leave
-            // its empty container even when every name is already visible.
-            if let Some(base) = container.as_ref().filter(|_| private_entries > 0) {
-                if let Some(e) = expected.as_ref().filter(|_| stamp != Some(None)) {
+            // Each exclusive rename moves one whole tree. Never infer that
+            // sibling roots moved together, or follow an unrelated live tree.
+            if let Some(base) = container
+                .as_ref()
+                .filter(|_| private_roots.contains(path.iter().next().unwrap()))
+            {
+                let root = path.iter().next().unwrap();
+                if path == Path::new(root) && stamp == Some(None) && expected.is_some() {
+                    retiring.insert(root.to_owned());
+                }
+                if stamp == Some(None) && retiring.contains(root) {
+                    // A late withdrawal can race a crash during reverse-order
+                    // cleanup. Account for every surviving private name. Never
+                    // let a partial removal certify successful publication.
+                    let retained = if retired_dirs.contains(path.parent().ok_or_else(invalid)?) {
+                        None
+                    } else {
+                        let parent = private_dirs.relative(base, path)?;
+                        optional(&parent, leaf)?
+                    };
+                    if let Some(s) = &retained {
+                        let e = expected.as_ref().ok_or_else(invalid)?;
+                        if (s.kind, s.dev, s.ino) != (kind, e.dev, e.ino) || edited {
+                            return Err(invalid());
+                        }
+                        if kind == Kind::Dir {
+                            let (mode, _) = directory.ok_or_else(invalid)?;
+                            if s.mode != mode && !(mode & 0o200 == 0 && s.mode == 0o700) {
+                                return Err(invalid());
+                            }
+                            let parent = private_dirs.relative(base, path)?;
+                            let child = scan::open_directory(&parent, leaf, (s.dev, s.ino))?;
+                            private_entries += tree::count_children(&child)?;
+                            private_dirs.remember(path, s)?;
+                        } else if s != e {
+                            return Err(invalid());
+                        }
+                        accounted += 1;
+                        stamp = None;
+                    } else if kind == Kind::Dir {
+                        retired_dirs.insert(path.to_owned());
+                    }
+                    retained
+                } else if let Some(e) = expected.as_ref().filter(|_| stamp != Some(None)) {
                     let parent = private_dirs.relative(base, path)?;
                     let s = scan::lookup(&parent, leaf)?;
                     if let Some((mode, mtime)) = directory {
@@ -991,10 +1338,8 @@ fn reconcile(
         } else {
             optional(dir, OsStr::new(&i.to_string()))?
         };
-        if let Some(s) = &slot {
+        if slot.is_some() {
             private_slots += usize::from(!nested);
-            observed = xxh3_64_with_seed(&s.ctime.0.to_le_bytes(), observed);
-            observed = xxh3_64_with_seed(&s.ctime.1.to_le_bytes(), observed);
         }
         let missing = stamp == Some(None) || expected.is_none();
         if edited && (!missing || kind != Kind::File) {
@@ -1035,6 +1380,47 @@ fn reconcile(
             .checked_add(size)
             .ok_or_else(invalid)?;
         let stamp = stamp.flatten();
+        if let Some(o) = observations.as_deref_mut() {
+            o.bind(slot.as_ref())?;
+            if let Some(s) = &slot {
+                if !nested && s.kind == Kind::Dir {
+                    let name = i.to_string();
+                    let child = scan::open_directory(dir, OsStr::new(&name), (s.dev, s.ino))?;
+                    if tree::count_children(&child)? != 0 {
+                        return Err(invalid());
+                    }
+                }
+                o.retain(s)?;
+            }
+        }
+        let detail = observations
+            .as_deref_mut()
+            .filter(|o| o.collect_rows.is_some());
+        if let Some(o) = detail {
+            o.finish_row(dest)?;
+            o.current = Some(RecoveryEntry {
+                path: path.to_owned(),
+                action: ACTIONS[operation as usize],
+                state: "Uncertain",
+                installed: stamp.is_some(),
+                expected: if operation == 3 {
+                    format!("Absent after removing inode {}", expected.ino)
+                } else {
+                    description(&expected, desired.or(directory), stamp)
+                },
+                observed: None,
+                private: slot.as_ref().map(observed_description),
+                live: None,
+                slot: slot.as_ref().map(|_| {
+                    if nested {
+                        Path::new("tree").join(path)
+                    } else {
+                        i.to_string().into()
+                    }
+                }),
+                retained: slot.as_ref().map(|s| s.size),
+            });
+        }
         // A private or skipped ancestor has no authorized live descendants.
         // An unrelated occupant at that name cannot supply a directory.
         let live = if unavailable.contains(path.parent().ok_or_else(invalid)?) {
@@ -1047,32 +1433,52 @@ fn reconcile(
                     // An unexpected ancestor cannot prove absence of its old
                     // descendants. Never follow it to inspect the subtree.
                     outcome.uncertain += 1;
+                    if observations.is_some() {
+                        return Err(io::Error::other(format!(
+                            "Cannot verify parent of {path:?}; preserve recovery files."
+                        )));
+                    }
                     continue;
                 }
                 Err(e) => return Err(e),
             }
         };
-        if !require_installed {
-            if let Some(s) = &live {
-                // A rename may have reached disk without its installed record.
-                // Bind acknowledgment to the exact version actually inspected.
-                for value in [s.dev, s.ino, s.links, s.ctime.0 as u64, s.ctime.1 as u64] {
-                    observed = xxh3_64_with_seed(&value.to_le_bytes(), observed);
-                }
-            }
+        if let Some(o) = observations.as_deref_mut() {
+            o.bind(live.as_ref())?;
         }
-        // An exchange can be visible before its installed record is flushed.
-        // In that case require both identities, including the displaced one.
+        let mut detail = observations.as_deref_mut().and_then(|o| o.current.as_mut());
+        if let Some(row) = detail.as_deref_mut() {
+            row.live = live.as_ref().map(|s| s.size);
+            row.observed = live.as_ref().map(observed_description);
+        }
+        let mut mark = |state| {
+            if let Some(row) = detail.as_deref_mut() {
+                row.state = state;
+            }
+        };
+        // Count every planned alias, including a replacement with ambiguous
+        // evidence. The exchange can change ctime on still-private aliases.
+        let group = (operation < 2 && kind == Kind::File && expected.links > 1).then(|| {
+            let group = groups
+                .entry((expected.dev, expected.ino))
+                .or_insert_with(|| LinkGroup {
+                    links: expected.links,
+                    recorded: Some(expected.ctime),
+                    ..LinkGroup::default()
+                });
+            group.seen += 1;
+            group
+        });
+        // Only the replacement belongs to the staged group. Account for
+        // the old inode on either side of the exchange before classifying
+        // the new inode with the same version checks as an addition.
         let mut slot = slot;
+        let mut live = live;
         if let (Some(old), Some(private)) = (&original, &slot) {
             if was_displaced(private, old) {
                 slot = None;
-            } else if stamp.is_none()
-                && *private == expected
-                && live.as_ref().is_some_and(|s| was_displaced(s, old))
-            {
-                outcome.staged += 1;
-                continue;
+            } else if stamp.is_none() && live.as_ref().is_some_and(|s| was_displaced(s, old)) {
+                live = None;
             } else {
                 outcome.uncertain += 1;
                 continue;
@@ -1095,6 +1501,7 @@ fn reconcile(
                     matches(s) && stamp.map_or(true, |time| time == s.ctime)
                 })
             {
+                mark("Published");
                 outcome.published += 1;
             } else if stamp.is_none()
                 && slot.is_none()
@@ -1103,6 +1510,7 @@ fn reconcile(
                         || (kind == Kind::Dir && matches(s) && touched.get(path) == Some(&s.ctime))
                 })
             {
+                mark("Staged");
                 outcome.staged += 1;
             } else {
                 outcome.uncertain += 1;
@@ -1120,6 +1528,7 @@ fn reconcile(
                 && slot.is_none()
                 && (live.as_ref() == Some(&expected) || pending_directory)
             {
+                mark("Staged");
                 outcome.staged += 1;
             } else if stamp.is_some()
                 && slot.is_none()
@@ -1132,6 +1541,7 @@ fn reconcile(
                                 && Some(s.ctime) == stamp))
                 })
             {
+                mark("Published");
                 outcome.published += 1;
             } else {
                 outcome.uncertain += 1;
@@ -1149,16 +1559,7 @@ fn reconcile(
                 unavailable.insert(path.to_owned());
             }
         }
-        if kind == Kind::File && expected.links > 1 {
-            // Each successful rename advances ctime on every alias. Check
-            // the final recorded ctime against the common inode below.
-            let group = groups.entry((expected.dev, expected.ino)).or_insert((
-                expected.links,
-                0u64,
-                None,
-                None,
-            ));
-            group.1 += 1;
+        if let Some(group) = group {
             // A root rename never changes the children's ctimes, including
             // when the process stops before recording installed versions.
             if nested
@@ -1178,18 +1579,30 @@ fn reconcile(
                         ..expected.clone()
                     }) =>
                 {
-                    group.2 = Some(s.ctime);
-                    group.3 = stamp;
-                    outcome.published += 1;
-                    outcome.published_bytes += size;
+                    group.drift |= group.observed.is_some_and(|time| time != s.ctime);
+                    group.observed = Some(s.ctime);
+                    // A per-entry rename without a flushed record leaves
+                    // the new common ctime unverified, even for earlier names.
+                    if !nested {
+                        group.recorded = stamp;
+                    }
+                    group.published += 1;
+                    group.bytes += size;
+                    mark("Published");
+                    if detail.is_some() {
+                        group.rows.push(outcome.planned - (count - i));
+                    }
                 }
                 (Some(s), None)
                     if stamp.is_none()
+                        && !group.drift
+                        && group.recorded == Some(s.ctime)
                         && s == (Stamp {
                             ctime: s.ctime,
                             ..expected
                         }) =>
                 {
+                    mark("Staged");
                     outcome.staged += 1
                 }
                 _ => outcome.uncertain += 1,
@@ -1198,9 +1611,13 @@ fn reconcile(
         }
         match (slot, live) {
             (Some(_), None) if nested && directory.is_some() && stamp.is_none() => {
+                mark("Staged");
                 outcome.staged += 1
             }
-            (Some(s), None) if stamp.is_none() && s == expected => outcome.staged += 1,
+            (Some(s), None) if stamp.is_none() && s == expected => {
+                mark("Staged");
+                outcome.staged += 1
+            }
             (None, Some(s)) if kind == Kind::Dir => {
                 // Per-entry publication can stop before restoring a parent's
                 // mode and mtime. A root rename always exposes sealed metadata.
@@ -1209,6 +1626,7 @@ fn reconcile(
                     && (Some((s.mode, s.mtime)) == directory
                         || (!nested && !require_installed && s.mode == expected.mode))
                 {
+                    mark("Published");
                     outcome.published += 1;
                 } else {
                     outcome.uncertain += 1;
@@ -1220,18 +1638,32 @@ fn reconcile(
                     ..expected
                 } =>
             {
+                mark("Published");
                 outcome.published += 1;
                 outcome.published_bytes += size;
             }
             _ => outcome.uncertain += 1,
         }
     }
-    for (links, seen, live, recorded) in groups.into_values() {
-        if links != seen {
+    if let Some(o) = observations.as_deref_mut() {
+        o.finish_row(dest)?;
+        o.entries.flush()?;
+    }
+    for group in groups.into_values() {
+        cancel.check()?;
+        if group.links != group.seen {
             return Err(invalid());
         }
-        if require_installed && live != recorded {
-            outcome.uncertain += 1;
+        if group.drift || (group.published > 0 && group.observed != group.recorded) {
+            outcome.uncertain += group.published;
+            if let Some(o) = observations.as_deref_mut() {
+                for index in group.rows {
+                    o.entries.uncertain(index)?;
+                }
+            }
+        } else {
+            outcome.published += group.published;
+            outcome.published_bytes += group.bytes;
         }
     }
     if !withdrawals.is_empty()
@@ -1245,40 +1677,518 @@ fn reconcile(
     if !require_installed {
         check_count(dir, private_slots)?;
     }
-    outcome.evidence = (m.dev(), m.ino(), intent_sum, installed_sum ^ observed);
+    outcome.evidence = (m.dev(), m.ino(), intent_sum, installed_sum);
     Ok(outcome)
+}
+
+fn job_folder(root: &Root, id: &str) -> io::Result<String> {
+    let name = receipt(id)?;
+    let preparing = format!(".whisk-preparing-{id}");
+    let interrupted = format!(".whisk-interrupted-{id}");
+    let mut found = None;
+    for candidate in [name, preparing, interrupted] {
+        if optional(&root.fd, OsStr::new(&candidate))?.is_some()
+            && found.replace(candidate).is_some()
+        {
+            return Err(invalid());
+        }
+    }
+    let Some(folder) = found else {
+        return Ok(PENDING.to_owned());
+    };
+    if optional(&root.fd, OsStr::new(PENDING))?.is_some() {
+        let dir = openat(&root.fd, PENDING, DIRECTORY, Mode::empty())?.into();
+        // An empty interlock still prevents disposal, but has no job ID.
+        // Any populated transaction must identify a different job.
+        if folder == receipt(id)?
+            && optional(&dir, OsStr::new("intent"))?.is_none()
+            && tree::count_children(&dir)? == 0
+        {
+            return Ok(folder);
+        }
+        if pending_header(&dir)?.0 == id {
+            return Err(invalid());
+        }
+    }
+    Ok(folder)
 }
 
 /// Inspect a committed or interrupted local Copy without modifying either tree.
 /// A pending job never reports success, even when every slot is visible.
 pub fn inspect_copy(destination: &Path, recovery: &Path, id: &str) -> io::Result<CopyOutcome> {
-    let name = receipt(id)?;
+    inspect_copy_with_cancel(destination, recovery, id, &Cancellation::default())
+}
+
+pub(crate) fn inspect_copy_with_cancel(
+    destination: &Path,
+    recovery: &Path,
+    id: &str,
+    cancel: &Cancellation,
+) -> io::Result<CopyOutcome> {
+    cancel.check()?;
     #[cfg(target_os = "macos")]
     let _policy = scan::inhibit_hydration()?;
     let dest = Root::open(destination)?;
     let root = lock(recovery, &dest)?;
-    let committed = optional(&root.fd, OsStr::new(&name))?.is_some();
-    let preparing = format!(".whisk-preparing-{id}");
-    let interrupted = format!(".whisk-interrupted-{id}");
-    let name = if committed {
-        name.as_str()
-    } else if optional(&root.fd, OsStr::new(&preparing))?.is_some() {
-        preparing.as_str()
-    } else if optional(&root.fd, OsStr::new(&interrupted))?.is_some() {
-        interrupted.as_str()
-    } else {
-        PENDING
-    };
-    let dir = openat(&root.fd, name, DIRECTORY, Mode::empty())?.into();
-    private(&dir, true)?;
-    if committed {
-        check_count(&dir, 0)?;
+    let name = job_folder(&root, id)?;
+    let journal = Journal::open(&root, &name)?;
+    if name != receipt(id)? {
+        return Ok(journal
+            .inspect(&root, &dest, id, name, false, cancel)?
+            .outcome);
     }
-    let mut outcome = reconcile(&dir, &dest, id, committed, |_, _, _, _| Ok(()))?;
-    dest.check_identity()?;
-    outcome.committed = committed;
-    outcome.pending = name == PENDING;
+    check_count(&journal.dir, 0)?;
+    let mut outcome = reconcile(&journal.dir, &dest, id, true, None, cancel, |_, _, _, _| {
+        Ok(())
+    })?;
+    journal.revalidate(&root, &dest, &name)?;
+    cancel.check()?;
+    outcome.committed = true;
     Ok(outcome)
+}
+
+struct Journal {
+    dir: File,
+    stamp: Stamp,
+    logs: [Stamp; 2],
+}
+
+const LOGS: [&str; 2] = ["installed", "intent"];
+
+// Only for a checked preparation or an explicitly retired receipt. Removing
+// a log changes directory timestamps, so check the live attachment by identity.
+fn remove_logs(
+    root: &Root,
+    dir: &File,
+    name: &str,
+    logs: &[Stamp; 2],
+    mut after: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    for (log, expected) in LOGS.into_iter().zip(logs) {
+        // A late arrival must not cost the preparation its last log.
+        check_count(dir, 0)?;
+        if log == "intent" {
+            absent(dir, OsStr::new("installed"))?;
+        }
+        let file = reader(dir, log)?;
+        check_container(root, dir, name)?;
+        scan::check_regular(dir, OsStr::new(log), file.get_ref(), expected)?;
+        fs::unlinkat(dir, log, fs::AtFlags::empty())?;
+        after(log)?;
+    }
+    check_container(root, dir, name)?;
+    fs::unlinkat(&root.fd, name, fs::AtFlags::REMOVEDIR)?;
+    Ok(())
+}
+
+#[test]
+fn journal_removal_stops_on_relocation_or_replaced_intent() -> io::Result<()> {
+    use std::fs as disk;
+    for change in ["installed", "intent", "replace", "recreate", "stray"] {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().canonicalize()?;
+        let name = "preparation";
+        let prep = path.join(name);
+        let moved = path.join("aside");
+        disk::create_dir(&prep)?;
+        let root = Root::open(&path)?;
+        let dir = File::open(&prep)?;
+        fs::fchmod(&root.fd, Mode::from_raw_mode(0o700))?;
+        fs::fchmod(&dir, Mode::from_raw_mode(0o700))?;
+        let stamp = |log: &str| {
+            let file = create(&dir, log, &"a".repeat(32))?;
+            scan::metadata(fs::fstat(file.file.get_ref())?)
+        };
+        let logs = [stamp("installed")?, stamp("intent")?];
+        let result = remove_logs(&root, &dir, name, &logs, |log| {
+            if change == log {
+                disk::rename(&prep, &moved)?;
+                disk::create_dir(&prep)?;
+            } else if change == "replace" && log == "installed" {
+                disk::rename(prep.join("intent"), &moved)?;
+                disk::write(prep.join("intent"), b"preserve")?;
+                fs::fchmod(File::open(prep.join("intent"))?, Mode::from_raw_mode(0o600))?;
+            } else if log == "installed" {
+                match change {
+                    "recreate" => disk::write(prep.join("installed"), b"late")?,
+                    "stray" => disk::write(prep.join("stray"), b"late")?,
+                    _ => (),
+                }
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(prep.is_dir());
+        match change {
+            "installed" => assert!(moved.join("intent").is_file()),
+            "intent" => assert!(moved.is_dir()),
+            "replace" => assert_eq!(disk::read(prep.join("intent"))?, b"preserve"),
+            _ => {
+                let late = if change == "stray" {
+                    "stray"
+                } else {
+                    "installed"
+                };
+                assert_eq!(disk::read(prep.join(late))?, b"late");
+                assert!(prep.join("intent").is_file());
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Journal {
+    // Describe what is physically present at inspection. These observations
+    // cannot supply the missing intent or authorize any recovery operation.
+    fn count_reservation(
+        &self,
+        dest: &Root,
+        path: PathBuf,
+        slot: &Stamp,
+        o: &mut Observations<'_>,
+        cancel: &Cancellation,
+    ) -> io::Result<()> {
+        let Some(root) = o.collect_rows else {
+            return Ok(());
+        };
+        let mut pending = vec![(path, slot.clone())];
+        let scratch = || evidence::scratch(&[dest, root]);
+        while let Some((path, expected)) = pending.pop() {
+            cancel.check()?;
+            let listing = root.list_sorted(&path, &expected, cancel, &scratch)?;
+            listing.entries.chunks(128, |rows| {
+                cancel.check()?;
+                for (name, item) in rows {
+                    o.retain(item)?;
+                    if item.kind == Kind::Dir {
+                        pending.push((path.join(name), item.clone()));
+                    }
+                }
+                Ok(())
+            })?;
+            scan::check_dir(&listing.dir, &expected)?;
+        }
+        Ok(())
+    }
+
+    // A reservation is valid only in the never-activated namespace. Show
+    // the one approved root as uncertain; never infer totals or authorize
+    // disposal, archival, or acknowledgment from an unfinished walk.
+    fn reservation(
+        &self,
+        dest: &Root,
+        id: &str,
+        o: &mut Observations<'_>,
+        cancel: &Cancellation,
+    ) -> io::Result<Option<CopyOutcome>> {
+        if self.logs[0].size != 0 || self.logs[1].size > MAX_LINE as u64 {
+            return Ok(None);
+        }
+        let mut input = reader(&self.dir, "intent")?;
+        let mut buf = Vec::new();
+        let mut sum = xxh3_64(id.as_bytes());
+        line(&mut input, &mut buf, &mut sum)?;
+        if !input.fill_buf()?.is_empty() {
+            return Ok(None);
+        }
+        let Ok((job, dev, ino, raw)) = serde_json::from_slice::<(String, u64, u64, Vec<u8>)>(&buf)
+        else {
+            return Ok(None);
+        };
+        if job != id || (dev, ino) != (dest.initial.dev, dest.initial.ino) {
+            return Err(invalid());
+        }
+        // Both logs must still be private, single-link regular files.
+        reader(&self.dir, "installed")?;
+        let name = OsStr::from_bytes(&raw);
+        scan::check_name(name)?;
+        let live = optional(&dest.fd, name)?;
+        let tree = optional(&self.dir, OsStr::new("tree"))?;
+        check_count(&self.dir, usize::from(tree.is_some()))?;
+        let slot = if let Some(s) = &tree {
+            let base = scan::open_directory(&self.dir, OsStr::new("tree"), (s.dev, s.ino))?;
+            private(&base, true)?;
+            let slot = optional(&base, name)?;
+            if tree::count_children(&base)? != usize::from(slot.is_some()) {
+                return Err(invalid());
+            }
+            if let Some(child) = &slot {
+                if child.kind != Kind::Dir || child.dev != dev || s.dev != dev {
+                    return Err(invalid());
+                }
+                o.retain(child)?;
+                let path = Path::new(&format!(".whisk-preparing-{id}/tree")).join(name);
+                self.count_reservation(dest, path, child, o, cancel)?;
+                if scan::lookup(&base, name)? != *child {
+                    return Err(invalid());
+                }
+            }
+            scan::check_dir(&base, s)?;
+            slot
+        } else {
+            None
+        };
+        o.bind(live.as_ref())?;
+        o.bind(tree.as_ref())?;
+        o.bind(slot.as_ref())?;
+        if o.collect_rows.is_some() {
+            o.current = Some(RecoveryEntry {
+                path: name.into(),
+                action: "Add",
+                state: "Uncertain",
+                installed: false,
+                expected:
+                    "Folder scan interrupted. Preserve the private folder. The source total is unknown."
+                        .into(),
+                observed: live.as_ref().map(|s| description(s, None, None)),
+                private: slot.as_ref().map(|s| description(s, None, None)),
+                live: live.map(|s| s.size),
+                slot: slot.as_ref().map(|_| Path::new("tree").join(name)),
+                retained: slot.map(|_| o.retained_bytes),
+            });
+            o.finish_row(dest)?;
+        }
+        Ok(Some(CopyOutcome {
+            planned: 1,
+            bytes_to_copy: 0,
+            published: 0,
+            published_bytes: 0,
+            staged: 0,
+            uncertain: 1,
+            skipped: Vec::new(),
+            pending: false,
+            committed: false,
+            evidence: (self.stamp.dev, self.stamp.ino, sum, xxh3_64(id.as_bytes())),
+        }))
+    }
+
+    fn open(root: &Root, name: &str) -> io::Result<Self> {
+        let stamp = scan::lookup(&root.fd, OsStr::new(name))?;
+        let dir = openat(&root.fd, name, DIRECTORY, Mode::empty())?.into();
+        private(&dir, true)?;
+        scan::check_dir(&dir, &stamp)?;
+        if stamp.dev != root.initial.dev {
+            return Err(invalid());
+        }
+        let logs = [
+            scan::lookup(&dir, OsStr::new(LOGS[0]))?,
+            scan::lookup(&dir, OsStr::new(LOGS[1]))?,
+        ];
+        Ok(Self { dir, stamp, logs })
+    }
+
+    fn revalidate(&self, root: &Root, dest: &Root, folder: &str) -> io::Result<()> {
+        for (name, stamp) in LOGS.into_iter().zip(&self.logs) {
+            if stamp.dev != self.stamp.dev || scan::lookup(&self.dir, OsStr::new(name))? != *stamp {
+                return Err(invalid());
+            }
+        }
+        dest.check_identity()?;
+        root.revalidate()?;
+        scan::check_dir(&self.dir, &self.stamp)?;
+        if scan::lookup(&root.fd, OsStr::new(folder))? != self.stamp {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn inspect(
+        &self,
+        root: &Root,
+        dest: &Root,
+        id: &str,
+        folder: String,
+        collect_rows: bool,
+        cancel: &Cancellation,
+    ) -> io::Result<RecoveryReport> {
+        let committed = folder == receipt(id)?;
+        if committed {
+            check_count(&self.dir, 0)?;
+        }
+        let mut o = Observations {
+            collect_rows: collect_rows.then_some(root),
+            ..Observations::default()
+        };
+        for s in &self.logs {
+            o.bind(Some(s))?;
+        }
+        let reservation = if folder == format!(".whisk-preparing-{id}") {
+            self.reservation(dest, id, &mut o, cancel)?
+        } else {
+            None
+        };
+        let mut outcome = if let Some(reservation) = reservation {
+            reservation
+        } else {
+            reconcile(
+                &self.dir,
+                dest,
+                id,
+                committed,
+                Some(&mut o),
+                cancel,
+                |_, _, _, _| Ok(()),
+            )?
+        };
+        outcome.committed = committed;
+        outcome.pending = folder == PENDING;
+        if !committed {
+            // INFO/ACK carry only CopyOutcome. Bind the log versions and every
+            // live and private observation, including absent names. Archival
+            // changes directory timestamps but preserves identity and mode.
+            let dirs = (
+                root.initial.dev,
+                root.initial.ino,
+                root.initial.mode,
+                self.stamp.mode,
+            );
+            let evidence = serde_json::to_vec(&(dirs, o.proof))?;
+            outcome.evidence.3 = xxh3_64_with_seed(&evidence, outcome.evidence.3);
+        }
+        o.bind(Some(&root.initial))?;
+        o.bind(Some(&self.stamp))?;
+        o.entries.finish()?;
+        let active = !outcome.pending && optional(&root.fd, OsStr::new(PENDING))?.is_some();
+        let archived = folder == format!(".whisk-interrupted-{id}");
+        self.revalidate(root, dest, &folder)?;
+        cancel.check()?;
+        Ok(RecoveryReport {
+            disposable: outcome.complete() && !active && outcome.staged == 0,
+            archived,
+            outcome,
+            folder,
+            journal_bytes: self.logs[0]
+                .size
+                .checked_add(self.logs[1].size)
+                .ok_or_else(invalid)?,
+            retained_bytes: o.retained_bytes,
+            retained_count: o.retained_count,
+            entries: o.entries,
+            proof: o.proof,
+        })
+    }
+
+    // The only disposable data is a completed receipt's two private,
+    // single-link logs. Never descend into a directory or remove a slot.
+    fn dispose(&self, root: &Root, id: &str) -> io::Result<()> {
+        let name = receipt(id)?;
+        let retired = format!(".whisk-disposing-{id}");
+        absent(&root.fd, OsStr::new(PENDING))?;
+        check_count(&self.dir, 0)?;
+        // Fail before changing either name if even the second log has
+        // acquired an immutable flag or an ACL that could prevent disposal.
+        for (log, expected) in LOGS.into_iter().zip(&self.logs) {
+            let file = reader(&self.dir, log)?;
+            scan::check_regular(&self.dir, OsStr::new(log), file.get_ref(), expected)?;
+            #[cfg(target_os = "macos")]
+            {
+                use super::stage::metadata::darwin::{safe_flags, Acl};
+                safe_flags(file.get_ref())?;
+                if Acl::read(file.get_ref())?.is_some() {
+                    return Err(io::Error::other(
+                        "preserve receipt with protected log permissions",
+                    ));
+                }
+            }
+        }
+        root.revalidate()?;
+        if scan::lookup(&root.fd, OsStr::new(&name))? != self.stamp {
+            return Err(invalid());
+        }
+        // Retire the complete receipt atomically. Even an interruption
+        // between unlinks cannot expose half a receipt as a completed job.
+        renameat_with(
+            &root.fd,
+            name.as_str(),
+            &root.fd,
+            retired.as_str(),
+            RenameFlags::NOREPLACE,
+        )?;
+        self.remove_retired(root, &retired).map_err(|e| {
+            io::Error::other(format!(
+                "Receipt retired; cleanup unconfirmed. Check {retired} in the recovery folder. {e}"
+            ))
+        })
+    }
+
+    fn remove_retired(&self, root: &Root, name: &str) -> io::Result<()> {
+        root.fd.sync_all()?;
+        root.check_identity()?;
+        let named = scan::lookup(&root.fd, OsStr::new(name))?;
+        if (named.dev, named.ino) != (self.stamp.dev, self.stamp.ino) {
+            return Err(invalid());
+        }
+        remove_logs(root, &self.dir, name, &self.logs, |log| {
+            if log == "intent" {
+                self.dir.sync_all()?;
+            }
+            Ok(())
+        })?;
+        root.fd.sync_all()
+    }
+}
+
+/// Inspect a job for explicit recovery management. No operation is authorized
+/// by the display paths, sizes, or totals.
+pub fn inspect_recovery(
+    destination: &Path,
+    recovery: &Path,
+    id: &str,
+) -> io::Result<RecoveryReport> {
+    inspect_recovery_with_cancel(destination, recovery, id, &Cancellation::default())
+}
+
+pub(crate) fn inspect_recovery_with_cancel(
+    destination: &Path,
+    recovery: &Path,
+    id: &str,
+    cancel: &Cancellation,
+) -> io::Result<RecoveryReport> {
+    cancel.check()?;
+    #[cfg(target_os = "macos")]
+    let _policy = scan::inhibit_hydration()?;
+    let dest = Root::open(destination)?;
+    let root = lock(recovery, &dest)?;
+    let name = job_folder(&root, id)?;
+    Journal::open(&root, &name)?.inspect(&root, &dest, id, name, true, cancel)
+}
+
+/// Consume a fresh inspection after consent to this particular operation.
+pub fn manage_recovery(
+    destination: &Path,
+    recovery: &Path,
+    id: &str,
+    report: RecoveryReport,
+    action: RecoveryAction,
+) -> io::Result<()> {
+    manage_recovery_with_cancel(
+        destination,
+        recovery,
+        id,
+        &report,
+        action,
+        &Cancellation::default(),
+    )
+}
+
+pub(crate) fn manage_recovery_with_cancel(
+    destination: &Path,
+    recovery: &Path,
+    id: &str,
+    report: &RecoveryReport,
+    action: RecoveryAction,
+    cancel: &Cancellation,
+) -> io::Result<()> {
+    report.entries.validate(report.outcome.planned, cancel)?;
+    act(
+        destination,
+        recovery,
+        id,
+        &report.outcome,
+        Some(report.proof),
+        action,
+        cancel,
+    )
 }
 
 /// After explicit review of a pending Copy, release the journal interlock.
@@ -1290,40 +2200,65 @@ pub fn acknowledge_interrupted_copy(
     id: &str,
     inspected: &CopyOutcome,
 ) -> io::Result<()> {
-    if !inspected.pending || inspected.committed || inspected.uncertain != 0 {
+    act(
+        destination,
+        recovery,
+        id,
+        inspected,
+        None,
+        RecoveryAction::Acknowledge,
+        &Cancellation::default(),
+    )
+}
+
+pub(super) fn act(
+    destination: &Path,
+    recovery: &Path,
+    id: &str,
+    inspected: &CopyOutcome,
+    proof: Option<u64>,
+    action: RecoveryAction,
+    cancel: &Cancellation,
+) -> io::Result<()> {
+    cancel.check()?;
+    let eligible = match action {
+        RecoveryAction::Acknowledge => inspected.pending && inspected.uncertain == 0,
+        RecoveryAction::ArchiveUncertain => {
+            proof.is_some() && inspected.pending && inspected.uncertain > 0
+        }
+        RecoveryAction::DisposeComplete => {
+            proof.is_some() && inspected.complete() && inspected.staged == 0 && !inspected.pending
+        }
+    };
+    if !eligible {
         return Err(io::Error::other(
-            "expected a fully accounted interrupted copy",
+            "job is ineligible for this recovery action",
         ));
     }
-    let receipt = receipt(id)?;
     #[cfg(target_os = "macos")]
     let _policy = scan::inhibit_hydration()?;
     let dest = Root::open(destination)?;
     let root = lock(recovery, &dest)?;
-    absent(&root.fd, OsStr::new(&receipt))?;
-    absent(&root.fd, OsStr::new(&format!(".whisk-preparing-{id}")))?;
-    let pending = OsStr::new(PENDING);
-    let stamp = scan::lookup(&root.fd, pending)?;
-    let dir: File = openat(&root.fd, pending, DIRECTORY, Mode::empty())?.into();
-    private(&dir, true)?;
-    scan::check_dir(&dir, &stamp)?;
-    let mut live = reconcile(&dir, &dest, id, false, |_, _, _, _| Ok(()))?;
-    live.pending = true;
-    if live != *inspected {
-        return Err(io::Error::other(
-            "interrupted copy changed since inspection",
-        ));
+    let name = job_folder(&root, id)?;
+    let journal = Journal::open(&root, &name)?;
+    let live = journal.inspect(&root, &dest, id, name, false, cancel)?;
+    if live.outcome != *inspected || proof.is_some_and(|p| p != live.proof) {
+        return Err(io::Error::other("job changed since inspection"));
     }
-    dest.check_identity()?;
-    root.revalidate()?;
-    scan::check_dir(&dir, &stamp)?;
-    if scan::lookup(&root.fd, pending)? != stamp {
+    // Stop before the first rename. Once committed, finish the checked
+    // operation so a late cancellation cannot interrupt cleanup.
+    cancel.check()?;
+    if action == RecoveryAction::DisposeComplete && live.disposable {
+        return journal.dispose(&root, id);
+    }
+    if !live.outcome.pending {
         return Err(invalid());
     }
+    let stamp = &journal.stamp;
     let archived = format!(".whisk-interrupted-{id}");
     renameat_with(
         &root.fd,
-        pending,
+        PENDING,
         &root.fd,
         archived.as_str(),
         RenameFlags::NOREPLACE,

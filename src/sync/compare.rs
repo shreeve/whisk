@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
+use std::sync::{Arc, Mutex, TryLockError};
 use xxhash_rust::xxh3::Xxh3Default;
 
 const MIB: u64 = 1024 * 1024;
@@ -29,19 +30,53 @@ pub(super) struct Comparison {
     pub(super) metadata_changed: bool,
 }
 
+#[test]
+fn comparison_error_does_not_leave_a_panicking_worker_unjoined() {
+    let error = std::thread::scope(|scope| {
+        let first = scope.spawn(|| Err(io::ErrorKind::Interrupted.into()));
+        let last = scope.spawn(|| panic!("failed whole-file read"));
+        let mut workers = super::Workers::new("comparison worker panicked");
+        workers.push(Ok(first))?;
+        workers.push(Ok(last))?;
+        workers.join()
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+}
+
 pub(super) struct Comparator {
     buffer: Vec<u8>,
+    serial: Option<Arc<Mutex<()>>>,
 }
 
 impl Default for Comparator {
     fn default() -> Self {
         Self {
             buffer: vec![0; BUFFER_SIZE],
+            serial: None,
         }
     }
 }
 
 impl Comparator {
+    pub(super) fn worker(serial: &Arc<Mutex<()>>) -> Self {
+        Self {
+            serial: Some(serial.clone()),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn defer(serial: &Mutex<()>, size: u64) -> io::Result<bool> {
+        if size <= MIB {
+            return Ok(false);
+        }
+        match serial.try_lock() {
+            Ok(_) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Poisoned(_)) => Err(io::Error::other("comparison worker panicked")),
+        }
+    }
+
     pub(super) fn compare(
         &mut self,
         source: &File,
@@ -66,9 +101,18 @@ impl Comparator {
     ) -> io::Result<Comparison> {
         let mut bytes_per_side = 0;
         let mut decision = Reason::ContentEqual;
+        // Only the whole-file round can exceed the concurrent read limit.
+        // Keep both sides of that round together on one worker.
         for (range, mismatch) in rounds(size) {
-            let left = self.digest(&mut source, range.clone(), cancel)?;
-            let right = self.digest(&mut destination, range.clone(), cancel)?;
+            let _guard = match &self.serial {
+                Some(lock) if range.end - range.start > MIB => Some(
+                    lock.lock()
+                        .map_err(|_| io::Error::other("comparison worker panicked"))?,
+                ),
+                _ => None,
+            };
+            let left = digest_with(&mut self.buffer, &mut source, range.clone(), cancel)?;
+            let right = digest_with(&mut self.buffer, &mut destination, range.clone(), cancel)?;
             bytes_per_side += range.end - range.start;
             if left != right {
                 decision = mismatch;
@@ -121,6 +165,44 @@ pub(super) fn digest_with(
 mod tests {
     use super::*;
     use Reason::{ContentEqual, ContentMismatch, HeadMismatch, TailMismatch};
+
+    #[test]
+    fn only_large_whole_file_reads_hold_the_window_lock() -> io::Result<()> {
+        let lock = Arc::new(Mutex::new(()));
+        let mut comparator = Comparator::worker(&lock);
+        let cancel = Cancellation::default();
+        for size in [MIB, MIB + 1] {
+            let check = |buf: &mut [u8], offset: u64| {
+                let probe = offset == 0 && buf.len() == PROBE as usize;
+                assert_eq!(Comparator::defer(&lock, MIB + 1)?, !probe && size > MIB);
+                assert!(!Comparator::defer(&lock, MIB)?);
+                buf.fill(0);
+                Ok(buf.len())
+            };
+            let result = comparator.compare_with(check, check, size, &cancel)?;
+            assert_eq!(result.bytes_per_side, PROBE + size);
+            assert!(!Comparator::defer(&lock, size)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn poisoned_comparison_window_cannot_defer_to_the_serial_join() {
+        let lock = Arc::new(Mutex::new(()));
+        let panicked = std::panic::catch_unwind(|| {
+            let _guard = lock.lock().unwrap();
+            panic!("failed whole-file read");
+        });
+        assert!(panicked.is_err());
+        assert!(Comparator::defer(&lock, MIB + 1).is_err());
+        let read = |buf: &mut [u8], _: u64| {
+            assert_eq!(buf.len(), PROBE as usize);
+            Ok(buf.len())
+        };
+        assert!(Comparator::worker(&lock)
+            .compare_with(read, read, MIB + 1, &Cancellation::default())
+            .is_err());
+    }
 
     fn recording_reader(
         reads: &mut Vec<(u64, usize)>,

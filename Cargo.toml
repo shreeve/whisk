@@ -11,6 +11,10 @@ publish = false
 [lib]
 crate-type = ["rlib", "staticlib"]
 
+[features]
+# Isolated, single-job benchmarks only. No clocks or counters in normal builds.
+profile-sync = []
+
 [dependencies]
 libc = "0.2"
 aws-lc-rs = { version = "1", default-features = false }

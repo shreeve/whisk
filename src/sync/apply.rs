@@ -1,6 +1,6 @@
 //! Execute only approved operations. The original review and its
 //! cancellation token move into a single-use capability.
-use super::journal::{self, CopyOutcome, Transaction};
+use super::journal::{self, Cleanup, CopyOutcome, Transaction};
 use super::mutation::{self, Targets};
 use super::remote::{Source, Version};
 use super::scan::{self, Kind, Stamp};
@@ -12,6 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
+
+mod stream;
 
 fn reverse(store: &Store) -> impl Iterator<Item = io::Result<Record>> + '_ {
     let mut end = store.len();
@@ -32,13 +34,19 @@ fn reverse(store: &Store) -> impl Iterator<Item = io::Result<Record>> + '_ {
     })
 }
 
+enum Check<'a> {
+    Review,
+    Staged,
+    Final(&'a HashSet<PathBuf>),
+}
+
 // Validate one page of remote versions in one round trip. Local lookups
 // stay inline, and the last check immediately before each rename stays live.
 fn checked_rows<'a>(
     store: &'a Store,
     source: &'a Source,
     cancel: &'a Cancellation,
-    staged: bool,
+    pass: Check<'a>,
 ) -> impl Iterator<Item = io::Result<(Record, Option<Version>)>> + 'a {
     let mut rows = records(store);
     let mut pending = Vec::with_capacity(if source.is_remote() { 128 } else { 0 });
@@ -57,7 +65,11 @@ fn checked_rows<'a>(
                 return None;
             }
             let active = |item: &Record| {
-                (mutation::private_slot(item) && (!staged || item.destination.is_some()))
+                if matches!(pass, Check::Final(missing) if missing.contains(&item.row.path)) {
+                    return false;
+                }
+                (mutation::private_slot(item)
+                    && (matches!(pass, Check::Review) || item.destination.is_some()))
                     || mutation::in_place(item)
                     || item.row.reason == super::Reason::Special && item.source.is_some()
             };
@@ -97,9 +109,10 @@ fn with_final_rows<T>(
     source: &Source,
     cancel: &Cancellation,
     mode: Mode,
+    missing: &HashSet<PathBuf>,
     consume: impl FnOnce(&mut dyn Iterator<Item = CheckedRow>) -> io::Result<T>,
 ) -> io::Result<T> {
-    let mut rows = checked_rows(store, source, cancel, true);
+    let mut rows = checked_rows(store, source, cancel, Check::Final(missing));
     if mode != Mode::Copy || !source.is_remote() || store.len() <= 128 {
         return consume(&mut rows);
     }
@@ -161,9 +174,13 @@ struct Inputs<'a> {
 
 impl<F: FnMut(CopyTotals)> Work<F> {
     fn skip(&mut self, item: &Record) {
-        if self.missing.insert(item.row.path.clone()) {
+        self.withdraw(item.row.path.clone(), item.row.bytes_to_copy);
+    }
+
+    fn withdraw(&mut self, path: PathBuf, bytes: u64) {
+        if self.missing.insert(path) {
             self.totals.entries -= 1;
-            self.totals.bytes -= item.row.bytes_to_copy;
+            self.totals.bytes -= bytes;
             (self.report)(self.totals);
         }
     }
@@ -303,15 +320,18 @@ impl Group {
                 .is_some_and(|(i, path)| *i == index && path == &task.item.row.path),
             "invalid hard-link group order",
         )?;
+        // The independent verification can fail after the leader was
+        // installed. Its temporary task need not survive an early return.
+        let result = stage.run(index, std::slice::from_mut(task), buffer);
+        self.staged.clone_from(&task.item.destination);
+        result?;
         if self.slots.len() == 1 {
             // The other names are outside the selection. Preserve the peer's
             // leader request order, but stage just one independent file.
-            stage.run(index, std::slice::from_mut(task), buffer)?;
             // A missing leader has already consumed its peer request.
             task.missing = task.item.destination.is_none();
             return Ok(());
         }
-        stage.run(index, std::slice::from_mut(task), buffer)?;
         let (parent, first) = tree::slot(stage.dir, stage.branch, &task.item.row.path, index)?;
         let mut stamp = task
             .item
@@ -349,8 +369,7 @@ impl Group {
     // unlink. A partial source withdrawal cannot change a sealed link count.
     fn remove_links(
         &self,
-        dir: &std::fs::File,
-        branch: Option<&tree::Branch>,
+        cleanup: &Cleanup<'_>,
         missing: Option<&HashSet<PathBuf>>,
         withdrawn: &mut HashSet<PathBuf>,
     ) -> io::Result<()> {
@@ -372,9 +391,12 @@ impl Group {
             }
             require(count == paths.len(), "partial hard-link withdrawal")?;
         }
+        let dir = &cleanup.tx.dir;
+        let branch = cleanup.branch;
         let (parent, name) = tree::slot(dir, branch, first, *index)?;
         let file = scan::open_regular(&parent, &name, &expected)?;
         for (index, path) in paths.iter().rev() {
+            cleanup.check()?;
             let (parent, name) = tree::slot(dir, branch, path, *index)?;
             scan::check_regular(&parent, &name, &file, &expected)?;
             rustix::fs::unlinkat(&*parent, &*name, rustix::fs::AtFlags::empty())?;
@@ -391,6 +413,36 @@ impl Group {
 }
 
 impl Staging<'_> {
+    fn install(
+        &self,
+        start: usize,
+        tasks: &mut [Task],
+        kind: Kind,
+        precise: bool,
+        buffers: &mut Vec<Vec<u8>>,
+    ) -> io::Result<()> {
+        #[cfg(feature = "profile-sync")]
+        {
+            use crate::profile as p;
+            p::count(&p::BATCHES, 1);
+            p::count(&p::BATCH_ITEMS, tasks.len());
+        }
+        if self.inputs.source.is_remote() && tasks.len() > 1 {
+            self.remote_batch(start, tasks)
+        } else if cfg!(target_os = "macos")
+            && !self.inputs.source.is_remote()
+            && precise
+            && kind == Kind::File
+            && tasks.len() >= 32
+            && tasks.iter().all(|t| t.item.row.bytes_to_copy <= 1_048_576)
+        {
+            buffers.resize_with(4, || vec![0; 1_048_576]);
+            self.parallel(start, tasks, buffers)
+        } else {
+            self.run(start, tasks, &mut buffers[0])
+        }
+    }
+
     fn remote_batch(&self, start: usize, tasks: &mut [Task]) -> io::Result<()> {
         let queued = |task: &Task| {
             !task.missing && task.item.destination.is_none() && !self.inputs.skipped(&task.item)
@@ -538,20 +590,28 @@ impl Staging<'_> {
     ) -> io::Result<()> {
         let width = tasks.len().div_ceil(buffers.len());
         std::thread::scope(|scope| {
-            let mut handles = Vec::new();
+            let mut handles = super::Workers::new("staging worker panicked");
             for (i, (chunk, buffer)) in tasks.chunks_mut(width).zip(buffers).enumerate() {
                 handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    #[cfg(feature = "profile-sync")]
+                    let _worker = {
+                        use crate::profile as p;
+                        p::count(&p::WORKER_ITEMS, chunk.len());
+                        p::count(
+                            &p::WORKER_BYTES,
+                            chunk
+                                .iter()
+                                .map(|t| t.item.row.bytes_to_copy as usize)
+                                .sum(),
+                        );
+                        p::worker()
+                    };
                     #[cfg(target_os = "macos")]
                     let _policy = scan::inhibit_hydration()?;
                     self.run(start + i * width, chunk, buffer)
-                })?);
+                }))?;
             }
-            for handle in handles {
-                handle
-                    .join()
-                    .map_err(|_| io::Error::other("staging worker panicked"))??;
-            }
-            Ok(())
+            handles.join()
         })
     }
 }
@@ -573,7 +633,7 @@ fn require(ok: bool, message: &str) -> io::Result<()> {
 }
 
 impl Review {
-    fn current(&self, current: &Request) -> io::Result<()> {
+    pub(super) fn current(&self, current: &Request) -> io::Result<()> {
         self.cancel.check()?;
         require(
             &self.request == current
@@ -721,13 +781,17 @@ impl ApprovedCopy {
 
     // The observer is private; tests inject races at the actual commit boundary.
     fn copy(
-        self,
+        mut self,
         current: &Request,
         recovery: &Path,
         mut report: impl FnMut(CopyTotals),
         mut observe: impl FnMut(usize, &Transaction) -> io::Result<()>,
         before_tree_rename: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<CopyOutcome> {
+        #[cfg(feature = "profile-sync")]
+        use crate::profile as p;
+        #[cfg(feature = "profile-sync")]
+        let mut timer = p::Timer::start(&p::SETUP_NS);
         self.review.current(current).map_err(super::unpublished)?;
         #[cfg(target_os = "macos")]
         let _policy = scan::inhibit_hydration().map_err(super::unpublished)?;
@@ -759,6 +823,7 @@ impl ApprovedCopy {
         // boundaries replace the estimate with exact logical work, including
         // sparse holes, clones, aliases, retries, and omitted entries.
         let mut last = None;
+        let mut sent_budget = false;
         let mut progress = |phase, totals: CopyTotals, processed: u64, published| {
             let p = Progress {
                 phase,
@@ -769,10 +834,15 @@ impl ApprovedCopy {
             };
             cancel.report(p);
             let now = std::time::Instant::now();
-            if last.map_or(true, |(previous, time)| {
-                previous != phase || now.duration_since(time).as_millis() >= 100
-            }) {
+            // A push can spend minutes in the first DATA response. Give
+            // the sender a byte budget before it starts advancing progress.
+            if (phase == Phase::Streaming && totals.bytes > 0 && !sent_budget)
+                || last.map_or(true, |(previous, time)| {
+                    previous != phase || now.duration_since(time).as_millis() >= 100
+                })
+            {
                 source.report(p)?;
+                sent_budget |= phase == Phase::Streaming && totals.bytes > 0;
                 last = Some((phase, now));
             }
             Ok::<_, io::Error>(())
@@ -800,6 +870,9 @@ impl ApprovedCopy {
                     item.row.path.components().count() == 1,
                     "no reviewed source names remain; review deletions again",
                 )?;
+                if !item.row.action.source_witness() {
+                    continue;
+                }
                 let Some(s) = &item.source else { continue };
                 let present = if source.is_remote() {
                     source.present(&item.row.path, s)?
@@ -816,17 +889,19 @@ impl ApprovedCopy {
         let mut groups: HashMap<(u64, u64), Group> = HashMap::new();
         let mut metadata_names: HashMap<(u64, u64), Vec<PathBuf>> = HashMap::new();
         let mut file_index = self.directories;
-        let mut writable_root = false;
+        let mut writable_roots = Vec::new();
+        let mut matching_files = 0;
         let mut deferred = Store::new();
         let mut removals = Store::new();
         let mut preflight = || -> io::Result<()> {
+            let mut absences = mutation::Absences::default();
             let mut checked = CopyTotals {
                 entries: 0,
                 bytes: work.totals.bytes,
             };
             progress(Phase::Preparing, checked, 0, 0)?;
             check_nonempty()?;
-            for item in checked_rows(&self.review.records, source, cancel, false) {
+            for item in checked_rows(&self.review.records, source, cancel, Check::Review) {
                 cancel.check()?;
                 let (item, present) = item?;
                 let present = present.map(Version::strict).transpose()?;
@@ -835,12 +910,26 @@ impl ApprovedCopy {
                     work.directories.remember(&item.row.path, s)?;
                     // Moving a directory across parents can require write access
                     // to that directory. Never relax its final mode for a rename.
-                    if item.row.path.parent() == Some(Path::new("")) {
-                        writable_root = item.row.action == Action::Add && s.mode & 0o200 != 0;
+                    if item.row.path.parent() == Some(Path::new(""))
+                        && item.row.action == Action::Add
+                        && s.mode & 0o200 != 0
+                        && writable_roots.len() < 128
+                    {
+                        writable_roots.push(item.row.path.as_os_str().to_owned());
                     }
+                } else if item.row.action == Action::Skip
+                    && item.row.path.parent() == Some(Path::new(""))
+                    && item.source.as_ref().is_some_and(|s| s.kind == Kind::File)
+                {
+                    matching_files += 1;
                 }
                 if item.row.action == Action::Delete {
-                    targets.check_extra(source, &work.directories, &item.row.path)?;
+                    targets.check_extra(
+                        source,
+                        &work.directories,
+                        &item.row.path,
+                        Some(&mut absences),
+                    )?;
                     targets.check(destination, &item)?;
                     removals.push(item, || source.scratch(destination))?;
                 } else if mutation::private_slot(&item) || mutation::in_place(&item) {
@@ -884,13 +973,18 @@ impl ApprovedCopy {
                     progress(Phase::Preparing, checked, 0, 0)?;
                 }
             }
+            absences.finish(source)?;
             deferred.finish()?;
             removals.finish()?;
             source.check_identity()?;
             destination.check_identity()?;
             cancel.check()
         };
+        #[cfg(feature = "profile-sync")]
+        timer.next(&p::PREFLIGHT_NS);
         preflight().map_err(super::unpublished)?;
+        #[cfg(feature = "profile-sync")]
+        timer.next(&p::JOURNAL_NS);
         let mut tx = Transaction::begin(
             &private,
             destination,
@@ -904,21 +998,48 @@ impl ApprovedCopy {
         let mut buffers = vec![vec![0; 1024 * 1024]];
         let mut tasks = Vec::with_capacity(128);
         let mut branch = None;
-        let mut sealed = None;
+        let mut sealed = Vec::new();
         let mut readonly = Vec::new();
         let mut withdrawn = HashSet::new();
+        let mut early = self.review.summary.streaming.then(stream::Early::default);
         let prepared = (|| -> io::Result<()> {
-            progress(Phase::Staging, work.totals, 0, 0)?;
+            #[cfg(feature = "profile-sync")]
+            timer.next(&p::INSTALL_NS);
+            if early.is_none() {
+                progress(Phase::Staging, work.totals, 0, 0)?;
+            }
             if let super::Scope::Selected(names) = &current.scope {
-                if names.len() == 1
-                    && self.directories != 0
-                    && writable_root
+                // Every selected name must be a new writable root or a matching
+                // file. Only roots enter the private tree. A 129th root fails
+                // the count check. Never split links across separate renames.
+                if !writable_roots.is_empty()
+                    && writable_roots.len() + matching_files == names.len()
+                    && (writable_roots.len() == 1 || groups.is_empty())
                     && targets.anchors == 0
                     && deferred.len() == 0
                     && removals.len() == 0
                 {
-                    branch = Some(tree::Branch::new(&tx.dir, &names[0])?);
+                    branch = Some(tree::Branch::new(&tx.dir, &writable_roots)?);
                 }
+            }
+            if let Some(slots) = &mut early {
+                let tree = branch.as_mut().ok_or(io::ErrorKind::InvalidData)?;
+                #[cfg(target_os = "macos")]
+                {
+                    tree.packed = super::plan::precise_times(&tree.base);
+                }
+                (self.count, self.directories) = stream::Stream {
+                    review: &self.review,
+                    work: &mut work,
+                    targets: &mut targets,
+                    groups: &mut groups,
+                    tree,
+                    tx: &mut tx,
+                    buffers: &mut buffers,
+                }
+                .collect(slots, &private, &self.id, &mut staged, &mut progress)?;
+                early = None;
+                progress(Phase::Staging, work.totals, work.totals.bytes, 0)?;
             }
             // Parents precede children. Keep deferred entries in the spillable review.
             for kind in [Kind::Dir, Kind::File, Kind::Link] {
@@ -974,22 +1095,13 @@ impl ApprovedCopy {
                             }
                         }
                     }
-                    if source.is_remote() && tasks.len() > 1 {
-                        batch.remote_batch(staged.len(), &mut tasks)?;
-                    } else if cfg!(target_os = "macos")
-                        && !source.is_remote()
-                        && self.review.summary.quick_mode_available
-                        && kind == Kind::File
-                        && tasks.len() >= 32
-                        && tasks
-                            .iter()
-                            .all(|task| task.item.row.bytes_to_copy <= 1024 * 1024)
-                    {
-                        buffers.resize_with(4, || vec![0; 1024 * 1024]);
-                        batch.parallel(staged.len(), &mut tasks, &mut buffers)?;
-                    } else {
-                        batch.run(staged.len(), &mut tasks, &mut buffers[0])?;
-                    }
+                    batch.install(
+                        staged.len(),
+                        &mut tasks,
+                        kind,
+                        self.review.summary.quick_mode_available,
+                        &mut buffers,
+                    )?;
                     for Task {
                         item,
                         original,
@@ -1073,11 +1185,18 @@ impl ApprovedCopy {
             }
             staged.finish()?;
             require(staged.len() == self.count, "incomplete stage")?;
+            #[cfg(feature = "profile-sync")]
+            timer.next(&p::PREPARE_NS);
             tx.prepare(&private, branch.is_some())?;
+            #[cfg(feature = "profile-sync")]
+            timer.next(&p::VALIDATE_NS);
             observe(0, &tx)?;
             let mut before = records(&originals);
             // Validate the complete batch before the first visible change.
-            for (index, item) in checked_rows(&staged, source, cancel, true).enumerate() {
+            #[cfg(target_os = "macos")]
+            let mut files = scan::Manifest::default();
+            let mut absences = mutation::Absences::default();
+            for (index, item) in checked_rows(&staged, source, cancel, Check::Staged).enumerate() {
                 cancel.check()?;
                 let (item, present) = item?;
                 let original = if mutation::swaps(&item) {
@@ -1088,7 +1207,12 @@ impl ApprovedCopy {
                     None
                 };
                 if item.row.action == Action::Delete {
-                    targets.check_extra(source, &work.directories, &item.row.path)?;
+                    targets.check_extra(
+                        source,
+                        &work.directories,
+                        &item.row.path,
+                        Some(&mut absences),
+                    )?;
                     targets.check(destination, &item)?;
                 } else if present == Some(Version::Edited) {
                     work.edited.insert(item.row.path.clone());
@@ -1102,7 +1226,13 @@ impl ApprovedCopy {
                     if let Some(expected) = &item.destination {
                         if let Some(tree) = &mut branch {
                             if !work.missing.contains(&item.row.path) {
-                                tree.validate_child(&item.row.path, expected)?;
+                                tree.validate_child(
+                                    index,
+                                    &item.row.path,
+                                    expected,
+                                    #[cfg(target_os = "macos")]
+                                    (&mut files, cancel),
+                                )?;
                             }
                         } else {
                             tx.check_slot(index, expected)?;
@@ -1110,18 +1240,27 @@ impl ApprovedCopy {
                     }
                 }
             }
+            absences.finish(source)?;
+            #[cfg(target_os = "macos")]
             if let Some(tree) = &branch {
+                files.finish(tree, cancel)?;
+            }
+            #[cfg(feature = "profile-sync")]
+            timer.next(&p::SEAL_NS);
+            if let Some(tree) = &mut branch {
                 // Children have no public names yet. Remove only exact
                 // withdrawn slots, then check every directory's inventory
                 // and restore its metadata from the leaves up.
+                tx.check_location(&private)?;
+                tree.check_location(&tx.dir)?;
                 if !work.missing.is_empty() {
+                    let cleanup = Cleanup {
+                        root: &private,
+                        tx: &tx,
+                        branch: Some(tree),
+                    };
                     for group in groups.values() {
-                        group.remove_links(
-                            &tx.dir,
-                            Some(tree),
-                            Some(&work.missing),
-                            &mut withdrawn,
-                        )?;
+                        group.remove_links(&cleanup, Some(&work.missing), &mut withdrawn)?;
                     }
                     for item in reverse(&staged) {
                         cancel.check()?;
@@ -1130,7 +1269,7 @@ impl ApprovedCopy {
                             work.missing.contains(&item.row.path)
                                 && !withdrawn.contains(&item.row.path)
                         }) {
-                            tree.remove(&item.row.path, &s)?;
+                            cleanup.remove_tree(&item.row.path, &s)?;
                             withdrawn.insert(item.row.path);
                         }
                     }
@@ -1145,18 +1284,19 @@ impl ApprovedCopy {
                                 &item.row.path,
                                 item.destination.as_ref().unwrap(),
                                 item.source.as_ref().unwrap(),
+                                cancel,
                             )?;
                             if live.mode & 0o200 == 0 {
                                 readonly.push((item.row.path.clone(), live.clone()));
                             }
-                            if item.row.path == Path::new(&tree.name) {
-                                sealed = Some(live);
+                            if item.row.path.parent() == Some(Path::new("")) {
+                                sealed.push((item, live));
                             }
                         }
                     }
                     end = start;
                 }
-                tree.check(&tx.dir, usize::from(sealed.is_some()))?;
+                tree.check(&tx.dir, sealed.len())?;
                 rustix::fs::fsync(&tree.base)?;
                 tx.seal_tree(&withdrawn, &work.edited)?;
             }
@@ -1171,11 +1311,21 @@ impl ApprovedCopy {
             // recorded, even when a worker failed partway through its batch.
             let cleanup = (|| {
                 tx.check_location(&private)?;
+                let cleanup = Cleanup {
+                    root: &private,
+                    tx: &tx,
+                    branch: branch.as_ref(),
+                };
                 if let Some(tree) = &branch {
-                    tree.unseal(&readonly)?;
+                    tree.check_location(&tx.dir)?;
+                    tree.unseal(&readonly, &cleanup)?;
                 }
                 for group in groups.values() {
-                    group.remove_links(&tx.dir, branch.as_ref(), None, &mut withdrawn)?;
+                    group.remove_links(&cleanup, None, &mut withdrawn)?;
+                }
+                if let (Some(slots), Some(_)) = (early, &branch) {
+                    slots.discard(&cleanup)?;
+                    staged = Store::new();
                 }
                 let indices = (0..staged.len() + tasks.len()).rev();
                 let rest = tasks.into_iter().rev().map(|t| Ok(t.item));
@@ -1185,14 +1335,16 @@ impl ApprovedCopy {
                         continue;
                     }
                     if let Some(s) = item.destination {
-                        if let Some(tree) = &branch {
-                            tree.remove(&item.row.path, &s)?;
+                        if branch.is_some() {
+                            cleanup.remove_tree(&item.row.path, &s)?;
                         } else {
+                            cleanup.check()?;
                             stage::remove_new_slot(&tx.dir, OsStr::new(&index.to_string()), &s)?;
                         }
                     }
                 }
                 if let Some(tree) = &branch {
+                    tx.check_location(&private)?;
                     tree.remove_empty(&tx.dir)?;
                 }
                 tx.discard(&private)
@@ -1208,37 +1360,52 @@ impl ApprovedCopy {
             }
             return Err(super::unpublished(stop));
         }
+        #[cfg(feature = "profile-sync")]
+        timer.next(&p::PUBLISH_NS);
         tx.activate(&private)?;
         if let Some(mut tree) = branch {
-            tree.check(&tx.dir, usize::from(sealed.is_some()))?;
-            if let Some(expected) = &sealed {
-                let root = staged
-                    .page(0, 1)?
-                    .pop()
-                    .ok_or(io::ErrorKind::UnexpectedEof)?;
-                require(
-                    root.row.path == Path::new(&tree.name),
-                    "unexpected tree root",
-                )?;
-                before_tree_rename()?;
-                if work.publishable(source, &root)? {
+            let mut before_tree_rename = Some(before_tree_rename);
+            let mut lost = HashSet::new();
+            // Sealing ran from leaves to roots. Land in review order, checking
+            // each source again immediately before its own exclusive rename.
+            for (position, (root, expected)) in sealed.iter().rev().enumerate() {
+                let name = root.row.path.as_os_str();
+                if position > 0 {
+                    progress(Phase::Publishing, work.totals, work.totals.bytes, published)?;
+                }
+                if !source.is_remote() {
+                    source.check_identity()?;
+                }
+                if let Some(observe) = before_tree_rename.take() {
+                    observe()?;
+                }
+                // A vanished root must enter withdrawal before any cleanup.
+                // Check live roots again after the full descendant pass.
+                let count = if work.publishable(source, root)? {
+                    let count = tree.check_landing(name, &staged, cancel)?;
+                    // The descendant pass can take seconds. The selected
+                    // folder can still match through a detached source fd.
+                    // A remote STAT checks the endpoint path on both sides.
+                    if !source.is_remote() {
+                        source.check_identity()?;
+                    }
+                    work.publishable(source, root)?.then_some(count)
+                } else {
+                    None
+                };
+                if let Some(count) = count {
                     destination.check_identity()?;
+                    tx.check_location(&private)?;
+                    tree.check(&tx.dir, sealed.len() - position + lost.len())?;
                     require(
-                        scan::lookup(&tree.base, &tree.name)? == *expected,
+                        scan::lookup(&tree.base, name)? == *expected,
                         "private root changed",
                     )?;
                     cancel.check()?;
-                    stage::publish_new(
-                        &tx.dir,
-                        &tree.base,
-                        &tree.name,
-                        expected,
-                        &destination.fd,
-                        &tree.name,
-                    )?;
-                    published = work.totals.entries;
+                    stage::publish_new(&tx.dir, &tree.base, name, expected, &destination.fd, name)?;
+                    published += count;
                     observe(published, &tx)?;
-                    let live = scan::lookup(&destination.fd, &tree.name)?;
+                    let live = scan::lookup(&destination.fd, name)?;
                     require(
                         live == Stamp {
                             ctime: live.ctime,
@@ -1246,42 +1413,94 @@ impl ApprovedCopy {
                         },
                         "published tree changed",
                     )?;
-                    targets.output = std::mem::take(&mut tree.parents);
                 } else {
-                    tree.check(&tx.dir, 1)?;
                     require(
-                        scan::lookup(&tree.base, &tree.name)? == *expected,
+                        scan::lookup(&tree.base, name)? == *expected,
                         "private root changed",
                     )?;
-                    tx.withdraw_tree(&private, &self.id)?;
-                    tree.unseal(&readonly)?;
-                    for group in groups.values() {
-                        group.remove_links(&tx.dir, Some(&tree), None, &mut withdrawn)?;
-                    }
-                    for item in reverse(&staged) {
-                        let item = item?;
-                        if let Some(s) = &item.destination {
-                            if !withdrawn.contains(&item.row.path) {
-                                tree.remove(&item.row.path, s)?;
-                            }
-                        }
+                    lost.insert(name);
+                }
+            }
+            // With siblings already visible the interlock must remain active
+            // throughout cleanup. Persist every late omission first so a crash
+            // partway through dismantling a private root is inspectable.
+            tx.check_location(&private)?;
+            tree.check(&tx.dir, lost.len())?;
+            let partial = !lost.is_empty() && published != 0;
+            if partial {
+                for item in records(&staged) {
+                    let item = item?;
+                    if lost.contains(item.row.path.iter().next().unwrap()) {
                         work.skip(&item);
                     }
                 }
             }
-            for (index, item) in records(&staged).enumerate() {
-                let item = item?;
-                let live = item
-                    .destination
-                    .as_ref()
-                    .filter(|_| !work.missing.contains(&item.row.path));
-                tx.installed(index, live, work.edited.contains(&item.row.path), None)?;
+            let record_installations =
+                |tx: &mut Transaction, missing: &HashSet<PathBuf>, edited: &HashSet<PathBuf>| {
+                    for (index, item) in records(&staged).enumerate() {
+                        let item = item?;
+                        let live = item
+                            .destination
+                            .as_ref()
+                            .filter(|_| !missing.contains(&item.row.path));
+                        tx.installed(index, live, edited.contains(&item.row.path), None)?;
+                    }
+                    Ok::<_, io::Error>(())
+                };
+            if partial {
+                record_installations(&mut tx, &work.missing, &work.edited)?;
+                tx.flush_tree()?;
+                tx.check_location(&private)?;
             }
-            if sealed.is_some() && published == 0 {
+            if !lost.is_empty() {
+                tree.check(&tx.dir, lost.len())?;
+                // Never release the interlock after even one visible rename.
+                if published == 0 {
+                    tx.withdraw_tree(&private, &self.id)?;
+                }
+                for name in &lost {
+                    tree.check_landing(name, &staged, cancel)?;
+                }
+                tx.check_location(&private)?;
+                tree.check(&tx.dir, lost.len())?;
+                readonly.retain(|(path, _)| lost.contains(path.iter().next().unwrap()));
+                let cleanup = Cleanup {
+                    root: &private,
+                    tx: &tx,
+                    branch: Some(&tree),
+                };
+                tree.unseal(&readonly, &cleanup)?;
+                for group in groups.values() {
+                    group.remove_links(&cleanup, None, &mut withdrawn)?;
+                }
+                for item in reverse(&staged) {
+                    if partial {
+                        cancel.check()?;
+                    }
+                    let item = item?;
+                    if !lost.contains(item.row.path.iter().next().unwrap()) {
+                        continue;
+                    }
+                    if let Some(s) = &item.destination {
+                        if !withdrawn.contains(&item.row.path) {
+                            cleanup.remove_tree(&item.row.path, s)?;
+                        }
+                    }
+                    if !partial {
+                        work.skip(&item);
+                    }
+                }
+            }
+            targets.output = std::mem::take(&mut tree.parents);
+            if !partial {
+                record_installations(&mut tx, &work.missing, &work.edited)?;
+            }
+            if !lost.is_empty() && published == 0 {
                 tree.check(&tx.dir, 0)?;
                 tx.flush_tree()?;
                 tx.activate(&private)?;
             }
+            tx.check_location(&private)?;
             tree.remove_empty(&tx.dir)?;
         } else {
             let mut before = records(&originals);
@@ -1304,7 +1523,7 @@ impl ApprovedCopy {
                     None
                 };
                 if item.row.action == Action::Delete {
-                    targets.check_extra(source, &work.directories, &item.row.path)?;
+                    targets.check_extra(source, &work.directories, &item.row.path, None)?;
                     check_nonempty()?;
                     let parent = targets.output.parent(destination, &item.row.path)?;
                     let old = mutation::displace(
@@ -1473,14 +1692,18 @@ impl ApprovedCopy {
         destination.check_identity()?;
         cancel.check()?;
         let mut remaining = self.count;
+        let mut absences = mutation::Absences::default();
         let mut rereads = Vec::new();
+        #[cfg(feature = "profile-sync")]
+        timer.next(&p::RECONCILE_NS);
         progress(Phase::Verifying, work.totals, work.totals.bytes, published)?;
-        with_final_rows(&staged, source, cancel, current.mode, |reviewed| {
+        let reconcile = |reviewed: &mut dyn Iterator<Item = CheckedRow>| {
             tx.finish(
                 &private,
                 destination,
                 &self.id,
                 work.totals,
+                cancel,
                 |name, expected, skipped, digest| {
                     cancel.check()?;
                     let (item, present) = reviewed.next().ok_or(io::ErrorKind::UnexpectedEof)??;
@@ -1492,7 +1715,12 @@ impl ApprovedCopy {
                         "journal no longer matches the approved copy",
                     )?;
                     if item.row.action == Action::Delete {
-                        targets.check_extra(source, &work.directories, &item.row.path)?;
+                        targets.check_extra(
+                            source,
+                            &work.directories,
+                            &item.row.path,
+                            Some(&mut absences),
+                        )?;
                     } else if !skipped {
                         if current.verify_content
                             && item.source.as_ref().unwrap().kind == Kind::File
@@ -1538,6 +1766,9 @@ impl ApprovedCopy {
                             work.check(source, &item)?;
                         }
                     }
+                    if remaining == 0 {
+                        absences.finish(source)?;
+                    }
                     if rereads.len() == 128 || (remaining == 0 && !rereads.is_empty()) {
                         super::verify::reread(
                             &mut rereads,
@@ -1550,7 +1781,15 @@ impl ApprovedCopy {
                     Ok(())
                 },
             )
-        })
+        };
+        with_final_rows(
+            &staged,
+            source,
+            cancel,
+            current.mode,
+            &work.missing,
+            reconcile,
+        )
     }
 }
 
@@ -1632,7 +1871,8 @@ mod tests {
                 cancel.cancel();
             }
             let mut count = 0;
-            let result = with_final_rows(&staged, &source, &cancel, Mode::Copy, |rows| {
+            let missing = HashSet::new();
+            let result = with_final_rows(&staged, &source, &cancel, Mode::Copy, &missing, |rows| {
                 for row in rows {
                     let (item, version) = row?;
                     assert_eq!(item.row.path, PathBuf::from(count.to_string()));
@@ -1727,6 +1967,299 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn selected_roots_beside_a_match_reconcile_after_each_rename() -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        for mode in [Mode::Update, Mode::Mirror] {
+            for stop in [Some(2), Some(145), None] {
+                let temp = tempfile::tempdir()?;
+                let (mut req, recovery) = selected_tree(&temp.path().canonicalize()?)?;
+                req.mode = mode;
+                req.scope = Scope::Selected(vec!["tree".into(), "a".into(), "first".into()]);
+                fs::create_dir(req.source.join("first"))?;
+                fs::write(req.source.join("first/data"), b"first")?;
+                let adjacent = req.destination.join("a");
+                fs::write(&adjacent, b"a")?;
+                let mtime = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+                filetime::set_file_mtime(req.source.join("a"), mtime)?;
+                filetime::set_file_mtime(&adjacent, mtime)?;
+                let original = adjacent.metadata()?;
+                let review = req.compare(&Cancellation::default())?;
+                assert_eq!(review.page(0, 1)?[0].action, Action::Skip);
+                let job = review.approve_sync(&req, SyncAuthorization::default())?;
+                let id = job.id().to_owned();
+                let mut observed = Vec::new();
+                let result = job.run(&req, &recovery, |n, _| {
+                    if n > 0 {
+                        observed.push(n);
+                        assert_eq!(fs::read(req.destination.join("first/data"))?, b"first");
+                        assert_eq!(req.destination.join("tree").try_exists()?, n == 145);
+                        if Some(n) == stop {
+                            return Err(io::Error::other("interrupted after rename"));
+                        }
+                    }
+                    Ok(())
+                });
+                let out = inspect_copy(&req.destination, &recovery, &id)?;
+                if let Some(n) = stop {
+                    assert_eq!(result.unwrap_err().to_string(), "interrupted after rename");
+                    assert!(out.pending && !out.complete());
+                    assert_eq!((out.published, out.staged, out.uncertain), (n, 145 - n, 0));
+                } else {
+                    assert!(out.complete());
+                    assert_eq!(result?, out);
+                }
+                assert_eq!(
+                    observed,
+                    if stop == Some(2) {
+                        vec![2]
+                    } else {
+                        vec![2, 145]
+                    }
+                );
+                let live = adjacent.metadata()?;
+                assert_eq!(live.ino(), original.ino());
+                assert_eq!(live.ctime(), original.ctime());
+                assert_eq!(live.ctime_nsec(), original.ctime_nsec());
+                assert_eq!(fs::read(&adjacent)?, b"a");
+                assert!(!req.destination.join("b").try_exists()?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selected_roots_exclude_adjacent_mutations_anchors_and_overflow() -> io::Result<()> {
+        for case in ["replace", "metadata", "anchor", "overflow", "limit"] {
+            let temp = tempfile::tempdir()?;
+            let (mut req, recovery) = fixture(&temp.path().canonicalize()?)?;
+            req.mode = Mode::Update;
+            let count = match case {
+                "overflow" => 129,
+                "limit" => 128,
+                _ => 1,
+            };
+            let mut names = vec!["a".into()];
+            for i in 0..count {
+                let name = format!("new-{i}");
+                fs::create_dir(req.source.join(&name))?;
+                names.push(name.into());
+            }
+            let adjacent = req.destination.join("a");
+            fs::write(&adjacent, if case == "replace" { "old" } else { "a" })?;
+            filetime::set_file_mtime(
+                &adjacent,
+                filetime::FileTime::from_last_modification_time(&req.source.join("a").metadata()?),
+            )?;
+            if case == "metadata" {
+                fs::set_permissions(&adjacent, fs::Permissions::from_mode(0o400))?;
+            }
+            if case == "anchor" {
+                fs::create_dir(req.source.join("existing"))?;
+                fs::create_dir(req.destination.join("existing"))?;
+                names.push("existing".into());
+            }
+            req.scope = Scope::Selected(names);
+            let review = req.compare(&Cancellation::default())?;
+            let action = match case {
+                "replace" => Action::Replace,
+                "metadata" => Action::Metadata,
+                _ => Action::Skip,
+            };
+            assert_eq!(review.page(0, 1)?[0].action, action);
+            let approved = review.approve_sync(
+                &req,
+                SyncAuthorization {
+                    quiescent: true,
+                    ..Default::default()
+                },
+            )?;
+            let mut checked = false;
+            let out = approved.run(&req, &recovery, |n, tx| {
+                if n == 0 {
+                    let tree = recovery.join(&tx.name).join("tree");
+                    assert_eq!(tree.try_exists()?, case == "limit", "{case}");
+                    checked = true;
+                }
+                Ok(())
+            })?;
+            assert!(checked && out.complete(), "{case}");
+            assert_eq!(fs::read(adjacent)?, b"a");
+            assert!(req.destination.join("new-0").is_dir());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selected_roots_publish_whole_and_reconcile_between_renames() -> io::Result<()> {
+        for mode in [Mode::Copy, Mode::Update, Mode::Mirror] {
+            for interrupt in [true, false] {
+                let temp = tempfile::tempdir()?;
+                let (mut req, recovery) = selected_tree(&temp.path().canonicalize()?)?;
+                req.mode = mode;
+                req.scope = Scope::Selected(vec!["tree".into(), "first".into(), "last".into()]);
+                for name in ["first", "last"] {
+                    fs::create_dir(req.source.join(name))?;
+                    fs::write(req.source.join(name).join("data"), name)?;
+                }
+                let review = req.compare(&Cancellation::default())?;
+                let job = if mode == Mode::Copy {
+                    review.approve_copy(&req)?
+                } else {
+                    review.approve_sync(&req, SyncAuthorization::default())?
+                };
+                let id = job.id().to_owned();
+                let mut observed = Vec::new();
+                let result = job.run(&req, &recovery, |n, _| {
+                    if n != 0 {
+                        observed.push(n);
+                        assert_eq!(fs::read(req.destination.join("first/data"))?, b"first");
+                        if n == 2 {
+                            assert!(!req.destination.join("tree").try_exists()?);
+                            if interrupt {
+                                return Err(io::Error::other("stop between renames"));
+                            }
+                            fs::rename(req.source.join("last"), req.source.join("gone"))?;
+                        }
+                    }
+                    Ok(())
+                });
+                let out = inspect_copy(&req.destination, &recovery, &id)?;
+                if interrupt {
+                    assert_eq!(result.unwrap_err().to_string(), "stop between renames");
+                    assert_eq!(observed, [2]);
+                    assert!(out.pending);
+                    assert_eq!((out.published, out.staged, out.uncertain), (2, 145, 0));
+                } else {
+                    assert_eq!(result?, out);
+                    assert!(out.complete());
+                    assert_eq!(observed, [2, 145]);
+                    assert_eq!(out.skipped.len(), 2);
+                    assert_eq!(fs::read(req.destination.join("tree/sub/139"))?, b"139");
+                }
+                assert!(!req.destination.join("last").try_exists()?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selected_roots_reject_changes_between_renames() -> io::Result<()> {
+        for change in [
+            "source",
+            "extra",
+            "edit",
+            "container",
+            "installed",
+            "interlock",
+            "moved",
+        ] {
+            let temp = tempfile::tempdir()?;
+            let (mut req, recovery) = selected_tree(&temp.path().canonicalize()?)?;
+            req.scope = Scope::Selected(vec!["tree".into(), "first".into()]);
+            fs::create_dir(req.source.join("first"))?;
+            let job = req.compare(&Cancellation::default())?.approve_copy(&req)?;
+            let id = job.id().to_owned();
+            let base = recovery.join(".whisk-transaction/tree");
+            let result = job.run(&req, &recovery, |n, _| {
+                if n == 1 {
+                    match change {
+                        "source" => fs::rename(&req.source, req.source.with_file_name("moved"))?,
+                        "extra" => fs::write(base.join("tree/sub/extra"), b"unreviewed")?,
+                        "edit" => fs::write(base.join("tree/sub/99"), b"??")?,
+                        "installed" => {
+                            fs::write(base.parent().unwrap().join("installed"), b"corrupt")?
+                        }
+                        "interlock" => fs::rename(base.parent().unwrap(), recovery.join("moved"))?,
+                        "moved" => fs::rename(&base, recovery.join("moved"))?,
+                        _ => (),
+                    }
+                } else if n == 144 && change == "container" {
+                    return Err(io::Error::other("stop after final rename"));
+                }
+                Ok(())
+            });
+            assert!(result.is_err(), "{change}");
+            assert!(req.destination.join("first").is_dir());
+            if change == "container" {
+                let out = inspect_copy(&req.destination, &recovery, &id)?;
+                fs::remove_dir(&base)?;
+                assert!(crate::sync::acknowledge_interrupted_copy(
+                    &req.destination,
+                    &recovery,
+                    &id,
+                    &out
+                )
+                .is_err());
+            } else {
+                assert!(!req.destination.join("tree").try_exists()?, "{change}");
+                let retained = match change {
+                    "interlock" => recovery.join("moved/tree"),
+                    "moved" => recovery.join("moved"),
+                    _ => base.clone(),
+                };
+                assert_eq!(
+                    fs::read(retained.join("tree/sub/99"))?,
+                    if change == "edit" { b"??" } else { b"99" }
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_late_withdrawal_keeps_visible_sibling_interlocked() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (mut req, recovery) = selected_tree(&temp.path().canonicalize()?)?;
+        req.scope = Scope::Selected(vec!["tree".into(), "first".into()]);
+        fs::create_dir(req.source.join("first"))?;
+        fs::write(req.source.join("first/data"), b"visible")?;
+        let token = Cancellation::default();
+        let job = req.compare(&token)?.approve_copy(&req)?;
+        let id = job.id().to_owned();
+        let error = job
+            .copy(
+                &req,
+                &recovery,
+                |totals| {
+                    if totals.entries == 2 {
+                        token.cancel();
+                    }
+                },
+                |published, _| {
+                    if published == 2 {
+                        fs::rename(req.source.join("tree"), req.source.join("gone"))?;
+                    }
+                    Ok(())
+                },
+                || Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read(req.destination.join("first/data"))?, b"visible");
+        let out = inspect_copy(&req.destination, &recovery, &id)?;
+        assert!(out.pending && !out.complete());
+        assert_eq!((out.published, out.staged, out.uncertain), (2, 143, 0));
+        let retained = recovery.join(".whisk-transaction/tree/tree/sub/99");
+        assert_eq!(fs::read(&retained)?, b"99");
+        let parent = retained.parent().unwrap();
+        let prior = fs::metadata(parent)?.permissions();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o711))?;
+        assert!(inspect_copy(&req.destination, &recovery, &id).is_err());
+        fs::set_permissions(parent, prior)?;
+        fs::remove_file(&retained)?;
+        let partial = inspect_copy(&req.destination, &recovery, &id)?;
+        assert!(partial.pending && !partial.complete());
+        assert_eq!((partial.staged, partial.skipped.len()), (142, 1));
+        assert!(
+            crate::sync::acknowledge_interrupted_copy(&req.destination, &recovery, &id, &out)
+                .is_err()
+        );
+        fs::write(retained, b"substitution")?;
+        assert!(inspect_copy(&req.destination, &recovery, &id).is_err());
         Ok(())
     }
 
@@ -1966,6 +2499,264 @@ mod tests {
     }
 
     #[test]
+    fn streaming_leader_survives_verification_error_for_checked_cleanup() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (req, recovery) = fixture(&tmp.path().canonicalize()?)?;
+        fs::hard_link(req.source.join("a"), req.source.join("alias"))?;
+        let cancel = Cancellation::default();
+        let review = req.compare(&cancel)?;
+        let private = journal::lock(&recovery, &review.destination)?;
+        let tx = Transaction::begin(
+            &private,
+            &review.destination,
+            &"a".repeat(32),
+            2,
+            &review,
+            0,
+        )?;
+        let stage = Staging {
+            inputs: Inputs {
+                source: &review.source,
+                directories: &Tree::default(),
+                missing: &HashSet::new(),
+            },
+            dir: &tx.dir,
+            branch: None,
+            verify: true,
+            cancel: &cancel,
+        };
+        let mut task = Task {
+            item: review.records.page(0, 1)?.pop().unwrap(),
+            original: None,
+            digest: None,
+            edited: false,
+            missing: false,
+        };
+        let mut group = Group {
+            slots: vec![(0, "a".into()), (1, "alias".into())],
+            ..Group::default()
+        };
+        // One byte suffices to copy, but cannot hold both verification halves.
+        let err = group.prepare(&stage, 0, &mut task, &mut [0]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(recovery.join(&tx.name).join("0"))?, b"a");
+        let cleanup = Cleanup {
+            root: &private,
+            tx: &tx,
+            branch: None,
+        };
+        group.remove_links(&cleanup, None, &mut HashSet::new())?;
+        tx.discard(&private)?;
+        assert_eq!(fs::read_dir(recovery)?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn final_remote_checks_exclude_withdrawn_stages() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (req, _) = fixture(&tmp.path().canonicalize()?)?;
+        let cancel = Cancellation::default();
+        let review = req.compare(&cancel)?;
+        let mut staged = Store::new();
+        for mut row in review.records.page(0, 2)? {
+            row.destination = row.source.clone();
+            staged.push(row, tempfile::tempfile)?;
+        }
+        let missing = HashSet::from([PathBuf::from("a")]);
+        let source = Source::fixture(review.source.initial().clone(), &b"STAT\x01\x01"[..]);
+        with_final_rows(&staged, &source, &cancel, Mode::Copy, &missing, |rows| {
+            for row in rows {
+                let (item, version) = row?;
+                assert_eq!(version.is_none(), missing.contains(&item.row.path));
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn streaming_cancel_after_private_aliases_are_installed() -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir()?;
+        let (mut req, recovery) = selected_tree(&temp.path().canonicalize()?)?;
+        req.stream_copy = true;
+        let src = req.source.join("tree");
+        fs::hard_link(src.join("sub/99"), src.join("first"))?;
+        let cancel = Cancellation::default();
+        let job = req.compare(&cancel)?.approve_copy(&req)?;
+        let mut observed = false;
+        let result = job.run(&req, &recovery, |at, tx| {
+            assert_eq!(at, 0);
+            let staged = recovery.join(&tx.name).join("tree/tree");
+            let leader = fs::metadata(staged.join("first"))?;
+            assert_eq!(leader.nlink(), 2);
+            assert_eq!(leader.ino(), fs::metadata(staged.join("sub/99"))?.ino());
+            observed = true;
+            cancel.cancel();
+            Ok(())
+        });
+        assert!(observed);
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(is_unpublished(&error), "{error}");
+        assert_eq!(fs::read_dir(recovery)?.count(), 0);
+        assert_eq!(fs::read_dir(req.destination)?.count(), 0);
+        assert_eq!(fs::metadata(src.join("first"))?.nlink(), 2);
+        assert_eq!(fs::read(src.join("sub/99"))?, b"99");
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_preserves_a_relocated_private_tree_on_cancel() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (mut req, recovery) = selected_tree(&temp.path().canonicalize()?)?;
+        req.stream_copy = true;
+        let cancel = Cancellation::default();
+        let copy = req.compare(&cancel)?.approve_copy(&req)?;
+        let moved = temp.path().join("moved");
+        let err = copy
+            .run(&req, &recovery, |_, tx| {
+                fs::rename(recovery.join(&tx.name).join("tree"), &moved)?;
+                cancel.cancel();
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(!is_unpublished(&err));
+        assert!(!req.destination.join("tree").try_exists()?);
+        assert_eq!(fs::read(moved.join("tree/sub/9"))?, b"9");
+        Ok(())
+    }
+
+    #[test]
+    fn selected_tree_requires_the_live_source_parent_at_publication() -> io::Result<()> {
+        for streaming in [true, false] {
+            let temp = tempfile::tempdir()?;
+            let base = temp.path().canonicalize()?;
+            let (mut req, recovery) = selected_tree(&base)?;
+            req.stream_copy = streaming;
+            let job = req.compare(&Cancellation::default())?.approve_copy(&req)?;
+            let moved = base.join("moved");
+            let result = job.copy(
+                &req,
+                &recovery,
+                |_| {},
+                |_, _| Ok(()),
+                || {
+                    fs::rename(&req.source, &moved)?;
+                    fs::create_dir(&req.source)
+                },
+            );
+            assert!(result.is_err());
+            assert!(!req.destination.join("tree").try_exists()?);
+            assert_eq!(fs::read(moved.join("tree/sub/9"))?, b"9");
+            let staged = recovery.join(".whisk-transaction/tree/tree/sub/9");
+            assert_eq!(fs::read(staged)?, b"9");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_withdrawal_among_64_retained_siblings() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (mut req, recovery) = fixture(&temp.path().canonicalize()?)?;
+        req.scope = Scope::Selected(vec!["tree".into()]);
+        req.stream_copy = true;
+        let tree = req.source.join("tree");
+        fs::create_dir(&tree)?;
+        for i in 0..65 {
+            fs::write(tree.join(format!("f{i:02}")), [i])?;
+        }
+        let copy = req.compare(&Cancellation::default())?.approve_copy(&req)?;
+        let id = copy.id().to_owned();
+        let receipt = copy.run(&req, &recovery, |at, _| {
+            if at == 0 {
+                fs::remove_file(tree.join("f32"))?;
+            }
+            Ok(())
+        })?;
+        assert!(receipt.complete());
+        assert_eq!((receipt.published, receipt.published_bytes), (65, 64));
+        assert_eq!(receipt.skipped.len(), 1);
+        assert_eq!(receipt.skipped[0].path, Path::new("tree/f32"));
+        let out = req.destination.join("tree");
+        assert_eq!(fs::read_dir(&out)?.count(), 64);
+        for i in 0..65u8 {
+            let path = out.join(format!("f{i:02}"));
+            if i == 32 {
+                assert!(!path.try_exists()?);
+            } else {
+                assert_eq!(fs::read(path)?, [i]);
+            }
+        }
+        assert_eq!(inspect_copy(&req.destination, &recovery, &id)?, receipt);
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_rechecks_descendants_after_activation() -> io::Result<()> {
+        for alias in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let (mut req, recovery) = selected_tree(&temp.path().canonicalize()?)?;
+            req.stream_copy = true;
+            let copy = req.compare(&Cancellation::default())?.approve_copy(&req)?;
+            let child = recovery.join(".whisk-transaction/tree/tree/sub/9");
+            let result = copy.copy(
+                &req,
+                &recovery,
+                |_| {},
+                |_, _| Ok(()),
+                || {
+                    if alias {
+                        fs::hard_link(&child, temp.path().join("alias"))
+                    } else {
+                        fs::write(&child, b"changed")
+                    }
+                },
+            );
+            assert!(!req.destination.join("tree").try_exists()?);
+            assert!(result.is_err() && child.try_exists()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_withdraws_a_directory_that_returns_after_its_listing() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (mut req, recovery) = fixture(&temp.path().canonicalize()?)?;
+        req.scope = Scope::Selected(vec!["tree".into()]);
+        req.stream_copy = true;
+        let tree = req.source.join("tree");
+        let child = tree.join("a");
+        let moved = temp.path().join("moved");
+        fs::create_dir_all(&child)?;
+        fs::write(child.join("important"), b"keep")?;
+        fs::create_dir(tree.join("z"))?;
+        fs::write(tree.join("z/file"), b"sibling")?;
+        for i in 0..512 {
+            fs::write(tree.join(format!("b{i}")), b"x")?;
+        }
+        let copy = req.compare(&Cancellation::default())?.approve_copy(&req)?;
+        let id = copy.id().to_owned();
+        let mut restored = false;
+        let receipt = copy.execute_with_totals(&req, &recovery, |totals| {
+            // The first page is staged, but the worker cannot get past
+            // the remaining pages of siblings to list a yet.
+            if totals.entries == 257 {
+                fs::rename(&child, &moved).unwrap();
+            } else if totals.entries == 516 && !restored {
+                fs::rename(&moved, &child).unwrap();
+                restored = true;
+            }
+        })?;
+        assert!(restored && receipt.complete());
+        assert_eq!(receipt.skipped.len(), 1);
+        assert_eq!(receipt.skipped[0].path, Path::new("tree/a"));
+        assert!(!req.destination.join("tree/a").try_exists()?);
+        assert_eq!(fs::read(req.destination.join("tree/z/file"))?, b"sibling");
+        assert_eq!(inspect_copy(&req.destination, &recovery, &id)?, receipt);
+        Ok(())
+    }
+
+    #[test]
     fn selected_tree_cancel_and_vanished_subtree_are_accounted() -> io::Result<()> {
         for target in ["cancel", "tree/sub", "tree"] {
             let temp = tempfile::tempdir()?;
@@ -2200,10 +2991,79 @@ mod tests {
     }
 
     #[test]
+    fn streaming_journal_barrier_errors_preserve_the_receivers_disposition() -> io::Result<()> {
+        check_journal_barriers(true)
+    }
+
+    #[test]
+    fn journal_barrier_errors_require_the_receivers_actual_disposition() -> io::Result<()> {
+        check_journal_barriers(false)
+    }
+
+    fn check_journal_barriers(streaming: bool) -> io::Result<()> {
+        // Intent, job directory, recovery root, installed seal, activation,
+        // final installed rows, and the completed receipt's parent directory.
+        for nth in 1..=7 {
+            let tmp = tempfile::tempdir()?;
+            let (mut req, recovery) = selected_tree(&tmp.path().canonicalize()?)?;
+            req.stream_copy = streaming;
+            let review = req.compare(&Cancellation::default())?;
+            assert_eq!(review.summary().streaming, streaming);
+            let copy = review.approve_copy(&req)?;
+            let id = copy.id().to_owned();
+            journal::FAIL_BARRIER.with(|n| n.set(nth));
+            let err = copy.execute(&req, &recovery).unwrap_err();
+            assert_eq!(journal::FAIL_BARRIER.with(|n| n.replace(0)), 0);
+            assert!(
+                err.to_string()
+                    .contains(&io::Error::from_raw_os_error(libc::EIO).to_string()),
+                "{nth}: {err}"
+            );
+            let visible = req.destination.join("tree");
+            assert_eq!(visible.try_exists()?, nth >= 6);
+            if nth <= 3 {
+                assert!(is_unpublished(&err));
+                assert_eq!(fs::read_dir(&recovery)?.count(), 0);
+                continue;
+            }
+            assert!(!is_unpublished(&err));
+            if nth == 4 {
+                // The seal was written but never confirmed. Keep its logs.
+                let dir = recovery.join(format!(".whisk-preparing-{id}"));
+                assert!(dir.join("installed").is_file() && dir.join("intent").is_file());
+                continue;
+            }
+            let actual = inspect_copy(&req.destination, &recovery, &id)?;
+            assert_eq!(actual.pending, nth != 7);
+            assert_eq!(actual.complete(), nth == 7);
+            assert_eq!(actual.uncertain, 0);
+            if nth == 5 {
+                assert_eq!((actual.published, actual.staged), (0, 143));
+                assert_eq!(
+                    fs::read(recovery.join(".whisk-transaction/tree/tree/sub/99"))?,
+                    b"99"
+                );
+            } else {
+                assert_eq!((actual.published, actual.staged), (143, 0));
+                assert_eq!(fs::read(visible.join("sub/99"))?, b"99");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn selected_tree_interruption_on_either_side_of_rename() -> io::Result<()> {
+        for streaming in [false, true] {
+            interrupted_tree(streaming)?;
+        }
+        Ok(())
+    }
+
+    fn interrupted_tree(streaming: bool) -> io::Result<()> {
         for visible in [false, true] {
             let temp = tempfile::tempdir()?;
-            let (req, recovery) = selected_tree(&temp.path().canonicalize()?)?;
+            let (mut req, recovery) = selected_tree(&temp.path().canonicalize()?)?;
+            req.stream_copy = streaming;
             let copy = req.compare(&Cancellation::default())?.approve_copy(&req)?;
             let id = copy.id().to_owned();
             let err = copy
@@ -2764,6 +3624,159 @@ mod tests {
         let state = inspect_copy(&request.destination, &recovery, &id)?;
         assert_eq!((state.published, state.staged, state.uncertain), (2, 1, 0));
         assert!(!state.complete());
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_linked_replacements_account_for_both_inodes() -> io::Result<()> {
+        use crate::sync::remote::{Direction, Endpoint, Route};
+        use crate::sync::{inspect_recovery, RecoveryAction};
+        use std::os::unix::fs::MetadataExt;
+        // The receiver hook provides deterministic stops. The sshd fixture
+        // then inspects and manages the same on-disk jobs through the peer.
+        let ssh = std::env::var("WHISK_ENGINE_FIXTURE").as_deref() == Ok("sshd");
+        let receiver = Endpoint {
+            host: "127.0.0.1".into(),
+            helper: std::env::var_os("WHISK_TEST_HELPER")
+                .unwrap_or_default()
+                .into(),
+            control: std::env::var_os("WHISK_ENGINE_SSHD_SOCKET").map(Into::into),
+            route: Route::Ssh,
+            direction: if ssh {
+                Direction::Push
+            } else {
+                Direction::Pull
+            },
+        };
+        for stop in 1..=2 {
+            for recorded in [true, false] {
+                let temp = tempfile::tempdir()?;
+                let (mut req, recovery) = fixture(&temp.path().canonicalize()?)?;
+                req.mode = Mode::Update;
+                req.verify_content = true;
+                let dst = &req.destination;
+                fs::remove_file(req.source.join("b"))?;
+                fs::hard_link(req.source.join("a"), req.source.join("b"))?;
+                fs::write(dst.join("a"), b"original")?;
+                fs::hard_link(dst.join("a"), dst.join("b"))?;
+                let old = dst.join("a").metadata()?.ino();
+                let cancel = Cancellation::default();
+                let approved = req.compare(&cancel)?.approve_sync(
+                    &req,
+                    SyncAuthorization {
+                        quiescent: true,
+                        ..Default::default()
+                    },
+                )?;
+                let id = approved.id().to_owned();
+                let result = approved.run(&req, &recovery, |n, _| {
+                    if n == stop {
+                        if !recorded {
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        cancel.cancel();
+                    }
+                    Ok(())
+                });
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+                let token = Cancellation::default();
+                let report = receiver.inspect_recovery(dst, &recovery, &id, &token)?;
+                let out = &report.outcome;
+                assert_eq!(inspect_copy(dst, &recovery, &id)?, *out);
+                assert_eq!(receiver.inspect_copy(dst, &recovery, &id)?, *out);
+                assert!(out.pending && !out.complete());
+                let rows = report.entries.page(0, 2)?;
+                assert_eq!(rows.len(), 2);
+                assert_eq!(
+                    rows,
+                    inspect_recovery(dst, &recovery, &id)?.entries.page(0, 2)?
+                );
+                let counts = (out.published, out.staged, out.uncertain);
+                let action = if recorded {
+                    assert_eq!(counts, (stop, 2 - stop, 0));
+                    assert_eq!(out.published_bytes, stop as u64);
+                    assert_eq!(
+                        rows.iter().filter(|r| r.state == "Staged").count(),
+                        2 - stop
+                    );
+                    RecoveryAction::Acknowledge
+                } else {
+                    assert_eq!(counts, (0, 0, 2));
+                    assert!(rows.iter().all(|r| r.state == "Uncertain"));
+                    assert!(receiver
+                        .acknowledge_interrupted_copy(dst, &recovery, &id, out)
+                        .is_err());
+                    RecoveryAction::ArchiveUncertain
+                };
+                receiver.manage_recovery(dst, &recovery, &id, report, action, &token)?;
+                let archive = recovery.join(format!(".whisk-interrupted-{id}"));
+                let new = dst.join("a").metadata()?.ino();
+                assert_ne!(old, new);
+                for (i, name) in ["a", "b"].iter().enumerate() {
+                    let (mut original, mut replacement) =
+                        (archive.join(i.to_string()), dst.join(name));
+                    if i >= stop {
+                        std::mem::swap(&mut original, &mut replacement);
+                    }
+                    assert_eq!(original.metadata()?.ino(), old);
+                    assert_eq!(replacement.metadata()?.ino(), new);
+                    assert_eq!(fs::read(original)?, b"original");
+                    assert_eq!(fs::read(replacement)?, b"a");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_hard_link_rename_requires_recorded_version_for_ack() -> io::Result<()> {
+        use crate::sync::{acknowledge_interrupted_copy, inspect_recovery};
+        use std::os::unix::fs::MetadataExt;
+        for recorded in [true, false] {
+            let root = tempfile::tempdir()?;
+            let (request, recovery) = fixture(&root.path().canonicalize()?)?;
+            fs::remove_file(request.source.join("b"))?;
+            fs::hard_link(request.source.join("a"), request.source.join("b"))?;
+            let cancel = Cancellation::default();
+            let approved = request.compare(&cancel)?.approve_copy(&request)?;
+            let id = approved.id().to_owned();
+            let result = approved.run(&request, &recovery, |count, _| {
+                if count == 1 {
+                    if !recorded {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    // Let the installed record reach the log before stopping.
+                    cancel.cancel();
+                }
+                Ok(())
+            });
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            let dst = &request.destination;
+            let slot = recovery.join(".whisk-transaction/1");
+            let inode = fs::metadata(dst.join("a"))?.ino();
+            assert_eq!(fs::metadata(&slot)?.ino(), inode);
+            let report = inspect_recovery(dst, &recovery, &id)?;
+            let state = &report.outcome;
+            let counts = (state.published, state.staged, state.uncertain);
+            assert_eq!(inspect_copy(dst, &recovery, &id)?, *state);
+            assert!(!state.complete());
+            if recorded {
+                assert_eq!(counts, (1, 1, 0));
+                fs::write(dst.join("b"), b"unrelated")?;
+                let changed = inspect_copy(dst, &recovery, &id)?;
+                assert_eq!(changed.uncertain, 1);
+                assert!(acknowledge_interrupted_copy(dst, &recovery, &id, &changed).is_err());
+                fs::remove_file(dst.join("b"))?;
+                acknowledge_interrupted_copy(dst, &recovery, &id, state)?;
+                let kept = recovery.join(format!(".whisk-interrupted-{id}/1"));
+                assert_eq!(fs::metadata(kept)?.ino(), inode);
+            } else {
+                assert_eq!(counts, (0, 0, 2));
+                assert!(acknowledge_interrupted_copy(dst, &recovery, &id, state).is_err());
+                assert_eq!(fs::metadata(&slot)?.ino(), inode);
+            }
+            assert_eq!(fs::read(dst.join("a"))?, b"a");
+        }
         Ok(())
     }
 
