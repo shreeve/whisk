@@ -110,7 +110,7 @@ struct ContentView: View {
                 case .deletion(let request): DeleteSheet(request: request)
                 }
             }
-            .alert("PairSync", isPresented: Binding(get: { workspace.error != nil }, set: { _ in workspace.error = nil })) {
+            .alert("Whisk", isPresented: Binding(get: { workspace.error != nil }, set: { _ in workspace.error = nil })) {
                 Button("OK") {}
             } message: {
                 Text(workspace.error ?? "")
@@ -224,7 +224,7 @@ struct WindowHeader: View {
                 .resizable().interpolation(.high)
                 .frame(width: size.points(29, 32, 36), height: size.points(29, 32, 36))
                 .accessibilityHidden(true)
-            Text("PairSync")
+            Text("Whisk")
                 .font(.system(size: size.points(15, 16, 17), weight: .semibold))
                 .foregroundStyle(Ink.text)
             Spacer()

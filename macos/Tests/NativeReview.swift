@@ -1,5 +1,5 @@
 import XCTest
-@testable import PairSync
+@testable import WhiskApp
 
 /// Drive the production ABI with disposable paths. No test implementation of
 /// comparison, staging, publication, or recovery.

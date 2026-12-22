@@ -2,13 +2,13 @@
 import PackageDescription
 import Foundation
 
-let whisk = URL(fileURLWithPath: ProcessInfo.processInfo.environment["WHISK_SOURCE"] ?? "../whisk",
+let whisk = URL(fileURLWithPath: "..",
                 relativeTo: URL(fileURLWithPath: #filePath).deletingLastPathComponent()).standardizedFileURL
 let headers: [SwiftSetting] = [.unsafeFlags(["-Xcc", "-I" + whisk.appending(path: "include").path,
                                             "-Xcc", "-I" + whisk.appending(path: "target/release").path])]
 
 let package = Package(
-    name: "PairSync",
+    name: "WhiskApp",
     platforms: [
         .macOS("27.0")
     ],
@@ -18,15 +18,15 @@ let package = Package(
     targets: [
         .systemLibrary(name: "CWhisk", path: "CWhisk"),
         .executableTarget(
-            name: "PairSync",
+            name: "WhiskApp",
             dependencies: ["CWhisk", .product(name: "Sparkle", package: "Sparkle")],
             path: "Sources",
             swiftSettings: headers,
             linkerSettings: [.unsafeFlags([whisk.appending(path: "target/release/libwhisk.a").path])]
         ),
         .testTarget(
-            name: "PairSyncTests",
-            dependencies: ["PairSync"],
+            name: "WhiskAppTests",
+            dependencies: ["WhiskApp"],
             path: "Tests",
             swiftSettings: headers
         )

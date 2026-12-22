@@ -1,5 +1,5 @@
 import XCTest
-@testable import PairSync
+@testable import WhiskApp
 
 @MainActor
 final class BenchmarkTests: XCTestCase {

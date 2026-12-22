@@ -59,7 +59,7 @@ struct SyncPlan: Equatable, Sendable {
     init(from source: SyncEndpoint, to destination: SyncEndpoint, mode: SyncMode, scope: SyncScope,
          direction: SyncDirection = .leftToRight, checksum: Bool = false) throws {
         guard source.host == nil || destination.host == nil else {
-            throw UserError("PairSync can't copy between two remote hosts. Switch one pane to a local folder.")
+            throw UserError("Whisk can't copy between two remote hosts. Switch one pane to a local folder.")
         }
         guard source.dir.isAbsoluteFolder, destination.dir.isAbsoluteFolder else {
             throw UserError("Choose two folders with absolute paths.")
@@ -110,7 +110,7 @@ private actor HelperProbe {
         let protocolID = try await Command(path, ["--whisk-engine-protocol"]).run().output()
         guard protocolID == WhiskJob.engineProtocol + "\n",
               try FileVersion(path, requireRegular: true) == version else {
-            throw UserError("The bundled Whisk helper does not match PairSync.")
+            throw UserError("The bundled Whisk helper does not match this app.")
         }
         verified = (path, version)
     }
@@ -336,9 +336,9 @@ struct WhiskProgress: Decodable, Sendable, Equatable {
 final class WhiskJob: @unchecked Sendable {
     static let engineProtocol = PAIRSYNC_ENGINE_PROTOCOL
     static let installed = Bundle.main.executableURL?.deletingLastPathComponent()
-        .appendingPathComponent("whisk").path ?? ""
+        .appendingPathComponent("whisk-engine").path ?? ""
     private let handle: OpaquePointer
-    private let queue = DispatchQueue(label: "PairSync.Whisk", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "Whisk.job", qos: .userInitiated)
 
     init() throws {
         guard let handle = whisk_job_new_v1() else { throw UserError("Whisk is unavailable.") }

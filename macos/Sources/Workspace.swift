@@ -205,6 +205,27 @@ final class Workspace {
         direction = value
     }
 
+    /// Finder items dropped on a pane choose what to show or select. A drop
+    /// never starts a transfer. The destination opens the dropped folder; the
+    /// source selects the items themselves, so dropping a folder copies it whole.
+    func drop(_ urls: [URL], on side: Side) -> Bool {
+        let pane = browser(side)
+        guard !locked, pane.remote == nil, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isVolumeKey]
+        let info = urls.map { try? $0.resourceValues(forKeys: keys) }
+        if urls.count == 1, info[0]?.isDirectory == true, pane === destination || info[0]?.isVolume == true {
+            pane.open(urls[0].path)
+            return true
+        }
+        let parents = Set(urls.map { $0.deletingLastPathComponent().path })
+        guard pane === source, let parent = parents.first, parents.count == 1,
+              info.allSatisfy({ $0 != nil && $0?.isVolume != true }) else { return false }
+        pane.reveal(Set(urls.map(\.lastPathComponent)), in: parent) { [weak self] in
+            self?.error = "Some dropped items are hidden or no longer in that folder. Show hidden files or select them again."
+        }
+        return true
+    }
+
     // MARK: - Selection and consent
 
     func preview(direction requested: SyncDirection? = nil) {

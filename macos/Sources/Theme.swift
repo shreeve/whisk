@@ -39,7 +39,7 @@ enum AppTheme: String, CaseIterable {
     }
 }
 
-/// PairSync's sRGB palette. Resolve against the window's appearance so a
+/// Whisk's sRGB palette. Resolve against the window's appearance so a
 /// System/Light/Dark change updates SwiftUI and AppKit at the same time.
 enum Ink {
     static let canvas = pair(0xffffff, 0x202226)
@@ -202,7 +202,7 @@ extension EnvironmentValues {
     @Entry var showFocusOutline = false
 }
 
-/// Track input only in PairSync. Never move the responder or consume an event.
+/// Track input only in Whisk. Never move the responder or consume an event.
 struct KeyboardFocus: ViewModifier {
     @AppStorage("showKeyboardFocus") private var enabled = false
     @State private var keyboard = false

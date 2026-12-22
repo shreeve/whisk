@@ -1,5 +1,5 @@
 import XCTest
-@testable import PairSync
+@testable import WhiskApp
 
 /// Exercise native transfers and the real SSH transport against a
 /// throwaway loopback host. Never run destructive fixtures on a different Mac.

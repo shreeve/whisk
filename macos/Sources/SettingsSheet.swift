@@ -54,7 +54,7 @@ struct SettingsSheet: View {
 
     private var header: some View {
         VStack(spacing: 8) {
-            Text("PairSync Settings")
+            Text("Whisk Settings")
                 .font(.system(size: 15, weight: .semibold))
                 .accessibilityAddTraits(.isHeader)
                 .frame(maxWidth: .infinity, minHeight: 36)
@@ -196,7 +196,7 @@ struct SettingsSheet: View {
                     Hairline()
                 }
                 HStack {
-                    Text("PairSync \(version)").fontWeight(.semibold)
+                    Text("Whisk \(version)").fontWeight(.semibold)
                     Spacer()
                     if updates.available {
                         Button {
@@ -263,7 +263,7 @@ struct SettingsSheet: View {
         VStack(spacing: 12) {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 110, height: 110)
                 .accessibilityHidden(true)
-            Text("PairSync").font(.system(size: 23, weight: .semibold))
+            Text("Whisk").font(.system(size: 23, weight: .semibold))
             Text("Version \(version)").foregroundStyle(Ink.secondary)
             card {
                 HStack {
@@ -273,7 +273,7 @@ struct SettingsSheet: View {
                 }
             }
             .padding(.top, 12)
-            Text("For SSH, enter user@host or a config alias. Verify the host fingerprint in Terminal first. PairSync requires a login without password prompts.")
+            Text("For SSH, enter user@host or a config alias. Verify the host fingerprint in Terminal first. Whisk requires a login without password prompts.")
                 .foregroundStyle(Ink.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity)

@@ -596,7 +596,7 @@ struct SSHConnectionIssue: LocalizedError, Equatable, Sendable {
         case .changedKey:
             "Stop and verify the new fingerprint with the host owner. A different computer may be answering."
         case .login:
-            "Check the username and authorized SSH key. PairSync needs a login that works without a password prompt."
+            "Check the username and authorized SSH key. Whisk needs a login that works without a password prompt."
         case .refused:
             "On the other Mac, check System Settings → General → Sharing → Remote Login. Check the SSH port too."
         case .unreachable:

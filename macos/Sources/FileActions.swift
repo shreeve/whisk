@@ -35,7 +35,7 @@ struct FilePreview: Identifiable, Sendable {
             .volumeAvailableCapacityForImportantUsage, item.size > free {
             throw UserError("There isn’t enough free space on this Mac to preview this file.")
         }
-        let dir = temp.appendingPathComponent("PairSync-Preview-\(UUID())", isDirectory: true)
+        let dir = temp.appendingPathComponent("Whisk-Preview-\(UUID())", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         let file = PreviewFile(url: dir.appendingPathComponent(item.name, isDirectory: false), temporaryFolder: dir)
@@ -135,7 +135,7 @@ struct FilePreviewSheet: View {
                     }
                 }
                 Hairline()
-                Text("Download a temporary copy of this remote file? PairSync removes the copy when Quick Look closes.")
+                Text("Download a temporary copy of this remote file? Whisk removes the copy when Quick Look closes.")
                     .font(.system(size: 14)).fixedSize(horizontal: false, vertical: true)
             }
             .padding(27)
@@ -297,7 +297,7 @@ struct DeleteSheet: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(folder ? "This removes the folder and all of its contents." : "This permanently removes the file.")
                             .fontWeight(.semibold).foregroundStyle(Ink.danger)
-                        Text("This SSH action bypasses the Trash. PairSync cannot undo it or recover the item.")
+                        Text("This SSH action bypasses the Trash. Whisk cannot undo it or recover the item.")
                     }
                 } else {
                     Text(folder ? "The folder and its contents will move to the Trash. You can restore them in Finder."

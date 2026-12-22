@@ -1,5 +1,5 @@
 import XCTest
-@testable import PairSync
+@testable import WhiskApp
 
 // Typed projections keep test failures specific to the expected sheet.
 extension Workspace {
@@ -36,6 +36,58 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(SyncIntent.preview.actionTitle(count: 3, quick: false), "Sync 3 items…")
         XCTAssertEqual(SyncIntent.preview.actionTitle(count: 3, quick: true), "Sync 3 items")
         XCTAssertEqual(SyncIntent.preview.actionTitle(count: 0, quick: true), "Sync Folder Now…")
+    }
+
+    func testDropSelectsSourceItemsAndOpensDestinationFolder() async throws {
+        let ws = try await workspace()
+        defer { ws.stop() }
+        let left = ws.left.path, right = ws.right.path
+        try createFolder(left + "/folder")
+        try createFolder(right + "/inside")
+        func url(_ path: String) -> URL { URL(fileURLWithPath: path) }
+        // The items were created after the listing. The drop reads it again.
+        XCTAssertTrue(ws.drop([url(left + "/folder"), url(left + "/café")], on: .left))
+        try await waitFor { ws.canPreview }
+        XCTAssertEqual(ws.left.path, left)
+        XCTAssertEqual(Set(try ws.left.checkedItems().map(\.name)), ["folder", "café"])
+        XCTAssertTrue(ws.drop([url(right + "/inside")], on: .right))
+        try await waitFor { ws.canPreview }
+        XCTAssertEqual(ws.right.path, right + "/inside")
+        XCTAssertNil(ws.sheet)
+        XCTAssertFalse(ws.isWorking)
+        XCTAssertNil(try FileID.read(right + "/inside/café"))
+    }
+
+    func testIncompleteDropSelectsNothingAndCannotWidenToTheFolder() async throws {
+        let ws = try await workspace()
+        defer { ws.stop() }
+        func url(_ name: String) -> URL { URL(fileURLWithPath: ws.left.path + "/" + name) }
+        XCTAssertTrue(ws.drop([url("café"), url(".hidden")], on: .left))
+        try await waitFor { ws.error != nil }
+        XCTAssertTrue(ws.left.selection.isEmpty)
+        XCTAssertThrowsError(try ws.left.scope())
+        ws.error = nil
+        ws.showHidden = true
+        XCTAssertTrue(ws.drop([url("café"), url(".hidden")], on: .left))
+        try await waitFor { ws.canPreview }
+        XCTAssertEqual(Set(try ws.left.checkedItems().map(\.name)), ["café", ".hidden"])
+    }
+
+    func testUnsupportedDropsLeaveBothPanesAlone() async throws {
+        let ws = try await workspace()
+        defer { ws.stop() }
+        ws.left.selectAll()
+        let revisions = [ws.left.revision, ws.right.revision]
+        let file = URL(fileURLWithPath: ws.left.path + "/café"), other = URL(fileURLWithPath: ws.right.path + "/stale")
+        XCTAssertFalse(ws.drop([], on: .left))
+        XCTAssertFalse(ws.drop([file], on: .right), "A file is not a destination folder")
+        XCTAssertFalse(ws.drop([file, other], on: .left), "One selection cannot span two folders")
+        XCTAssertFalse(ws.drop([URL(fileURLWithPath: ws.left.path + "/missing")], on: .left))
+        XCTAssertFalse(ws.drop([URL(string: "https://example.com/file")!], on: .left))
+        ws.copySelection()
+        XCTAssertNotNil(ws.sheet)
+        XCTAssertFalse(ws.drop([file], on: .left), "An open confirmation keeps its own scope")
+        XCTAssertEqual([ws.left.revision, ws.right.revision], revisions)
     }
 
     func testDismissedPromptCannotAffectNextSheetOrApproveItsJob() async throws {

@@ -1,5 +1,5 @@
 import XCTest
-@testable import PairSync
+@testable import WhiskApp
 
 // One tree, the same assertions on each receiver, and a fresh local target
 // for the return leg. Each test owns its entire scratch and recovery area.

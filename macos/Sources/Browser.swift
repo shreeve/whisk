@@ -218,6 +218,21 @@ final class FileBrowserViewModel {
         selectionNeedsReview = true
     }
 
+    /// Open a folder and check exactly these items. If any is missing, check
+    /// nothing and require a fresh choice rather than transfer part of the drop.
+    func reveal(_ names: Set<String>, in dir: String, missing: @escaping @MainActor () -> Void) {
+        guard !editingConnection, remote == nil else { return }
+        load(SyncEndpoint(dir: dir)) { [weak self] in
+            guard let self else { return }
+            let found = visibleItems.filter { names.contains($0.name) }
+            resetRange()
+            revision = UUID()
+            selection = found.count == names.count ? Set(found.map(\.id)) : []
+            selectionNeedsReview = selection.isEmpty
+            if selection.isEmpty { missing() }
+        }
+    }
+
     func scope() throws -> SyncScope {
         let items = try checkedItems()
         return items.isEmpty ? .folder : .selection(items.map(\.name))

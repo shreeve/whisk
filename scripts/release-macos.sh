@@ -3,85 +3,60 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ "$(uname -m)" == arm64 ]] || { echo "Build on an Apple silicon Mac" >&2; exit 1; }
-version=$(awk -F'"' '/^version = / {print $2;exit}' Cargo.toml)
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 preview=false
-timestamp=--timestamp
-bundle_version="$version"
-build="$version"
 if (( $# )); then
   if [[ $# != 2 || "$1" != --preview || ! "${2:-}" =~ ^[1-9][0-9]*$ ]]; then
     echo "Usage: $0 [--preview NUMBER]" >&2
     exit 2
   fi
   preview=true
-  timestamp=--timestamp=none
-  bundle_version="$version-dev.$2"
-  # Sparkle ignores a hyphenated suffix when comparing build numbers.
-  build="${version}d$2"
 fi
-identity="$(security find-identity -v -p codesigning | awk '/"Developer ID Application:/ {print $2}')"
-if [[ -n "${SIGN:-}" ]]; then identity="${SIGN:-}"; fi
+version=$(awk -F'"' '/^version = / {print $2;exit}' Cargo.toml)
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+identity="${SIGN:-$(security find-identity -v -p codesigning | awk '/"Developer ID Application:/ {print $2}')}"
 [[ -n "$identity" && "$identity" != *$'\n'* ]] || { echo "Specify one Developer ID Application via SIGN" >&2; exit 1; }
-profile="${NOTARY_PROFILE:-notary-tool}"
-if ! $preview; then xcrun notarytool history --keychain-profile "$profile" >/dev/null; fi
-cargo build --locked --release --bin whisk --target-dir target
-swift build -c release --package-path macos --disable-automatic-resolution
-swift_bin="$(swift build -c release --package-path macos --show-bin-path)"
-sparkle="$PWD/macos/.build/artifacts/sparkle/Sparkle"
-if ! $preview; then
-  [[ "$("$sparkle/bin/generate_keys" -p)" == "$(plutil -extract SUPublicEDKey raw macos/Info.plist)" ]]
-fi
-out=$(mktemp -d "$PWD/target/whisk-$bundle_version.XXXXXXXX")
-echo "Build directory: $out"
-app="$out/Whisk.app"
-contents="$app/Contents"
-mkdir -p "$contents"/{MacOS,Frameworks,Resources} "$out/feed"
-cp macos/Info.plist "$contents/"
-plutil -replace CFBundleVersion -string "$build" "$contents/Info.plist"
-plutil -replace CFBundleShortVersionString -string "$bundle_version" "$contents/Info.plist"
-cp "$swift_bin/WhiskUpdater" target/release/whisk "$contents/MacOS/"
-[[ "$("$contents/MacOS/whisk" --version)" == "whisk $version" ]]
-# Compile the white tile and transparent mark together. A bare mark gets
-# an automatic gray backing from macOS.
-xcrun actool "$PWD/macos/Whisk.icon" --compile "$contents/Resources" \
-  --platform macosx --target-device mac --minimum-deployment-target 13.0 \
-  --app-icon Whisk --output-partial-info-plist "$out/icon.plist"
-for key in CFBundleIconFile CFBundleIconName; do
-  [[ "$(plutil -extract "$key" raw "$out/icon.plist")" == "$(plutil -extract "$key" raw "$contents/Info.plist")" ]]
-done
-[[ -s "$contents/Resources/Whisk.icns" && -s "$contents/Resources/Assets.car" ]]
-cp "$sparkle/LICENSE" "$contents/Resources/Sparkle-LICENSE.txt"
-framework="$contents/Frameworks/Sparkle.framework"
-ditto "$sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework" "$framework"
-sign() { codesign --force --options runtime --sign "$identity" "$timestamp" "$@"; }
-sign "$framework/Versions/B/XPCServices/Installer.xpc"
-sign --preserve-metadata=entitlements "$framework/Versions/B/XPCServices/Downloader.xpc"
-sign "$framework/Versions/B/Autoupdate"
-sign "$framework/Versions/B/Updater.app"
-sign "$framework"
-sign --identifier com.github.shreeve.whisk.cli "$contents/MacOS/whisk"
-sign "$app"
-codesign --verify --deep --strict "$app"
+export CODESIGN_IDENTITY="$identity"
 if $preview; then
-  ditto -c -k --keepParent "$app" "$out/Whisk-preview.zip"
+  macos/Scripts/build-app.sh --preview "$2"
+  ditto -c -k --keepParent dist/Whisk.app dist/Whisk-preview.zip
   exit 0
 fi
-ditto -c -k --keepParent "$app" "$out/notarize.zip"
-xcrun notarytool submit "$out/notarize.zip" --keychain-profile "$profile" --wait --output-format json >"$out/notary.json"
-[[ "$(plutil -extract status raw "$out/notary.json")" == Accepted ]] || { echo "Check $out/notary.json" >&2; exit 1; }
-xcrun stapler staple -q "$app"
+notes="macos/notes/$version.md"
+[[ -s "$notes" ]] || { echo "Write release notes in $notes" >&2; exit 1; }
+[[ -z "$(git status --porcelain)" ]] || { echo "Commit the release before building it" >&2; exit 1; }
+export NOTARY_PROFILE="${NOTARY_PROFILE:-notary-tool}"
+xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null
+swift package --package-path macos resolve
+sparkle="$PWD/macos/.build/artifacts/sparkle/Sparkle"
+plist=macos/Resources/Info.plist
+[[ "$("$sparkle/bin/generate_keys" -p)" == "$(plutil -extract SUPublicEDKey raw "$plist")" ]] ||
+  { echo "The Sparkle key does not match $plist" >&2; exit 1; }
+macos/Scripts/build-app.sh --notarize
+app=dist/Whisk.app
 xcrun stapler validate -q "$app"
 spctl --assess -t execute -vv "$app"
+# An isolated directory prevents older archives and unrelated files entering the feed.
+mkdir -p target
+out=$(mktemp -d "$PWD/target/whisk-$version.XXXXXXXX")
+echo "Release directory: $out"
+mkdir "$out/feed"
+ditto "$app" "$out/Whisk.app"
 archive="$out/feed/Whisk-$version.zip"
-ditto -c -k --keepParent "$app" "$archive"
+ditto -c -k --keepParent "$out/Whisk.app" "$archive"
 cp "$archive" "$out/Whisk.zip"
-cp "macos/notes/$version.md" "$out/feed/Whisk-$version.md"
+cp "$notes" "$out/feed/Whisk-$version.md"
 url="https://github.com/shreeve/whisk/releases/download/v$version/"
 "$sparkle/bin/generate_appcast" --download-url-prefix "$url" --embed-release-notes --link https://github.com/shreeve/whisk "$out/feed"
 feed="$out/feed/appcast.xml"
-signature=$(xmllint --xpath 'string(//enclosure/@*[local-name()="edSignature"])' "$feed")
-[[ -n "$signature" && "$(xmllint --xpath 'string(//enclosure/@url)' "$feed")" == "$url""Whisk-$version.zip" ]]
+read_feed() { xmllint --nonet --xpath "string(/rss/channel/$1)" "$feed"; }
+[[ "$(read_feed "*[local-name()='bundleIdentifier']")" == "$(plutil -extract CFBundleIdentifier raw "$plist")" &&
+   "$(read_feed "item/*[local-name()='version']")" == "$version" &&
+   "$(read_feed "item/*[local-name()='minimumSystemVersion']")" == "$(plutil -extract LSMinimumSystemVersion raw "$plist")"* &&
+   "$(read_feed "item/enclosure/@url")" == "${url}Whisk-$version.zip" &&
+   "$(read_feed "item/enclosure/@length")" == "$(stat -f %z "$archive")" &&
+   -n "$(read_feed "item/description")" ]] || { echo "The feed does not match this release" >&2; exit 1; }
+signature=$(read_feed "item/enclosure/@*[local-name()='edSignature']")
+[[ -n "$signature" ]] || { echo "The archive has no Sparkle signature" >&2; exit 1; }
 "$sparkle/bin/sign_update" --verify "$archive" "$signature"
 "$sparkle/bin/sign_update" "$feed"
 "$sparkle/bin/sign_update" --verify "$feed"

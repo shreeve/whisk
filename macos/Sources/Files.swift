@@ -26,7 +26,7 @@ extension String {
     }
 }
 
-/// Compact decimal sizes and rates throughout PairSync. Round before
+/// Compact decimal sizes and rates throughout Whisk. Round before
 /// changing prefixes, and retain one more digit for live speeds.
 enum Units {
     static let prefixes = ["", "k", "M", "G", "T", "P", "E"]
@@ -209,6 +209,8 @@ struct RecoveryStore: Sendable {
     let root: URL
     private let volume: FileID?
 
+    // Whisk began as PairSync. Keep its folder so existing jobs stay inspectable
+    // and both apps share one recovery lock.
     init(root: URL = URL.applicationSupportDirectory.appending(path: "PairSync/Recovery")) {
         self.root = root
         volume = nil
@@ -278,7 +280,7 @@ struct RecoveryStore: Sendable {
         var info = stat()
         guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
               info.st_uid == getuid(), info.st_mode & 0o777 == 0o700 else {
-            throw UserError("PairSync needs a private recovery folder owned by you at \(url.path.displayPath).")
+            throw UserError("Whisk needs a private recovery folder owned by you at \(url.path.displayPath).")
         }
     }
 
@@ -294,7 +296,7 @@ struct RecoveryStore: Sendable {
         let storage = try Directory(nearest.path)
         for endpoint in [plan.source, plan.destination] where endpoint.isLocal {
             let folder = try Directory(endpoint.dir)
-            let overlap = UserError("This sync would include PairSync's recovery folder. Choose a narrower selection.")
+            let overlap = UserError("This sync would include Whisk's recovery folder. Choose a narrower selection.")
             if nearest == root && folder.ancestors.contains(storage.id) { throw overlap }
             guard storage.ancestors.contains(folder.id) else { continue }
             let names: Set<String>

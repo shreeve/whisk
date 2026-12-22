@@ -1,5 +1,5 @@
 import XCTest
-@testable import PairSync
+@testable import WhiskApp
 
 /// The usual suite runs against our private loopback fixture. Opt in to a
 /// second Mac with PAIRSYNC_TEST_PEER=host swift test --filter PeerTests.

@@ -25,6 +25,7 @@ struct FileBrowserPane: View {
     @Environment(Workspace.self) private var workspace
     let side: Side
     let focus: WorkspaceFocusBinding
+    @State private var targeted = false
 
     private var pane: FileBrowserViewModel { workspace.browser(side) }
     private var endpoint: SyncEndpoint { pane.displayedEndpoint }
@@ -42,6 +43,17 @@ struct FileBrowserPane: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Ink.canvas)
+        .overlay {
+            if targeted, !workspace.locked, pane.remote == nil {
+                Rectangle().fill(Ink.accent.opacity(0.08)).strokeBorder(Ink.accent, lineWidth: 2)
+                    .allowsHitTesting(false)
+            }
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard workspace.drop(urls, on: side) else { return false }
+            focus.wrappedValue = .files(side)
+            return true
+        } isTargeted: { targeted = $0 }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(side.rawValue) pane, \(endpoint.machine.displayPath), \(isSource ? "source" : "destination")")
         .accessibilityIdentifier(side.identifier("pane"))
@@ -352,7 +364,7 @@ struct ConnectionEditor: View {
                     }
                 } else {
                     Text("Use user@host or an alias from ~/.ssh/config.")
-                    Label("Verify the host in Terminal first. PairSync uses your SSH keys and requires a connection without a password prompt.", systemImage: "lock")
+                    Label("Verify the host in Terminal first. Whisk uses your SSH keys and requires a connection without a password prompt.", systemImage: "lock")
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }

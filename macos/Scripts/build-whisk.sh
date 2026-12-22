@@ -1,18 +1,14 @@
 #!/bin/bash
 set -euo pipefail
-# Sourced from the repository root by the app build and loopback checks.
-whisk_src="${WHISK_SOURCE:-$PWD/../whisk}"
-whisk_version=0.4.0
-if [[ ! -f "$whisk_src/Cargo.toml" ]]; then
-    echo "Set WHISK_SOURCE to the Whisk $whisk_version source checkout." >&2
-    exit 1
-fi
-whisk_src=$(cd "$whisk_src" && pwd -P)
-export WHISK_SOURCE="$whisk_src"
+# Sourced from macos/ by the app build and loopback checks.
+whisk_src=$(cd .. && pwd -P)
+whisk_version=$(awk -F'"' '/^version = / {print $2; exit}' "$whisk_src/Cargo.toml")
+[[ "$whisk_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Unexpected version in Cargo.toml." >&2; exit 1; }
 whisk_target="$whisk_src/target"
 export MACOSX_DEPLOYMENT_TARGET=27.0
-cargo build --locked --release --lib --bin whisk-engine --manifest-path "$whisk_src/Cargo.toml" --target-dir "$whisk_target"
+cargo build --locked --release --lib --bin whisk-engine --bin whisk --manifest-path "$whisk_src/Cargo.toml" --target-dir "$whisk_target"
 helper="$whisk_target/release/whisk-engine"
+command_line="$whisk_target/release/whisk"
 archive="$whisk_target/release/libwhisk.a"
 whisk_header="$whisk_src/include/whisk.h"
 whisk_header_sha=$(shasum -a 256 "$whisk_header" | cut -d' ' -f1)
@@ -27,7 +23,7 @@ fi
 # Query the Rust library. Never infer a private protocol revision
 # from the package version or accept the helper as its own reference.
 engine_protocol=$(
-    probe=$(mktemp -d "${TMPDIR:-/tmp}/pairsync-probe.XXXXXXXX")
+    probe=$(mktemp -d "${TMPDIR:-/tmp}/whisk-probe.XXXXXXXX")
     trap 'rm -rf "$probe"' EXIT
     search=(-L "dependency=$whisk_target/release/deps")
     # Cargo's separate build directory layout keeps each rlib in its own out/.
@@ -51,6 +47,14 @@ verify_helper() {
     fi
 }
 verify_helper "$helper"
+verify_command() {
+    [[ "$(lipo -archs "$1")" == arm64 && "$("$1" --version)" == "whisk $whisk_version" ]] &&
+        "$1" --whisk-protocol </dev/null >/dev/null || {
+        echo "Expected the arm64 Whisk $whisk_version command." >&2
+        exit 1
+    }
+}
+verify_command "$command_line"
 # Make the ID available to CWhisk, including direct SwiftPM test invocations.
 [[ "$engine_protocol" =~ ^pairsync/[0-9.]+/engine-[0-9]+$ ]] || exit 1
 protocol_header="$whisk_target/release/pairsync_protocol.h"

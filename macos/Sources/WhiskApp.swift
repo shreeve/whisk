@@ -3,12 +3,17 @@ import Sparkle
 import SwiftUI
 
 @main
-struct PairSyncApp: App {
-    @State private var workspace = Workspace()
+struct WhiskMain: App {
+    @State private var workspace: Workspace
     @AppStorage("appTheme") private var theme: AppTheme = .system
 
+    init() {
+        PairSyncImport.runIfNeeded()
+        _workspace = State(initialValue: Workspace())
+    }
+
     var body: some Scene {
-        Window("PairSync", id: "main") {
+        Window("Whisk", id: "main") {
             ContentView()
                 .environment(workspace)
                 .modifier(KeyboardFocus())
@@ -20,11 +25,11 @@ struct PairSyncApp: App {
         }
         .defaultSize(width: 1224, height: 760)
         .windowStyle(.hiddenTitleBar)
-        .commands { PairSyncCommands(workspace: workspace) }
+        .commands { WhiskCommands(workspace: workspace) }
     }
 }
 
-struct PairSyncCommands: Commands {
+struct WhiskCommands: Commands {
     @Bindable var workspace: Workspace
     @FocusedValue(\.paneFocus) private var paneFocus
 

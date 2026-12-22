@@ -1,6 +1,6 @@
 import SwiftUI
 import XCTest
-@testable import PairSync
+@testable import WhiskApp
 
 /// Exercise the actual SwiftUI bindings and native controls without opening a
 /// window on the user's desktop or sending events to another application.

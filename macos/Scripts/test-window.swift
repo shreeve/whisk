@@ -140,7 +140,7 @@ struct Window {
         if let target {
             do { try wait("focus on \(target)") { focus == target } }
             catch {
-                if !active { throw Failure("PairSync lost focus. Keep the test window active and retry.") }
+                if !active { throw Failure("Whisk lost focus. Keep the test window active and retry.") }
                 throw error
             }
         }
@@ -186,7 +186,7 @@ struct Window {
 // visible in its initial SSH listing. The destination is always a local fixture.
 struct Peer {
     let name: String
-    let folder = "000-PairSync-\(UUID())"
+    let folder = "000-Whisk-\(UUID())"
 
     func run(_ command: String) throws -> String {
         let ssh = Process()
@@ -221,7 +221,7 @@ struct Peer {
 
 struct Fixture {
     let home = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
-        .appendingPathComponent("PairSync-window-\(UUID())", isDirectory: true)
+        .appendingPathComponent("Whisk-window-\(UUID())", isDirectory: true)
     let large: Bool
     let streaming: Bool
     let peer: Peer?
@@ -278,7 +278,7 @@ struct Fixture {
                 func updateCommand() -> AXUIElement? {
                     guard let bar = ui.app.attribute(kAXMenuBarAttribute),
                           CFGetTypeID(bar) == AXUIElementGetTypeID() else { return nil }
-                    let items = (bar as! AXUIElement).children.first { $0.text == "PairSync" }?.children.first?.children ?? []
+                    let items = (bar as! AXUIElement).children.first { $0.text == "Whisk" }?.children.first?.children ?? []
                     return items.first { $0.text == "Check for Updates…" }
                 }
                 try wait("the enabled update command", seconds: 4) {
@@ -757,7 +757,7 @@ func windowBundle(_ original: URL, in directory: URL, id: String) throws -> URL 
         task.waitUntilExit()
         try require(task.terminationStatus == 0, "\(tool) failed preparing the test bundle")
     }
-    let app = directory.appendingPathComponent("PairSync.app")
+    let app = directory.appendingPathComponent("Whisk.app")
     let plist = app.appendingPathComponent("Contents/Info.plist")
     try runTool("codesign", ["--verify", "--deep", "--strict", original.path])
     try FileManager.default.copyItem(at: original, to: app)
@@ -776,9 +776,9 @@ func run() async throws {
     let streaming = args.contains("--stream")
     let paths = args.filter { $0 != "--large" && $0 != "--stream" }
     try require(paths.count <= 1 && !(large && streaming),
-                "Usage: Scripts/test-window.swift [--large | --stream] [path/to/PairSync.app]")
-    let url = URL(fileURLWithPath: paths.first ?? "dist/PairSync.app").standardizedFileURL
-    let id = "com.pairsync.app"
+                "Usage: Scripts/test-window.swift [--large | --stream] [path/to/Whisk.app]")
+    let url = URL(fileURLWithPath: paths.first ?? "../dist/Whisk.app").standardizedFileURL
+    let id = "com.github.shreeve.whisk"
     try require(Bundle(url: url)?.bundleIdentifier == id, "Build the app first with Scripts/build-app.sh")
     try require(AXIsProcessTrusted(), "This test needs Accessibility permission for the terminal running it.")
     let session = CGSessionCopyCurrentDictionary() as? [String: Any]
@@ -789,12 +789,12 @@ func run() async throws {
     try require(AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 2) == .success,
                 "Cannot set the window test's Accessibility timeout.")
     try require(NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty,
-                "Quit PairSync before running the window test.")
+                "Quit Whisk before running the window test.")
     let peer = ProcessInfo.processInfo.environment["PAIRSYNC_TEST_PEER"].map { Peer(name: $0) }
     try require(peer == nil || !(large || streaming), "Run the large local tests separately from the SSH test")
     let fixture = Fixture(large: large, streaming: streaming, peer: peer)
     let files = fixture.incoming
-    let testID = "com.pairsync.window-test." + UUID().uuidString
+    let testID = "com.github.shreeve.whisk.window-test." + UUID().uuidString
     let directory = fixture.home.deletingLastPathComponent().appendingPathComponent(testID)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                             attributes: [.posixPermissions: 0o700])
@@ -839,7 +839,7 @@ func run() async throws {
     try require(process.bundleIdentifier == testID && process.bundleURL?.resolvingSymlinksInPath().path == isolated.path,
                 "Refusing to send events to another app")
     launched = process
-    print("Testing PairSync pid \(process.processIdentifier)")
+    print("Testing Whisk pid \(process.processIdentifier)")
     let ui = Window(process: process, app: AXUIElementCreateApplication(process.processIdentifier))
     try fixture.exercise(ui, files: files, peerPath: remotePath)
     print(streaming ? "PASS • Streaming Copy and receiver receipt verified" :
