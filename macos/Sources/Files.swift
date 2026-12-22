@@ -1,6 +1,11 @@
-import Foundation
+import AppKit
 
 extension String {
+    @MainActor func copyToPasteboard() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(self, forType: .string)
+    }
+
     /// Keep each filename on one line and make direction overrides visible.
     /// Escaped text is for display only. All filesystem operations use raw names.
     var displayPath: String {

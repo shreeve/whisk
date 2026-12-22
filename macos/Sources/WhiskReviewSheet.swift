@@ -122,7 +122,7 @@ struct WhiskReviewSheet: View {
     }
 
     /// Fit a short list without a large empty area.
-    private var height: CGFloat { 400 + 33 * CGFloat(min(max(summary.different, 3), 9)) }
+    private var height: CGFloat { 442 + 33 * CGFloat(min(max(summary.different, 3), 9)) }
     private var needsConfirmations: Bool {
         !warning.isEmpty || summary.skippedConflicts > 0 || (summary.conflicts == 0 && review.extras > 0)
     }
@@ -139,6 +139,7 @@ struct WhiskReviewSheet: View {
                 Spacer(minLength: 0)
             }
             if needsConfirmations { confirmations }
+            if summary.changes > 0 && summary.conflicts == 0 { terminal }
             SheetFooter {
                 if updating && showSpinner { ProgressView().controlSize(.small).accessibilityHidden(true) }
                 Text(updating && showSpinner ? "Updating preview…" : summary.conflicts == 0 && summary.changes > 0 && (filtered || summary.different > WhiskReview.pageSize) ?
@@ -164,7 +165,7 @@ struct WhiskReviewSheet: View {
             }
         }
         .foregroundStyle(Ink.text).background(Ink.canvas)
-        .frame(minWidth: 740, idealWidth: 840, minHeight: summary.different == 0 ? 340 : min(610, height), idealHeight: height)
+        .frame(minWidth: 740, idealWidth: 840, minHeight: summary.different == 0 ? 340 : min(650, height), idealHeight: height)
         .onAppear {
             searching = true
             begin()
@@ -335,6 +336,28 @@ struct WhiskReviewSheet: View {
         }
         .buttonStyle(ToolStyle()).foregroundStyle(Ink.secondary)
         .padding(.horizontal, 26)
+        .overlay(alignment: .top) { Hairline().padding(.horizontal, 26) }
+    }
+
+    /// The same sync as a command, for a script or another window.
+    private var terminal: some View {
+        let command = workspace.command(for: review)
+        return HStack(spacing: 10) {
+            Image(systemName: "terminal").accessibilityHidden(true)
+            Text(command.displayPath)
+                .font(.system(size: 12, design: .monospaced))
+                .lineLimit(1).truncationMode(.middle)
+                .help(command.displayPath)
+                .accessibilityLabel("In Terminal: \(command.displayPath)")
+                .accessibilityIdentifier("review.command")
+            Spacer(minLength: 8)
+            Button("Copy Command") { command.copyToPasteboard() }
+                .buttonStyle(ToolStyle())
+                .accessibilityIdentifier("review.copyCommand")
+        }
+        .foregroundStyle(Ink.secondary)
+        .padding(.horizontal, 26)
+        .frame(height: 42)
         .overlay(alignment: .top) { Hairline().padding(.horizontal, 26) }
     }
 

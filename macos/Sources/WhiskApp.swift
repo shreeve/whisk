@@ -121,8 +121,7 @@ struct WhiskCommands: Commands {
             Divider()
             Button("Copy Command") {
                 guard let command = workspace.command else { return }
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(command, forType: .string)
+                command.copyToPasteboard()
             }
             .disabled(!workspace.canPreview)
             .help("Copy what to type in Terminal to do the same")

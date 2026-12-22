@@ -1,19 +1,18 @@
 import SwiftUI
 
 /// Renders the website screenshots from the app's own views.
-/// Usage: capture STUDIO ARCHIVE SCRATCH WHISK.APP OUTPUT
+/// Usage: capture STUDIO ARCHIVE WHISK.APP OUTPUT
 @main struct Capture {
     @MainActor static func main() async throws {
         let args = CommandLine.arguments
-        let output = URL(fileURLWithPath: args[5])
+        let output = URL(fileURLWithPath: args[4])
         _ = NSApplication.shared
-        NSApp.applicationIconImage = NSWorkspace.shared.icon(forFile: args[4])
+        NSApp.applicationIconImage = NSWorkspace.shared.icon(forFile: args[3])
         let suite = "com.github.shreeve.whisk.capture"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }
-        let workspace = Workspace(leftPath: args[1], rightPath: args[2], defaults: defaults,
-                                  recovery: RecoveryStore(root: URL(fileURLWithPath: args[3])))
+        let workspace = Workspace(leftPath: args[1], rightPath: args[2], defaults: defaults)
         defer { workspace.stop() }
         try await wait { workspace.canPreview }
 

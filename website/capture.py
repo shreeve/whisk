@@ -67,7 +67,7 @@ def main():
         try:
             build(studio, SOURCE, datetime(2026, 12, 16, 13, 48))
             build(archive, DESTINATION, datetime(2026, 12, 13, 14, 21))
-            subprocess.run([scratch / "capture", studio, archive, scratch / "Recovery", app, shots], check=True, timeout=120,
+            subprocess.run([scratch / "capture", studio, archive, app, shots], check=True, timeout=120,
                            env={**os.environ, "HOME": str(scratch), "CFFIXED_USER_HOME": str(scratch)})
         finally:
             for path in (studio, archive):
