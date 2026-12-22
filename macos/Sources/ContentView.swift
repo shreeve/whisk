@@ -100,11 +100,11 @@ struct ContentView: View {
             }) {
                 SettingsSheet(onRequestCheck: { checkAfterSettings = true })
             }
-            .sheet(item: activeSheet, onDismiss: restoreFocus) { sheet in
-                switch sheet {
+            .sheet(item: activeSheet, onDismiss: restoreFocus) { presented in
+                switch presented.sheet {
                 case .preview(let file): FilePreviewSheet(request: file)
                 case .prompt(let prompt): SyncPromptView(prompt: prompt)
-                case .review(let review): WhiskReviewSheet(review: review)
+                case .review(let review): WhiskReviewSheet(review: workspace.review ?? review)
                 case .inspection(let prompt): InspectionSheet(prompt: prompt)
                 case .interruption(let review): InterruptionSheet(review: review)
                 case .deletion(let request): DeleteSheet(request: request)
@@ -117,9 +117,18 @@ struct ContentView: View {
             }
     }
 
-    private var activeSheet: Binding<WorkspaceSheet?> {
+    // A review keeps its presentation while it compares again with other options.
+    private struct Presented: Identifiable {
+        let sheet: WorkspaceSheet
+        var id: UUID {
+            if case .review(let review) = sheet { return review.presentation }
+            return sheet.id
+        }
+    }
+
+    private var activeSheet: Binding<Presented?> {
         let id = workspace.sheet?.id
-        return Binding(get: { workspace.sheet }, set: { value in
+        return Binding(get: { workspace.sheet.map(Presented.init) }, set: { value in
             if value == nil, let id { workspace.dismissSheet(id: id) }
         })
     }
@@ -210,6 +219,25 @@ struct ContentView: View {
 }
 
 // MARK: - Toolbar
+
+struct SyncOptions: View {
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        @Bindable var workspace = workspace
+        HStack(spacing: 15) {
+            Toggle("Quick Mode", isOn: $workspace.quickMode)
+                .help("Trust matching sizes and precise modification times where supported. This can miss edits with restored timestamps. Turn off to compare contents.")
+                .accessibilityIdentifier("quickMode")
+            Toggle("Delete Extras", isOn: $workspace.deleteExtras)
+                .foregroundStyle(workspace.deleteExtras ? Ink.danger : Ink.text)
+                .help("Review removals within the sync scope. Copy only adds missing items.")
+                .accessibilityIdentifier("deleteExtras")
+        }
+        .toggleStyle(.checkbox)
+        .controlFocus()
+    }
+}
 
 struct WindowHeader: View {
     @Environment(Workspace.self) private var workspace

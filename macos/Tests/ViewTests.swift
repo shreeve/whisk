@@ -510,6 +510,55 @@ final class ViewTests: XCTestCase {
         ws.dismissSheet(id: review.id)
     }
 
+    func testExtrasCheckboxUpdatesTheOpenSheetAndConfirmsOnlyTheFullCount() async throws {
+        struct Live: View {
+            let ws: Workspace
+            var body: some View { if let review = ws.review { WhiskReviewSheet(review: review).environment(ws) } }
+        }
+        for nested in [false, true] {
+            let ws = try await fixtures()
+            defer { ws.stop() }
+            let src = ws.left.path + "/folder", dst = ws.right.path + "/folder"
+            try createFolder(src)
+            try createFolder(dst)
+            try write(src + "/new")
+            if nested { try createFolder(dst + "/old") }
+            try write(dst + (nested ? "/old/child" : "/old"))
+            ws.left.refresh()
+            ws.right.refresh()
+            try await waitFor { ws.canPreview }
+            ws.left.toggle(try XCTUnwrap(ws.left.items.first { $0.name == "folder" }))
+            ws.preview()
+            try await waitFor { !ws.isWorking }
+            let kept = try XCTUnwrap(ws.review, ws.error ?? "")
+            try await withView(Live(ws: ws), size: NSSize(width: 840, height: 680)) { view in
+                let window = try XCTUnwrap(view.window)
+                window.alphaValue = 0
+                window.ignoresMouseEvents = true
+                window.orderBack(nil)
+                defer { window.orderOut(nil) }
+                try await Task.sleep(for: .milliseconds(100))
+                let checkbox = NSPoint(x: 34, y: 96)
+                try await click(window, at: checkbox)
+                try await waitFor { !ws.isWorking && ws.review?.id != kept.id }
+                try await Task.sleep(for: .milliseconds(100))
+                XCTAssertFalse(ws.deleteExtras)
+                XCTAssertEqual(ws.review?.summary.deletions, nested ? 2 : 1)
+                try await click(window, at: NSPoint(x: 764, y: 37))
+                if nested {
+                    XCTAssertFalse(ws.isWorking, "A larger count needs its own confirmation")
+                    XCTAssertTrue(FileManager.default.fileExists(atPath: dst + "/old/child"))
+                    try await click(window, at: checkbox)
+                    try await Task.sleep(for: .milliseconds(100))
+                    try await click(window, at: NSPoint(x: 764, y: 37))
+                }
+                try await waitFor { !ws.isWorking && ws.right.isReady && ws.sheet == nil }
+                XCTAssertEqual(ws.transferResult?.verified, true, ws.error ?? ws.status)
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dst), ["new"])
+            }
+        }
+    }
+
     func testInterruptionSheetRequiresSeparateConfirmation() async throws {
         let ws = try await fixtures()
         defer { ws.stop() }

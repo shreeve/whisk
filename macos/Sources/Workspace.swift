@@ -74,11 +74,17 @@ final class Workspace {
     @ObservationIgnored private(set) lazy var updates = AppUpdates(workspace: self)
     let recovery: RecoveryStore
     private(set) var sheet: WorkspaceSheet?
+    var review: WhiskReview? {
+        guard case .review(let review) = sheet else { return nil }
+        return review
+    }
 
     func dismissSheet(id: UUID) {
         guard let sheet, sheet.id == id else { return }
         switch sheet {
-        case .review(let review): review.job.cancel()
+        case .review(let review):
+            review.job.cancel()
+            if activity.isPreparing { cancel() }
         case .interruption(let review): review.job.cancel()
         default: break
         }
@@ -277,10 +283,10 @@ final class Workspace {
     }
 
     // Validate against the captured plan without rebuilding its selection index.
-    private func matches(_ plan: SyncPlan, intent: SyncIntent, leftID: UUID, rightID: UUID) -> Bool {
+    private func matches(_ plan: SyncPlan, intent: SyncIntent, setting: SyncMode? = nil, leftID: UUID, rightID: UUID) -> Bool {
         guard left.isReady, right.isReady, left.revision == leftID, right.revision == rightID,
               source.endpoint == plan.source, destination.endpoint == plan.destination,
-              direction == plan.direction, checksum == plan.checksum, mode(for: intent) == plan.mode else { return false }
+              direction == plan.direction, checksum == plan.checksum, mode(for: intent) == setting ?? plan.mode else { return false }
         if source.selection.isEmpty { return plan.scope == .folder }
         return (try? source.scope()) == plan.scope
     }
@@ -505,7 +511,8 @@ final class Workspace {
     }
 
     private func compare(_ plan: SyncPlan, intent: SyncIntent, verify: Bool,
-                         leftID: UUID, rightID: UUID) async throws {
+                         leftID: UUID, rightID: UUID, replacing previous: WhiskReview? = nil,
+                         requestedDeletions: Int? = nil) async throws {
         let engine = try WhiskJob()
         let request = try WhiskRequest(plan, intent: intent, verify: verify, left: leftID, right: rightID,
                                        helper: whiskExecutable, thunderbolt: useThunderboltData, streamCopy: true)
@@ -515,11 +522,15 @@ final class Workspace {
             defer { stopProgress(updates) }
             summary = try await engine.compare(request)
         }
-        let display = intent == .preview || summary.requiresQuiet || summary.conflicts > 0 ||
+        // An open review always stays a review, even when only additions remain.
+        let display = previous != nil || intent == .preview || summary.requiresQuiet || summary.conflicts > 0 ||
             (summary.changes == 0 && summary.skipped > 0)
         let rows = display ? try await engine.page(offset: 0, limit: WhiskReview.pageSize) : []
         var review = WhiskReview(job: engine, plan: plan, intent: intent, verify: verify,
                                  leftRevision: leftID, rightRevision: rightID, summary: summary, firstPage: rows)
+        review.setting = previous?.setting ?? plan.mode
+        review.requestedDeletions = requestedDeletions
+        if let previous { review.presentation = previous.presentation }
         if summary.streaming {
             log.append("Whisk • Copying a new folder while scanning its contents")
         } else {
@@ -545,7 +556,7 @@ final class Workspace {
     private func currentRequest(_ review: WhiskReview) throws -> WhiskRequest {
         try Task.checkCancellation()
         guard verifyContents == review.verify,
-              matches(review.plan, intent: review.intent, leftID: review.leftRevision, rightID: review.rightRevision) else {
+              matches(review.plan, intent: review.intent, setting: review.setting, leftID: review.leftRevision, rightID: review.rightRevision) else {
             throw UserError("The folders or settings changed. Review the transfer again.")
         }
         return try WhiskRequest(review.plan, intent: review.intent, verify: verifyContents, left: left.revision,
@@ -565,13 +576,35 @@ final class Workspace {
             guard summary.conflicts == 0, summary.skippedConflicts >= current.summary.conflicts else {
                 throw UserError("Incomplete conflict review. Preview again.")
             }
-            let reduced = WhiskReview(job: current.job, plan: current.plan, intent: current.intent, verify: current.verify,
+            var reduced = WhiskReview(job: current.job, plan: current.plan, intent: current.intent, verify: current.verify,
                                       leftRevision: current.leftRevision, rightRevision: current.rightRevision,
                                       summary: summary, firstPage: rows,
                                       comparisonTime: .now - self.operationStart)
+            reduced.setting = current.setting
             self.sheet = .review(reduced)
             self.status = "Review remaining changes • No changes made"
             self.log.append("Whisk • Remaining changes: \(summary.changes.formatted()) • Protected due to conflicts: \(summary.skippedConflicts.formatted())")
+        }
+    }
+
+    /// Compare again with extras deleted or kept, and update the open sheet.
+    /// This choice belongs to the review. The main window's setting stays put.
+    func reviewExtras(_ presented: WhiskReview, deleting: Bool) {
+        guard !isWorking, case .review(let current) = sheet, current.id == presented.id,
+              current.intent != .copy, current.extras > 0, deleting != (current.plan.mode == .mirror) else { return }
+        launch(.previewing, since: .now - current.comparisonTime) {
+            do {
+                let plan = try current.plan.with(mode: deleting ? .mirror : .update)
+                _ = try self.currentRequest(current)
+                self.log.append("Preview • \(deleting ? "Deleting" : "Keeping") extras")
+                try await self.compare(plan, intent: current.intent, verify: current.verify,
+                                       leftID: current.leftRevision, rightID: current.rightRevision,
+                                       replacing: current, requestedDeletions: deleting ? current.extras : nil)
+                current.job.cancel()
+            } catch {
+                self.dismissSheet(id: current.id)
+                throw error
+            }
         }
     }
 

@@ -31,4 +31,4 @@ Keep the last complete folder visible during reads. Block operations on those ro
 
 ## Actions
 
-Copy confirms additions when the selected names are new, unless the user has turned off that prompt. Sync opens a review when any selected name exists. Keep extras by default. Opting to delete extras marks the affected rows in red and adds the count to the confirmation. Keep the whole-folder confirmation for an empty selection. Option-click skips routine review, keeps extras, and still requires approval for type replacements.
+Copy confirms additions when the selected names are new, unless the user has turned off that prompt. Sync opens a review when any selected name exists. Keep extras by default. Offer deletion in the preview only when it finds extras. Checking the box compares again in the open sheet, marks the affected rows in red, and adds the count to the button. Keep the box checked only if the full count matches the one it showed. Keep the whole-folder confirmation for an empty selection. Option-click skips routine review, keeps extras, and still requires approval for type replacements.

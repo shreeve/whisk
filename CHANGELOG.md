@@ -14,7 +14,7 @@ Dates use Mountain Time.
 - Check for the first copied bytes more frequently so short folder copies can show progress before final checks.
 - Speed up Update and Mirror previews on local APFS and remote folders by checking the first and last blocks of several large files concurrently. Each file that passes these checks still gets a full comparison.
 - Distinguish Copy from Sync in the result and log. Show the number of copied items on success and retain uncertainty counts for interrupted jobs.
-- Label Copy preparation **Scanning source**. Offer **Update Details** on a complete preview containing only metadata changes. Choosing **Sync** approves the reviewed replacements. Only deletions, skipped conflicts, and an empty source need another checkbox.
+- Label Copy preparation **Scanning source**. Offer **Update Details** on a complete preview containing only metadata changes. Choosing **Sync** approves the reviewed replacements. Only deletions, skipped conflicts, and an empty source need another checkbox. Choose to delete or keep extras in the open preview. Quick Mode and the default for extras stay in the main window.
 - Keep Whisk open if an SSH upload stops when the receiver runs out of space. Preserve the selection and require receiver confirmation before reporting an unchanged destination.
 - If the Thunderbolt data connection reports an unreachable host or network, show the system error, what to check, and how to choose SSH manually.
 - Keep skipped-item history available after closing the inspection sheet or removing a completed receipt.

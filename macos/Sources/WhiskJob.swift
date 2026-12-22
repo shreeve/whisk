@@ -83,6 +83,10 @@ struct SyncPlan: Equatable, Sendable {
     }
 
     var title: String { "Sync \(direction.arrow) \(scope.label)" }
+
+    func with(mode: SyncMode) throws -> SyncPlan {
+        try SyncPlan(from: source, to: destination, mode: mode, scope: scope, direction: direction, checksum: checksum)
+    }
 }
 
 // MARK: - Engine requests and responses
@@ -559,7 +563,16 @@ struct WhiskReview: Identifiable {
     let summary: WhiskSummary
     let firstPage: [WhiskRow]
     var comparisonTime: Duration = .zero
+    /// The main window's extras setting when this review began. The preview can choose differently.
+    var setting: SyncMode?
+    /// One sheet stays open while its review is compared again.
+    var presentation = UUID()
+    /// The number of extras shown beside the checkbox when someone chose to delete them.
+    var requestedDeletions: Int?
     static let pageSize = 256
+
+    /// A kept folder counts once, so its contents appear only after comparing again.
+    var extras: Int { summary.deletions > 0 ? summary.deletions : summary.counts["Keep", default: 0] }
 
     func permits(_ consent: WhiskConsent) -> Bool {
         summary.conflicts == 0 && summary.changes > 0 && consent.deletions == summary.deletions &&

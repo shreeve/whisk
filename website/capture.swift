@@ -48,10 +48,13 @@ import SwiftUI
             }
         }
         func review(_ name: String, extras: Bool) async throws {
-            workspace.deleteExtras = extras
             workspace.preview(direction: .leftToRight)
-            try await wait { workspace.sheet != nil || workspace.error != nil }
-            guard case .review(let review)? = workspace.sheet else { throw UserError(workspace.error ?? "No review") }
+            try await wait { !workspace.isWorking }
+            if extras, let kept = workspace.review {
+                workspace.reviewExtras(kept, deleting: true)
+                try await wait { !workspace.isWorking }
+            }
+            guard let review = workspace.review else { throw UserError(workspace.error ?? "No review") }
             print(name, review.summary.counts, review.summary.changes)
             try await shoot(name, CGSize(width: 844, height: 725), WhiskReviewSheet(review: review))
             workspace.dismissSheet(id: review.id)

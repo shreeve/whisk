@@ -762,6 +762,28 @@ final class WhiskJobTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: target + "/extra"))
     }
 
+    func testRemotePreviewCanDeleteExtrasInPlace() async throws {
+        let (ws, _, _) = try await fixture()
+        defer { ws.stop() }
+        let target = ws.right.path
+        try write(ws.left.path + "/file", "new")
+        try write(target + "/extra", "remove")
+        ws.preview()
+        ws.confirm(try XCTUnwrap(ws.folderPrompt))
+        try await waitFor { !ws.isWorking }
+        let kept = try XCTUnwrap(ws.review, ws.error ?? "")
+        ws.reviewExtras(kept, deleting: true)
+        try await waitFor { !ws.isWorking }
+        let review = try XCTUnwrap(ws.review, ws.error ?? "")
+        XCTAssertEqual(review.presentation, kept.presentation)
+        XCTAssertEqual(review.summary.deletions, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target + "/extra"))
+        ws.apply(review, consent: WhiskConsent(quiescent: true, deletions: 1))
+        try await waitFor { !ws.isWorking && ws.right.isReady }
+        XCTAssertTrue(try XCTUnwrap(ws.transferResult, ws.error ?? ws.status).verified)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target), ["file"])
+    }
+
     func testRejectedHelperCannotFallBackOrClearSelection() async throws {
         let (ws, defaults, _) = try await fixture(helper: "/usr/bin/true")
         defer { ws.stop() }

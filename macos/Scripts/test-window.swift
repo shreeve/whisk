@@ -269,9 +269,9 @@ struct Fixture {
             }
         }
         try require(!FileManager.default.fileExists(atPath: recovery.path), "Recovery is not isolated")
-        try require(try ui.element("review.quickMode").attribute(kAXValueAttribute) as? Bool == true,
+        try require(try ui.element("quickMode").attribute(kAXValueAttribute) as? Bool == true,
                     "Quick Mode should default on")
-        try require(try ui.element("review.deleteExtras").attribute(kAXValueAttribute) as? Bool == false,
+        try require(try ui.element("deleteExtras").attribute(kAXValueAttribute) as? Bool == false,
                     "Delete Extras should default off")
         if !large && !streaming {
             try ui.measure("Update menu and automatic checks") {
@@ -573,31 +573,27 @@ struct Fixture {
             try require(try ui.element("review.from").help == from && ui.element("review.to").help == to,
                         "Refusing to confirm unexpected endpoints")
             if !large {
-                func layout() throws -> [CGRect] {
+                func sheetFrame() throws -> CGRect {
                     guard let sheet = ui.main?.children.first(where: { $0.role == kAXSheetRole }) else {
                         throw Failure("Missing review sheet")
                     }
-                    return try [sheet, ui.element("review.cancel"), ui.element("review.apply")].map { try $0.boundsOnScreen() }
+                    return try sheet.boundsOnScreen()
                 }
                 let apply = try ui.element("review.apply")
                 try require(apply.attribute(kAXEnabledAttribute) as? Bool == !deleting, "Only deletions need another approval")
                 _ = try ui.element("review.warning", containing: "bypass the Trash")
-                if !deleting {
-                    try require(ui.main?.find("review.deletions") == nil, "Unexpected deletion approval")
-                    try check(target, before)
-                    return
-                }
-                let checkbox = try ui.element("review.deletions", containing: "Delete the reviewed item, even if hidden.")
+                let checkbox = try ui.element("review.deletions", containing: "Delete 1 extra item")
                 try require(checkbox.attribute(kAXValueAttribute) as? Bool == false, "Deletion approval must start unchecked")
-                try require(apply.attribute(kAXEnabledAttribute) as? Bool == false, "Missing deletion approval")
-                let initial = try layout()
-                for approved in [true, false, true] {
-                    try checkbox.press()
-                    try wait("deletion approval") { apply.attribute(kAXEnabledAttribute) as? Bool == approved }
-                    let current = try layout()
-                    try require(initial == current, "Deletion approval moved the sheet or buttons. \(initial) → \(current)")
+                let initial = try sheetFrame()
+                for approved in deleting ? [true, false, true] : [true, false] {
+                    try ui.element("review.deletions").press()
+                    try wait("deletion approval") {
+                        guard let apply = ui.main?.find("review.apply") else { return false }
+                        return apply.attribute(kAXEnabledAttribute) as? Bool == true && apply.text.contains("Delete 1") == approved
+                    }
+                    let current = try sheetFrame()
+                    try require(initial == current, "Changing extras moved the sheet. \(initial) → \(current)")
                 }
-                _ = try ui.element("review.apply", containing: "Sync & Delete 1")
                 try check(target, before)
             } else {
                 try require(ui.main?.find("review.deletions") == nil, "Off-scope extras were offered for deletion")
@@ -649,13 +645,11 @@ struct Fixture {
         _ = try ui.element("log.follow")
         if !large {
             try review()
-            // The main window has the same toggle, disabled behind the sheet.
-            guard let sheet = ui.main?.children.first(where: { $0.role == kAXSheetRole }),
-                  let toggle = sheet.find("review.deleteExtras") else {
-                throw Failure("Missing Delete Extras in the review sheet")
-            }
-            try toggle.press()
-            try wait("invalidating review") { ui.main?.find("review.filter") == nil }
+            try ui.element("review.cancel").press()
+            try wait("closing review") { ui.main?.find("review.filter") == nil }
+            try require(try ui.element("deleteExtras").attribute(kAXValueAttribute) as? Bool == false,
+                        "A choice in the preview changed the main setting")
+            try ui.element("deleteExtras").press()
             try check(target, before)
         }
         try review(deleting: !large)
@@ -692,7 +686,7 @@ struct Fixture {
             }
             try ui.measure("Quick sync requires review of occupied items") {
                 try resetTarget(files)
-                try ui.element("review.deleteExtras").press()
+                try ui.element("deleteExtras").press()
                 try ui.key(kVK_ANSI_A, commandShift)
                 _ = try ui.element("left.selected", containing: "2 selected")
                 try require(ui.main?.find("left.host")?.help == from && ui.main?.find("right.host")?.help == to,

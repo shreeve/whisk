@@ -53,25 +53,6 @@ extension WhiskRow {
     }
 }
 
-struct SyncOptions: View {
-    @Environment(Workspace.self) private var workspace
-
-    var body: some View {
-        @Bindable var workspace = workspace
-        HStack(spacing: 15) {
-            Toggle("Quick Mode", isOn: $workspace.quickMode)
-                .help("Trust matching sizes and precise modification times where supported. This can miss edits with restored timestamps. Turn off to compare contents.")
-                .accessibilityIdentifier("review.quickMode")
-            Toggle("Delete Extras", isOn: $workspace.deleteExtras)
-                .foregroundStyle(workspace.deleteExtras ? Ink.danger : Ink.text)
-                .help("Review removals within the sync scope. Copy only adds missing items.")
-                .accessibilityIdentifier("review.deleteExtras")
-        }
-        .toggleStyle(.checkbox)
-        .controlFocus()
-    }
-}
-
 struct WhiskReviewSheet: View {
     @Environment(Workspace.self) private var workspace
     let review: WhiskReview
@@ -84,8 +65,11 @@ struct WhiskReviewSheet: View {
     @State private var loading = false
     @State private var showSpinner = false
     @State private var failure: String?
+    /// The checkbox position while Whisk compares again.
+    @State private var deleting: Bool?
     @FocusState private var searching: Bool
 
+    private var updating: Bool { workspace.isWorking }
     private var plan: SyncPlan { review.plan }
     private var summary: WhiskSummary { review.summary }
     private var changeCount: String {
@@ -130,7 +114,9 @@ struct WhiskReviewSheet: View {
                 return "Whisk will update file or folder details in place. Existing file contents stay intact. \(quietNotice)"
             }
             let changes = summary.deletions == 0 ? "Replaced files" : "Replacements and deletions"
-            return "\(changes) bypass the Trash. \(quietNotice)"
+            let recount = review.requestedDeletions.map { $0 != summary.deletions } == true && consent.deletions == 0
+            return recount ? "The full count is \(summary.deletions.formatted()). Check the list, then confirm. \(changes) bypass the Trash." :
+                "\(changes) bypass the Trash. \(quietNotice)"
         }
         if summary.skippedConflicts > 0 && summary.changes == 0 { return "No changes remain after skipping conflicts." }
         if summary.changes == 0 { return "No changes needed." }
@@ -150,7 +136,8 @@ struct WhiskReviewSheet: View {
             }
             confirmations
             SheetFooter {
-                Text(summary.conflicts > 0 ? "No changes can be applied yet." : summary.changes == 0 ? "" :
+                if updating && showSpinner { ProgressView().controlSize(.small).accessibilityHidden(true) }
+                Text(updating && showSpinner ? "Updating preview…" : summary.conflicts > 0 ? "No changes can be applied yet." : summary.changes == 0 ? "" :
                         "\(changeCount) will apply\(filtered || summary.rows > WhiskReview.pageSize ? " across all pages and filters" : "").")
                     .foregroundStyle(Ink.secondary).accessibilityIdentifier("review.scopeNotice")
                 Spacer()
@@ -160,14 +147,14 @@ struct WhiskReviewSheet: View {
                 if summary.changes > 0 && summary.conflicts > 0 {
                     Button("Skip Conflicts & Review…") { workspace.skipConflicts(review) }
                         .buttonStyle(ActionStyle())
-                        .disabled(loading || failure != nil)
+                        .disabled(updating || loading || failure != nil)
                         .accessibilityIdentifier("review.skipConflicts")
                 } else if summary.changes > 0 {
                     Button(applyTitle) {
                         workspace.apply(review, consent: applyConsent)
                     }
                     .buttonStyle(ActionStyle(summary.deletions > 0 ? .destructive : .primary))
-                    .disabled(loading || failure != nil || !review.permits(applyConsent))
+                    .disabled(updating || loading || failure != nil || !review.permits(applyConsent))
                     .accessibilityHint(summary.requiresQuiet ? quietNotice : "")
                     .accessibilityIdentifier("review.apply")
                 }
@@ -177,7 +164,11 @@ struct WhiskReviewSheet: View {
         .frame(minWidth: 740, idealWidth: 840, minHeight: summary.rows == 0 ? 340 : 610, idealHeight: 680)
         .onAppear {
             searching = true
-            if summary.rows > WhiskReview.pageSize { next = WhiskReview.pageSize }
+            begin()
+        }
+        .onChange(of: review.id) {
+            begin()
+            announce("\(changeCount). \(warning)")
         }
         .onKeyPress(keys: ["f"]) { press in
             guard press.modifiers == .command else { return .ignored }
@@ -185,13 +176,25 @@ struct WhiskReviewSheet: View {
             return .handled
         }
         .task(id: query) { await load(query) }
-        .task(id: loading) {
+        .task(id: loading || updating) {
             showSpinner = false
-            guard loading else { return }
+            guard loading || updating else { return }
             try? await Task.sleep(for: .milliseconds(125))
             if !Task.isCancelled { showSpinner = true }
         }
         .onExitCommand { workspace.dismissSheet(id: review.id) }
+    }
+
+    /// Start from this review. A choice made on the sheet carries over only
+    /// if the full count matches the one beside the checkbox.
+    private func begin() {
+        page = nil
+        offsets = [0]
+        next = summary.rows > WhiskReview.pageSize ? WhiskReview.pageSize : nil
+        action = ""
+        failure = nil
+        deleting = nil
+        consent = WhiskConsent(deletions: review.requestedDeletions == summary.deletions ? summary.deletions : 0)
     }
 
     private var header: some View {
@@ -335,10 +338,6 @@ struct WhiskReviewSheet: View {
 
     private var confirmations: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 15) {
-                SyncOptions()
-                Text("Changing either option closes this preview.").foregroundStyle(Ink.secondary)
-            }
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: danger ? "exclamationmark.triangle" : "info.circle").accessibilityHidden(true)
                 Text(warning)
@@ -358,13 +357,7 @@ struct WhiskReviewSheet: View {
                 )).accessibilityIdentifier("review.confirmSkipped")
             }
             if summary.conflicts == 0 {
-                if summary.deletions > 0 {
-                    Toggle(summary.deletions == 1 ? "Delete the reviewed item, even if hidden." :
-                           "Delete \(summary.deletions.formatted()) reviewed items, including hidden items.", isOn: Binding(
-                        get: { consent.deletions == summary.deletions },
-                        set: { consent.deletions = $0 ? summary.deletions : 0 }
-                    )).accessibilityIdentifier("review.deletions")
-                }
+                if review.extras > 0 && review.intent != .copy { extras }
                 if summary.requiresEmptyConfirmation {
                     Toggle("No source items remain in scope. Remove the reviewed destination items.", isOn: $consent.confirmEmpty)
                         .accessibilityIdentifier("review.empty")
@@ -372,14 +365,39 @@ struct WhiskReviewSheet: View {
             }
         }
         .toggleStyle(.checkbox).controlFocus()
+        .disabled(updating)
         .font(.system(size: 13))
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 26)
         .padding(.vertical, 14)
     }
 
-    private struct Query: Equatable { let action, search: String; let offset: Int }
-    private var query: Query { Query(action: action, search: search, offset: offsets.last ?? 0) }
+    // Clearing the checkbox keeps the extras. Ticking it approves the exact
+    // count already on screen, or compares again to find that count.
+    private var extras: some View {
+        let approved = summary.deletions > 0 && consent.deletions == summary.deletions
+        let items = review.extras == 1 ? "1 extra item" : "\(review.extras.formatted()) extra items"
+        return Toggle("Delete \(items) in \(plan.destination.folderName)", isOn: Binding(
+            get: { deleting ?? approved },
+            set: { choice in
+                if choice && summary.deletions > 0 {
+                    consent.deletions = summary.deletions
+                } else {
+                    deleting = choice
+                    workspace.reviewExtras(review, deleting: choice)
+                }
+            }
+        ))
+        .fontWeight(.semibold)
+        .foregroundStyle(deleting ?? (summary.deletions > 0) ? Ink.danger : Ink.text)
+        .lineLimit(1).truncationMode(.middle)
+        .help("Includes hidden items. Deleted items bypass the Trash.")
+        .accessibilityHint("Includes hidden items. Deleted items bypass the Trash.")
+        .accessibilityIdentifier("review.deletions")
+    }
+
+    private struct Query: Equatable { let review: UUID; let action, search: String; let offset: Int }
+    private var query: Query { Query(review: review.id, action: action, search: search, offset: offsets.last ?? 0) }
 
     private func load(_ input: Query) async {
         loading = true

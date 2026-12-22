@@ -3,7 +3,6 @@ import XCTest
 
 // Typed projections keep test failures specific to the expected sheet.
 extension Workspace {
-    var review: WhiskReview? { if case .review(let value) = sheet { value } else { nil } }
     var interruption: InterruptionReview? { if case .interruption(let value) = sheet { value } else { nil } }
     var inspectionPrompt: InspectionPrompt? { if case .inspection(let value) = sheet { value } else { nil } }
     var filePreview: FilePreview? { if case .preview(let value) = sheet { value } else { nil } }
@@ -213,6 +212,92 @@ final class WorkspaceTests: XCTestCase {
             XCTAssertFalse(ws.isWorking)
             XCTAssertTrue(FileManager.default.fileExists(atPath: right + "/.extra"))
         }
+    }
+
+    func testPreviewCanDeleteOrKeepExtrasWithoutChangingTheSettingOrStartingATransfer() async throws {
+        for (intent, nested) in [(SyncIntent.preview, false), (.syncNow, false), (.preview, true)] {
+            let ws = try await workspace()
+            defer { ws.stop() }
+            let left = ws.left.path + "/album", right = ws.right.path + "/album"
+            try createFolder(left)
+            try createFolder(right)
+            try write(left + "/new")
+            try write(left + "/same", "new contents")
+            try write(right + "/same", "old")
+            if nested {
+                try createFolder(right + "/extra")
+                for name in ["a", "b", ".c"] { try write(right + "/extra/" + name) }
+            } else {
+                try write(right + "/extra")
+            }
+            ws.left.refresh()
+            ws.right.refresh()
+            try await waitFor { ws.canPreview }
+            ws.left.toggle(try XCTUnwrap(ws.left.items.first { $0.name == "album" }))
+            if intent == .preview { ws.preview() } else { ws.syncNow() }
+            try await waitFor { !ws.isWorking }
+            let kept = try XCTUnwrap(ws.review, ws.error ?? "")
+            XCTAssertEqual(kept.summary.deletions, 0)
+            XCTAssertEqual(kept.extras, 1, "A kept folder is one extra until its contents are listed")
+
+            ws.reviewExtras(kept, deleting: true)
+            XCTAssertEqual(ws.review?.id, kept.id, "The sheet stays open while comparing")
+            ws.apply(kept, consent: WhiskConsent(quiescent: true))
+            try await waitFor { !ws.isWorking }
+            let mirrored = try XCTUnwrap(ws.review, ws.error ?? "")
+            XCTAssertNotEqual(mirrored.id, kept.id)
+            XCTAssertEqual(mirrored.presentation, kept.presentation)
+            XCTAssertEqual(mirrored.summary.deletions, nested ? 4 : 1)
+            XCTAssertEqual(mirrored.requestedDeletions, 1)
+            XCTAssertFalse(ws.deleteExtras)
+            ws.apply(kept, consent: WhiskConsent(quiescent: true))
+            ws.apply(mirrored, consent: WhiskConsent(quiescent: true))
+            XCTAssertEqual(ws.review?.id, mirrored.id)
+            XCTAssertFalse(ws.isWorking)
+
+            // Leave only additions. A quick sync would apply those without a review.
+            try FileManager.default.removeItem(atPath: right + "/same")
+            ws.reviewExtras(mirrored, deleting: false)
+            try await waitFor { !ws.isWorking }
+            let restored = try XCTUnwrap(ws.review, ws.error ?? "Returning to additions must not start a transfer")
+            XCTAssertEqual(restored.summary.deletions, 0)
+            XCTAssertNil(ws.transferResult)
+            XCTAssertNil(try FileID.read(ws.recovery.root.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: right + "/new"))
+
+            ws.reviewExtras(restored, deleting: true)
+            try await waitFor { !ws.isWorking }
+            let last = try XCTUnwrap(ws.review, ws.error ?? "")
+            ws.apply(last, consent: WhiskConsent(quiescent: true, deletions: last.summary.deletions))
+            try await waitFor { !ws.isWorking && ws.right.isReady }
+            XCTAssertEqual(ws.transferResult?.verified, true, ws.error ?? ws.status)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: right).sorted(), ["new", "same"])
+            XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/stale"), "Deletion left the selection's scope")
+            XCTAssertFalse(ws.deleteExtras)
+        }
+    }
+
+    func testClosingAReviewStopsItsNewComparison() async throws {
+        let ws = try await workspace()
+        defer { ws.stop() }
+        try createFolder(ws.left.path + "/album")
+        try createFolder(ws.right.path + "/album")
+        try write(ws.right.path + "/album/extra")
+        ws.left.refresh()
+        ws.right.refresh()
+        try await waitFor { ws.canPreview }
+        ws.left.toggle(try XCTUnwrap(ws.left.items.first { $0.name == "album" }))
+        ws.preview()
+        try await waitFor { !ws.isWorking }
+        let review = try XCTUnwrap(ws.review, ws.error ?? "")
+        ws.reviewExtras(review, deleting: true)
+        ws.dismissSheet(id: review.id)
+        XCTAssertNil(ws.review)
+        try await waitFor { !ws.isWorking }
+        XCTAssertNil(ws.review, "A closed preview must not reopen")
+        XCTAssertNil(ws.error)
+        XCTAssertTrue(ws.canPreview)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/album/extra"))
     }
 
     func testDefaultSyncKeepsExtrasAndPreservesArchives() async throws {
