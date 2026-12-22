@@ -24,18 +24,12 @@ struct FileList: View {
                 VStack(spacing: 0) {
                     columns(compact: compact)
                     Hairline().padding(.horizontal, 20)
-                    ScrollView {
-                        LazyVStack(spacing: 1) {
-                            ForEach(pane.visibleItems.enumerated(), id: \.element.id) { index, item in
-                                row(item, at: index, compact: compact)
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, size.points(3, 4, 5))
-                        .id("top")
-                    }
-                    .overlay { emptyState }
-                    .transaction { $0.animation = nil }
+                    rows(compact: compact)
+                        // Start each folder at the top in a new scroll view. Reusing one
+                        // that was scrolled down can leave a shorter folder blank.
+                        .id(pane.displayedEndpoint.label)
+                        .overlay { emptyState }
+                        .transaction { $0.animation = nil }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -53,7 +47,6 @@ struct FileList: View {
             .onKeyPress(keys: [.space, .return, "a", "y"], action: select)
             .onChange(of: pane.displayedEndpoint) {
                 cursor = 0
-                scroller.scrollTo("top", anchor: .top)
             }
             .onChange(of: pane.visibleItems.count) { cursor = min(cursor, max(0, pane.visibleItems.count - 1)) }
             .onChange(of: focused) {
@@ -62,6 +55,18 @@ struct FileList: View {
             .onChange(of: size) {
                 if focused, let current { scroller.scrollTo(current.id) }
             }
+        }
+    }
+
+    private func rows(compact: Bool) -> some View {
+        ScrollView {
+            LazyVStack(spacing: 1) {
+                ForEach(pane.visibleItems.enumerated(), id: \.element.id) { index, item in
+                    row(item, at: index, compact: compact)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, size.points(3, 4, 5))
         }
     }
 

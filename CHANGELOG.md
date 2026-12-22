@@ -8,6 +8,7 @@ Dates use Mountain Time.
 
 - PairSync is now the Whisk app. Browse two folders side by side, copy, sync, and mirror with a preview. The earlier copy window is retired. The app requires macOS 27; Whisk 0.3.0 remains available for macOS 13 to 26.
 - Import PairSync's settings and unresolved jobs on first launch. Keep using its recovery folders. Ask before the first direct Copy.
+- Start each folder in a new list. Reusing the old one could leave a pane blank after quick folder changes.
 - Drop Finder items on the source pane to select them, or a folder on the destination pane to open it.
 - Include the `whisk` command, the app, and the private helper in one signed bundle. New icon.
 - Start copying a single new writable folder as Whisk discovers files. Show the processed bytes and growing item count, then reveal the folder in one step after checks. Requires the matching engine-13 helper.
