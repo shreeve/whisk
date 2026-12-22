@@ -96,6 +96,9 @@ final class Workspace {
     }
     private(set) var activity = Activity.idle
     private(set) var transfer: WhiskReview?
+    var activityTitle: String {
+        activity == .transferring && transfer?.intent == .copy ? "Copying…" : activity.rawValue
+    }
     var transferBytes: Int64? {
         if transferProgress?.phase == .streaming { return nil }
         return transferProgress?.bytes ?? transfer?.summary.bytes
@@ -180,7 +183,7 @@ final class Workspace {
         self.showHidden = showHidden
         verifyContents = defaults.bool(forKey: "verifyContents")
         checksum = defaults.bool(forKey: "checksum")
-        confirmNewCopies = defaults.object(forKey: "confirmNewCopies") as? Bool ?? true
+        confirmNewCopies = defaults.bool(forKey: "confirmNewCopies")
         keepSelection = defaults.bool(forKey: "keepSelection")
         useThunderboltData = defaults.object(forKey: "useWhisk") as? Bool ?? true
         left = FileBrowserViewModel(path: leftPath, showHidden: showHidden)
@@ -306,6 +309,9 @@ final class Workspace {
     private func prepareReview(_ plan: SyncPlan, intent: SyncIntent, since start: ContinuousClock.Instant) {
         let leftID = left.revision, rightID = right.revision
         let verify = verifyContents
+        if intent == .copy, !verify, plan.source.host == nil, plan.destination.host == nil {
+            return copy(plan, since: start, leftID: leftID, rightID: rightID)
+        }
         let preparation: Activity = switch intent {
         case .copy: .preparingCopy
         case .preview: .previewing
@@ -523,9 +529,10 @@ final class Workspace {
             summary = try await engine.compare(request)
         }
         // An open review always stays a review, even when only additions remain.
-        let display = previous != nil || intent == .preview || summary.requiresQuiet || summary.conflicts > 0 ||
-            (summary.changes == 0 && summary.skipped > 0)
-        let rows = display ? try await engine.page(offset: 0, limit: WhiskReview.pageSize) : []
+        // With nothing to do or decide, say so without opening a window.
+        let display = previous != nil || summary.conflicts > 0 ||
+            (intent == .preview ? summary.changes > 0 || summary.extras > 0 : summary.requiresQuiet)
+        let rows = display ? try await engine.page(offset: 0, limit: WhiskReview.pageSize, action: WhiskReview.different) : []
         var review = WhiskReview(job: engine, plan: plan, intent: intent, verify: verify,
                                  leftRevision: leftID, rightRevision: rightID, summary: summary, firstPage: rows)
         review.setting = previous?.setting ?? plan.mode
@@ -542,8 +549,7 @@ final class Workspace {
         }
         _ = try currentRequest(review)
         guard display else {
-            status = "No changes needed"
-            log.append(status)
+            reportMatch(review)
             return
         }
         // Only a displayed review crosses two launch() calls. Automatic Copy
@@ -571,7 +577,7 @@ final class Workspace {
             let updates = self.sampleProgress(current.job)
             defer { self.stopProgress(updates) }
             let summary = try await current.job.skipConflicts(self.currentRequest(current), count: current.summary.conflicts)
-            let rows = try await current.job.page(offset: 0, limit: WhiskReview.pageSize)
+            let rows = try await current.job.page(offset: 0, limit: WhiskReview.pageSize, action: WhiskReview.different)
             _ = try self.currentRequest(current)
             guard summary.conflicts == 0, summary.skippedConflicts >= current.summary.conflicts else {
                 throw UserError("Incomplete conflict review. Preview again.")
@@ -699,6 +705,35 @@ final class Workspace {
         log.append((receipt.needsReview ? "⚠ " : "✓ ") + status, isError: receipt.needsReview)
     }
 
+    private func reportMatch(_ review: WhiskReview) {
+        let summary = review.summary
+        let receipt = WhiskReceipt(planned: 0, published: 0, staged: 0, uncertain: 0, bytes: 0, publishedBytes: 0,
+                                   skippedCount: 0, skippedConflicts: 0, sourceChanged: false, skipped: [],
+                                   complete: true, pending: false)
+        let done = TransferResult(intent: review.intent, destination: review.plan.destination, id: "", receipt: receipt,
+                                  receiptElapsed: (ContinuousClock.now - operationStart) / .seconds(1), skippedJob: nil,
+                                  leftRevision: left.revision, rightRevision: right.revision, reviewed: summary)
+        result = done
+        status = done.title
+        log.append("✓ \(status) • \(done.detail)")
+    }
+
+    /// Copy new items at once. The engine leaves any name that already exists alone.
+    private func copy(_ plan: SyncPlan, since start: ContinuousClock.Instant, leftID: UUID, rightID: UUID) {
+        do {
+            let review = WhiskReview(job: try WhiskJob(), plan: plan, intent: .copy, verify: false,
+                                     leftRevision: leftID, rightRevision: rightID, summary: .empty, firstPage: [])
+            transfer = review
+            launch(.transferring, since: start) {
+                self.log.append("Copy • \(plan.title)")
+                self.log.append("\(plan.source.label.displayPath) → \(plan.destination.label.displayPath)")
+                try await self.sync(review, id: "")
+            }
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
     /// One pass between folders on this Mac. Nothing to recover or inspect afterwards.
     private func sync(_ review: WhiskReview, id: String) async throws {
         let engine = review.job, plan = review.plan
@@ -708,7 +743,12 @@ final class Workspace {
         let receipt: WhiskReceipt
         do {
             defer { stopProgress(updates) }
-            receipt = try await engine.execute(currentRequest(review), recovery: recovery.root.path)
+            let request = try currentRequest(review)
+            receipt = if review.intent == .copy {
+                try await engine.copy(request)
+            } else {
+                try await engine.execute(request, recovery: recovery.root.path)
+            }
         } catch {
             destination.refresh()
             throw error
@@ -788,7 +828,7 @@ final class Workspace {
                 statusNeedsAttention = true
                 if activity == .previewing { status = "Preview cancelled" }
                 else if activity == .inspectingJob { status = "Inspection cancelled" }
-                else if let transfer, transfer.onePass { status = "Sync stopped • Sync again to finish" }
+                else if let transfer, transfer.onePass { status = transfer.stopped }
                 else if let transfer {
                     let outcome = result?.unpublished == true ? "Destination unchanged" : "Check for partial changes"
                     status = "\(transfer.intent.actionName) cancelled • \(outcome)"
@@ -796,7 +836,7 @@ final class Workspace {
                 log.append(status, isError: true)
             } catch {
                 statusNeedsAttention = true
-                if transfer?.onePass == true { status = "Sync stopped • Sync again to finish" }
+                if let transfer, transfer.onePass { status = transfer.stopped }
                 else if result?.unpublished == true { status = "Operation failed • Destination unchanged" }
                 else if activity == .inspectingJob || activity == .acknowledging {
                     status = "Job outcome unknown • Inspect again"

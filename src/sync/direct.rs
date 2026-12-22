@@ -14,34 +14,39 @@ use rustix::fs::{self, AtFlags, Mode, OFlags};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io;
+use std::ops::Range;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{mpsc, Mutex};
 
 const BATCH: usize = 64;
-const BUFFER: usize = 1024 * 1024;
+pub(super) const BUFFER: usize = 1024 * 1024;
 
-const GONE: &str = "no longer there";
-const DENIED: &str = "permission denied";
 const TAKEN: &str = "changed at the destination";
 const FAILED: &str = "could not copy";
 
-struct Job<'a> {
-    source: &'a File,
-    destination: &'a File,
-    cancel: &'a Cancellation,
+pub(super) struct Job<'a> {
+    pub(super) source: &'a File,
+    pub(super) destination: &'a File,
+    pub(super) cancel: &'a Cancellation,
+    #[cfg(target_os = "macos")]
+    device: u64,
     prefix: String,
     next: AtomicUsize,
-    done: AtomicUsize,
-    bytes: AtomicU64,
+    pub(super) done: AtomicUsize,
+    /// Data in finished files.
+    pub(super) bytes: AtomicU64,
+    /// Data so far, including part of a long file. For progress only.
+    pub(super) moved: AtomicU64,
     planned: (usize, u64),
-    skipped: Mutex<Vec<Skipped>>,
+    pub(super) skipped: Mutex<Vec<Skipped>>,
     stop: AtomicBool,
 }
 
 /// The whole job must stop, not just this item.
-fn fatal(error: &io::Error) -> bool {
+pub(super) fn fatal(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::Interrupted
         || matches!(
             error.raw_os_error(),
@@ -49,46 +54,79 @@ fn fatal(error: &io::Error) -> bool {
         )
 }
 
-/// Open a folder below a root without following a link anywhere in its path.
-fn folder(root: &File, path: &Path) -> io::Result<File> {
+pub(super) fn folder(root: &File, path: &Path) -> io::Result<File> {
     if path.as_os_str().is_empty() {
         return root.try_clone();
     }
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    #[cfg(target_os = "linux")]
-    {
-        let resolve = fs::ResolveFlags::NO_SYMLINKS | fs::ResolveFlags::BENEATH;
-        Ok(fs::openat2(root, path, flags, Mode::empty(), resolve)?.into())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        const NOFOLLOW_ANY: u32 = 0x2000_0000;
-        if path.as_os_str().len() < 1000 {
-            let flags = flags | OFlags::from_bits_retain(NOFOLLOW_ANY as _);
-            return Ok(fs::openat(root, path, flags, Mode::empty())?.into());
-        }
-        let mut dir = root.try_clone()?;
-        for part in path {
-            dir = fs::openat(&dir, part, flags | OFlags::NOFOLLOW, Mode::empty())?.into();
-        }
-        Ok(dir)
-    }
+    scan::open_below(root, path)
 }
 
-fn parent(path: &Path) -> &Path {
+pub(super) fn parent(path: &Path) -> &Path {
     path.parent().unwrap_or(Path::new(""))
 }
 
-fn open_file(dir: &File, name: &OsStr) -> io::Result<File> {
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    Ok(fs::openat(dir, name, flags, Mode::empty())?.into())
+/// The volume cannot clone at all, so stop asking.
+pub(super) fn retry_unfit(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOTSUP | libc::EXDEV | libc::EOPNOTSUPP)
+    )
 }
 
-impl Job<'_> {
-    fn skip(&self, path: &Path, error: &io::Error) {
+/// Less storage than data means empty ranges, unless macOS compressed the file.
+fn sparse(file: &File, size: u64) -> io::Result<bool> {
+    let live = file.metadata()?;
+    #[cfg(target_os = "macos")]
+    if std::os::macos::fs::MetadataExt::st_flags(&live) & libc::UF_COMPRESSED != 0 {
+        return Ok(false);
+    }
+    Ok(live.blocks().saturating_mul(512) < size)
+}
+
+impl<'a> Job<'a> {
+    pub(super) fn new(
+        source: &'a File,
+        destination: &'a File,
+        cancel: &'a Cancellation,
+        planned: (usize, u64),
+        skipped: Vec<Skipped>,
+    ) -> Self {
+        static JOBS: AtomicUsize = AtomicUsize::new(0);
+        let time = std::time::UNIX_EPOCH
+            .elapsed()
+            .map_or(0, |t| t.as_nanos() as u64);
+        Self {
+            source,
+            destination,
+            cancel,
+            // An unknown device only means that files are not cloned.
+            #[cfg(target_os = "macos")]
+            device: fs::fstat(destination).map_or(u64::MAX, |s| s.st_dev as u64),
+            prefix: format!(
+                ".whisk-{:x}-{time:x}-{:x}-",
+                std::process::id(),
+                JOBS.fetch_add(1, Relaxed)
+            ),
+            next: AtomicUsize::new(0),
+            done: AtomicUsize::new(0),
+            bytes: AtomicU64::new(0),
+            moved: AtomicU64::new(0),
+            planned,
+            skipped: Mutex::new(skipped),
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn outcome(self) -> CopyOutcome {
+        let mut skipped = self.skipped.into_inner().unwrap();
+        skipped.sort_by(|a, b| a.path.cmp(&b.path));
+        CopyOutcome::direct(self.done.into_inner(), self.bytes.into_inner(), skipped)
+    }
+
+    pub(super) fn skip(&self, path: &Path, error: &io::Error) {
         let kind = match error.kind() {
-            io::ErrorKind::NotFound => GONE,
-            io::ErrorKind::PermissionDenied => DENIED,
+            io::ErrorKind::NotFound => Skipped::GONE,
+            io::ErrorKind::PermissionDenied => Skipped::DENIED,
             io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty => TAKEN,
             _ => FAILED,
         };
@@ -99,7 +137,7 @@ impl Job<'_> {
     }
 
     /// Count a finished item, or record why it was left alone.
-    fn settle(&self, path: &Path, result: io::Result<u64>) -> io::Result<()> {
+    pub(super) fn settle(&self, path: &Path, result: io::Result<u64>) -> io::Result<()> {
         match result {
             Ok(bytes) => {
                 self.done.fetch_add(1, Relaxed);
@@ -111,19 +149,13 @@ impl Job<'_> {
         Ok(())
     }
 
-    fn report(&self) {
-        // Long files advance the byte count between reports.
-        let processed = self
-            .cancel
-            .progress()
-            .processed
-            .max(self.bytes.load(Relaxed));
+    pub(super) fn report(&self) {
         self.cancel.report(Progress {
             phase: Phase::Syncing,
             entries: self.planned.0,
             bytes: self.planned.1,
-            processed: processed.min(self.planned.1),
-            published: self.done.load(Relaxed),
+            processed: self.moved.load(Relaxed).min(self.planned.1),
+            published: self.done.load(Relaxed).min(self.planned.0),
         });
     }
 
@@ -144,74 +176,137 @@ impl Job<'_> {
         })
     }
 
-    fn copy(
+    pub(super) fn copy(
         &self,
         (src, dst): (&File, &File),
         name: &OsStr,
         replace: bool,
         buffer: &mut [u8],
     ) -> io::Result<u64> {
-        let live = scan::lookup(src, name)?;
-        let temp = self.temporary();
-        match live.kind {
-            Kind::Link => {
+        let input = match scan::open_file(src, name) {
+            // Only links refuse to open this way.
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                let live = scan::lookup(src, name)?;
+                let temp = self.temporary();
                 stage::link(src, name, &live, dst, &temp)?.ok_or(io::ErrorKind::NotFound)?;
                 self.land(dst, &temp, name, replace)?;
                 return Ok(0);
             }
-            Kind::File if live.mode & 0o6000 == 0 => {}
-            _ => return Err(io::Error::other("unsupported item")),
-        }
-        let result = stage::regular(src, name, &live, dst, &temp, buffer, self.cancel)
-            .and_then(|staged| staged.ok_or_else(|| io::ErrorKind::NotFound.into()));
-        if let Err(e) = result {
-            let _ = fs::unlinkat(dst, &temp, AtFlags::empty());
-            if e.kind() == io::ErrorKind::NotFound || fatal(&e) || self.steady(src, name, &live) {
-                return Err(e);
-            }
-            // The file is in use. Take what it holds now. Its new date will
-            // not match, so the next sync picks up whatever came later.
-            if let Err(e) = self.snapshot((src, dst), name, &temp, buffer) {
-                let _ = fs::unlinkat(dst, &temp, AtFlags::empty());
-                return Err(e);
-            }
-        }
-        self.land(dst, &temp, name, replace)?;
-        Ok(live.size)
-    }
-
-    fn steady(&self, src: &File, name: &OsStr, before: &Stamp) -> bool {
-        scan::lookup(src, name).is_ok_and(|now| now == *before)
-    }
-
-    fn snapshot(
-        &self,
-        (src, dst): (&File, &File),
-        name: &OsStr,
-        temp: &OsStr,
-        buffer: &mut [u8],
-    ) -> io::Result<()> {
-        let mut input = open_file(src, name)?;
+            input => input?,
+        };
         let stamp = scan::metadata(fs::fstat(&input)?)?;
         if stamp.kind != Kind::File || stamp.mode & 0o6000 != 0 {
             return Err(io::Error::other("unsupported item"));
         }
+        // A clone appears complete, so a new one can take its name at once.
+        #[cfg(target_os = "macos")]
+        if stamp.dev == self.device {
+            let temp = replace.then(|| self.temporary());
+            let slot = temp.as_deref().unwrap_or(name);
+            match fs::fclonefileat(&input, dst, slot, fs::CloneFlags::NOOWNERCOPY) {
+                Ok(()) => {
+                    let result = scan::open_file(dst, slot).and_then(|output| {
+                        stage::metadata::apply(&input, &output)?;
+                        let made = scan::metadata(fs::fstat(&output)?)?;
+                        if (made.mode, made.mtime) != (stamp.mode, stamp.mtime) {
+                            stage::set_mode_time(&output, &stamp)?;
+                        }
+                        Ok(())
+                    });
+                    if let Err(e) = result {
+                        let _ = fs::unlinkat(dst, slot, AtFlags::empty());
+                        return Err(e);
+                    }
+                    if let Some(temp) = &temp {
+                        self.land(dst, temp, name, true)?;
+                    }
+                    self.moved.fetch_add(stamp.size, Relaxed);
+                    return Ok(stamp.size);
+                }
+                Err(e) if !retry_unfit(&e.into()) => return Err(e.into()),
+                Err(_) => {}
+            }
+        }
+        let temp = self.temporary();
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let mut output: File = fs::openat(dst, temp, flags, Mode::from_raw_mode(0o600))?.into();
-        let mut left = stamp.size;
-        while left > 0 {
-            self.cancel.check()?;
-            let limit = left.min(buffer.len() as u64) as usize;
-            let n = input.read(&mut buffer[..limit])?;
-            if n == 0 {
-                break;
-            }
-            output.write_all(&buffer[..n])?;
-            left -= n as u64;
+        let output: File = fs::openat(dst, &temp, flags, Mode::from_raw_mode(0o600))?.into();
+        // A file may still be growing. Take what it holds now with the date
+        // read above, so the next sync sees whatever came later.
+        let result = self
+            .write(&input, &output, stamp.size, buffer)
+            .and_then(|()| {
+                stage::metadata::apply(&input, &output)?;
+                stage::set_mode_time(&output, &stamp)
+            });
+        drop(output);
+        if let Err(e) = result {
+            let _ = fs::unlinkat(dst, &temp, AtFlags::empty());
+            return Err(e);
         }
-        stage::metadata::apply(&input, &output)?;
-        stage::set_mode_time(&output, &stamp)
+        self.land(dst, &temp, name, replace)?;
+        Ok(stamp.size)
+    }
+
+    /// Copy the data. Long empty ranges stay empty where both sides allow it.
+    fn write(&self, input: &File, output: &File, size: u64, buffer: &mut [u8]) -> io::Result<()> {
+        let mut at = 0;
+        if sparse(input, size)? {
+            // The filesystem fills short gaps as it stores the data. Empty
+            // them again afterwards. A volume that cannot still has every byte.
+            let mut holes = stage::Holes::default();
+            while at < size {
+                let start = match fs::seek(input, fs::SeekFrom::Data(at)) {
+                    Err(rustix::io::Errno::NXIO) => size,
+                    Err(_) => break,
+                    Ok(start) => start.clamp(at, size),
+                };
+                holes.record(at, start)?;
+                self.moved.fetch_add(start - at, Relaxed);
+                at = start;
+                if start == size {
+                    output.set_len(size)?;
+                    break;
+                }
+                let end = match fs::seek(input, fs::SeekFrom::Hole(start)) {
+                    Ok(end) if end > start => end.min(size),
+                    _ => size,
+                };
+                self.write_range(input, output, start..end, buffer)?;
+                at = end;
+            }
+            self.write_range(input, output, at..size, buffer)?;
+            let _ = holes.finish(output, self.cancel);
+            return self.cancel.check();
+        }
+        self.write_range(input, output, at..size, buffer)
+    }
+
+    fn write_range(
+        &self,
+        input: &File,
+        output: &File,
+        mut range: Range<u64>,
+        buffer: &mut [u8],
+    ) -> io::Result<()> {
+        while !range.is_empty() {
+            self.cancel.check()?;
+            let want = (range.end - range.start).min(buffer.len() as u64) as usize;
+            let n = match input.read_at(&mut buffer[..want], range.start) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                n => n?,
+            };
+            if n == 0 {
+                break; // It became shorter.
+            }
+            output.write_all_at(&buffer[..n], range.start)?;
+            range.start += n as u64;
+            self.moved.fetch_add(n as u64, Relaxed);
+            if n == buffer.len() {
+                self.report();
+            }
+        }
+        Ok(())
     }
 
     /// The contents already match. Bring over the date, permissions, and tags.
@@ -227,8 +322,8 @@ impl Job<'_> {
         if reviewed.kind == Kind::Link {
             return self.copy(dirs, name, true, buffer);
         }
-        let input = open_file(src, name)?;
-        let output = open_file(dst, name)?;
+        let input = scan::open_file(src, name)?;
+        let output = scan::open_file(dst, name)?;
         let live = scan::metadata(fs::fstat(&input)?)?;
         let old = scan::metadata(fs::fstat(&output)?)?;
         // Never give older contents a newer file's date.
@@ -277,7 +372,7 @@ impl Job<'_> {
         Ok(())
     }
 
-    fn make_folder(&self, path: &Path, parent: &File, name: &OsStr) -> io::Result<()> {
+    pub(super) fn make_folder(&self, path: &Path, parent: &File, name: &OsStr) -> io::Result<()> {
         folder(self.source, path)?;
         match fs::mkdirat(parent, name, Mode::from_raw_mode(0o700)) {
             Err(rustix::io::Errno::EXIST) => folder(self.destination, path).map(drop),
@@ -285,7 +380,7 @@ impl Job<'_> {
         }
     }
 
-    fn finish_folder(&self, path: &Path) -> io::Result<u64> {
+    pub(super) fn finish_folder(&self, path: &Path) -> io::Result<u64> {
         let input = folder(self.source, path)?;
         let output = folder(self.destination, path)?;
         stage::metadata::apply(&input, &output)?;
@@ -327,7 +422,7 @@ impl Job<'_> {
     }
 
     /// Names that share one file at the source also share one in the copy.
-    fn linked(&self, items: &[Record], buffer: &mut [u8]) -> io::Result<()> {
+    pub(super) fn linked(&self, items: &[Record], buffer: &mut [u8]) -> io::Result<()> {
         let mut first: HashMap<(u64, u64), &Path> = HashMap::new();
         for item in items {
             self.cancel.check()?;
@@ -383,7 +478,7 @@ impl Parents<'_> {
     }
 }
 
-pub(super) fn run(review: &Review, id: &str, count: usize) -> io::Result<CopyOutcome> {
+pub(super) fn run(review: &Review, count: usize) -> io::Result<CopyOutcome> {
     #[cfg(target_os = "macos")]
     let _policy = scan::inhibit_hydration()?;
     let source = review.source.local()?;
@@ -391,18 +486,14 @@ pub(super) fn run(review: &Review, id: &str, count: usize) -> io::Result<CopyOut
     source.check_identity()?;
     destination.check_identity()?;
     source.check_pair(destination)?;
-    let job = Job {
-        source: &source.fd,
-        destination: &destination.fd,
-        cancel: &review.cancel,
-        prefix: format!(".whisk-{}-", &id[..12]),
-        next: AtomicUsize::new(0),
-        done: AtomicUsize::new(0),
-        bytes: AtomicU64::new(0),
-        planned: (count, review.summary.bytes_to_copy),
-        skipped: Mutex::new(Vec::new()),
-        stop: AtomicBool::new(false),
-    };
+    let planned = (count, review.summary.bytes_to_copy);
+    let job = Job::new(
+        &source.fd,
+        &destination.fd,
+        &review.cancel,
+        planned,
+        review.unread.clone(),
+    );
     review.cancel.report(Progress::default());
     job.report();
     let mut linked = Vec::new();
@@ -566,11 +657,5 @@ pub(super) fn run(review: &Review, id: &str, count: usize) -> io::Result<CopyOut
         }
     }
     job.report();
-    let mut skipped = job.skipped.into_inner().unwrap();
-    skipped.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(CopyOutcome::direct(
-        job.done.into_inner(),
-        job.bytes.into_inner(),
-        skipped,
-    ))
+    Ok(job.outcome())
 }

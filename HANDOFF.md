@@ -47,6 +47,8 @@ See the [two-Mac app check](macos/HANDOFF.md#two-mac-whisk-check) for the app. S
 | --- | --- |
 | Arguments, JSON events, cancellation | [CLI](src/main.rs), [planner](src/plan.rs) |
 | Read-only comparison, scope, per-job cancellation | [Library API](src/sync/mod.rs), [job token](src/job.rs), [fixtures](tests/compare.rs) |
+| Fast local comparison: read ahead with every core | [Folder pairs](src/sync/ahead.rs), [planner](src/sync/plan.rs) |
+| One-pass local Sync and Copy, folder clones | [Sync](src/sync/direct.rs), [Copy](src/sync/copy.rs), [fixtures](tests/direct_sync.rs) |
 | Approved file additions and interruption checks | [Writer](src/sync/apply.rs), [journal](src/sync/journal.rs), [fixtures](tests/approved_copy.rs) |
 | Single selected folder Copy | [Source walk](src/sync/walk.rs), [private staging](src/sync/apply/stream.rs), [remote authorization](src/sync/remote/source.rs) |
 | Conflicts, staging, no-replace publication | [Controller](src/lib.rs) |

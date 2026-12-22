@@ -187,6 +187,9 @@ struct WhiskSummary: Decodable, Sendable {
     let bytes: Int64
 
     var changes: Int { ["Add", "Metadata", "Replace", "Delete"].reduce(0) { $0 + counts[$1, default: 0] } }
+    /// Rows worth showing. Everything else is already the same on both sides.
+    var different: Int { rows - counts["Skip", default: 0] }
+    var extras: Int { deletions > 0 ? deletions : counts["Keep", default: 0] }
     var requiresQuiet: Bool { changes > counts["Add", default: 0] }
     /// What a finished sync did, in plain words.
     var outcome: String {
@@ -194,10 +197,23 @@ struct WhiskSummary: Decodable, Sendable {
             .compactMap { key, words in counts[key].flatMap { $0 > 0 ? "\($0.formatted()) \(words)" : nil } }
             .joined(separator: ", ")
     }
+    static let empty = WhiskSummary(rows: 0, deletions: 0, conflicts: 0, skipped: 0, skippedConflicts: 0, quickMatches: 0,
+                                    quickAvailable: true, emptySource: false, streaming: false, counts: [:], bytes: 0)
     var requiresEmptyConfirmation: Bool { emptySource && deletions > 0 }
 }
 
 struct WhiskRow: Decodable, Sendable, Equatable {
+    static func label(_ action: String) -> String {
+        switch action {
+        case "Add": "New"
+        case "Metadata": "Details"
+        case "Keep": "Extra"
+        case "Protect": "Skip"
+        case "Skip": "Same"
+        default: action
+        }
+    }
+
     let path, action, reason: String
     let bytes: Int64
 }
@@ -217,10 +233,11 @@ struct SkippedItem: Equatable, Sendable, Decodable {
         case gone = "no longer there"
         case denied = "permission denied"
         case taken = "changed at the destination"
+        case exists = "already at the destination"
         case failed = "could not copy"
 
         /// The destination is missing something that a person may want to fix.
-        var needsAttention: Bool { [.denied, .taken, .failed].contains(self) }
+        var needsAttention: Bool { [.denied, .taken, .exists, .failed].contains(self) }
     }
 
     let path: String
@@ -467,6 +484,11 @@ final class WhiskJob: @unchecked Sendable {
         try await run(executing: true) { try whisk_execute($0, request.json, recovery) }
     }
 
+    /// Copy between folders on this Mac without a review.
+    func copy(_ request: WhiskRequest) async throws -> WhiskReceipt {
+        try await run { try whisk_copy($0, request.json) }
+    }
+
     func checkReceipt(_ destination: SyncEndpoint, recovery: String, id: String, helper: String) async throws -> WhiskReceipt {
         guard destination.host != nil else {
             return try await run { whisk_check_receipt($0, nil, whiskRoot(destination.dir), whiskRoot(recovery), id) }
@@ -589,12 +611,16 @@ struct WhiskReview: Identifiable {
     /// The number of extras shown beside the checkbox when someone chose to delete them.
     var requestedDeletions: Int?
     static let pageSize = 256
+    /// The engine's name for every row except those already the same.
+    static let different = "Different"
 
-    /// A sync on this Mac applies in one pass, with no job to recover. Sync again after a stop.
-    var onePass: Bool { plan.source.host == nil && plan.destination.host == nil && intent != .copy && !verify }
+    /// Work on this Mac happens in one pass, with no job to recover. Sync again after a stop.
+    var onePass: Bool { plan.source.host == nil && plan.destination.host == nil && !verify }
+
+    var stopped: String { intent == .copy ? "Copy stopped • Sync to finish" : "Sync stopped • Sync again to finish" }
 
     /// A kept folder counts once, so its contents appear only after comparing again.
-    var extras: Int { summary.deletions > 0 ? summary.deletions : summary.counts["Keep", default: 0] }
+    var extras: Int { summary.extras }
 
     func permits(_ consent: WhiskConsent) -> Bool {
         summary.conflicts == 0 && summary.changes > 0 && consent.deletions == summary.deletions &&

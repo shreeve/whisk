@@ -120,6 +120,16 @@ impl PartialEq for Stamp {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Evidence {
+    /// Any change while listing is an error.
+    Exact,
+    /// Take a changing folder as it is.
+    Moving,
+    /// As above, and find what a folder clone would lose.
+    Clone,
+}
+
 pub(super) type Entries = Vec<(OsString, Stamp)>;
 
 pub(super) struct Listing<T = Siblings> {
@@ -253,6 +263,29 @@ fn open_child(dir: &File, name: &OsStr, flags: OFlags) -> io::Result<File> {
     #[cfg(target_os = "macos")]
     let fd = fs::openat(dir, name, flags, Mode::empty())?;
     Ok(fd.into())
+}
+
+/// Open a folder below another without following a link in its path.
+pub(super) fn open_below(root: &File, path: &Path) -> io::Result<File> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    #[cfg(target_os = "linux")]
+    {
+        let resolve = fs::ResolveFlags::NO_SYMLINKS | fs::ResolveFlags::BENEATH;
+        Ok(fs::openat2(root, path, flags, Mode::empty(), resolve)?.into())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // One lookup covers every component, up to the system path limit.
+        match fs::openat(root, path, flags | OFlags::NOFOLLOW_ANY, Mode::empty()) {
+            Err(rustix::io::Errno::NAMETOOLONG) => {}
+            result => return Ok(result?.into()),
+        }
+        let mut dir = root.try_clone()?;
+        for part in path {
+            dir = open_child(&dir, part, flags)?;
+        }
+        Ok(dir)
+    }
 }
 
 fn lookup_metadata(dir: &File, name: &OsStr) -> io::Result<Stamp> {
@@ -462,23 +495,77 @@ impl Root {
             let actual = metadata(fs::fstat(&dir)?)?;
             (dir, actual)
         } else {
-            let mut child: Option<(File, Stamp)> = None;
             for part in rel.as_os_str().as_bytes().split(|&b| b == b'/') {
-                cancel.check()?;
-                let name = OsStr::from_bytes(part);
-                check_name(name)?;
-                let parent = child.as_ref().map_or(&self.fd, |(fd, _)| fd);
-                let dir = open_child(parent, name, flags)?;
-                let actual = metadata(fs::fstat(&dir)?)?;
-                self.check_device(&actual, name)?;
-                child = Some((dir, actual));
+                check_name(OsStr::from_bytes(part))?;
             }
-            child.expect("a nonempty path has at least one component")
+            let dir = open_below(&self.fd, rel)?;
+            let actual = metadata(fs::fstat(&dir)?)?;
+            self.check_device(&actual, rel.as_os_str())?;
+            (dir, actual)
         };
         if actual != *expected {
             return Err(changed(rel.as_os_str()));
         }
         self.read_sorted(dir, expected, cancel, scratch)
+    }
+
+    pub(super) fn reopen(&self, rel: &Path) -> io::Result<File> {
+        if rel.as_os_str().is_empty() {
+            return self.fd.try_clone();
+        }
+        open_below(&self.fd, rel)
+    }
+
+    /// Visit a folder's entries as they are now, in no particular order.
+    /// Here `plain` means that a clone of the file would keep everything.
+    pub(super) fn each(
+        &self,
+        rel: &Path,
+        expected: &Stamp,
+        cancel: &Cancellation,
+        visit: &mut dyn FnMut(&OsStr, Stamp) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let dir = open_below(&self.fd, rel)?;
+        let live = metadata(fs::fstat(&dir)?)?;
+        if (live.dev, live.ino) != (expected.dev, expected.ino) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        self.entries(&dir, cancel, Evidence::Clone, visit)
+    }
+
+    /// List a folder as it is now. Its contents may still be changing, so
+    /// only its identity has to match the name found in its parent.
+    pub(super) fn list_now(
+        &self,
+        rel: &Path,
+        expected: &Stamp,
+        cancel: &Cancellation,
+        scratch: &dyn Fn() -> io::Result<File>,
+    ) -> io::Result<Listing> {
+        #[cfg(feature = "profile-sync")]
+        crate::profile::count(&crate::profile::LISTINGS, 1);
+        #[cfg(feature = "profile-sync")]
+        let _timer = crate::profile::Timer::start(&crate::profile::LIST_NS);
+        let dir = if rel.as_os_str().is_empty() {
+            open_child(
+                &self.fd,
+                OsStr::new("."),
+                OFlags::RDONLY | OFlags::DIRECTORY,
+            )?
+        } else {
+            open_below(&self.fd, rel)?
+        };
+        let live = metadata(fs::fstat(&dir)?)?;
+        self.check_device(&live, rel.as_os_str())?;
+        if (live.dev, live.ino) != (expected.dev, expected.ino) || live.links == 0 {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        let mut entries = Siblings::default();
+        self.entries(&dir, cancel, Evidence::Moving, &mut |name, item| {
+            entries.push(name.to_owned(), item, scratch, cancel)
+        })?;
+        entries.finish(scratch, cancel)?;
+        Ok(Listing { dir, entries })
     }
 
     // An approved folder pins identity and mode. Its first inventory pins
@@ -527,25 +614,45 @@ impl Root {
         scratch: &dyn Fn() -> io::Result<File>,
     ) -> io::Result<Listing> {
         let mut entries = Siblings::default();
+        self.entries(&dir, cancel, Evidence::Exact, &mut |name, item| {
+            entries.push(name.to_owned(), item, scratch, cancel)
+        })?;
+        cancel.check()?;
+        check_dir(&dir, expected)?;
+        entries.finish(scratch, cancel)?;
+        Ok(Listing { dir, entries })
+    }
+
+    fn entries(
+        &self,
+        dir: &File,
+        cancel: &Cancellation,
+        evidence: Evidence,
+        visit: &mut dyn FnMut(&OsStr, Stamp) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let moving = evidence != Evidence::Exact;
         let mut add = |name: &OsStr, packed: Option<Stamp>| -> io::Result<()> {
             cancel.check()?;
             check_name(name)?;
             let item = match packed {
                 Some(item) => item,
-                None => lookup(&dir, name)?,
+                None => match lookup(dir, name) {
+                    Err(e) if moving && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    item => item?,
+                },
             };
             self.check_device(&item, name)?;
             if item.links == 0 {
-                return Err(changed(name));
+                return if moving { Ok(()) } else { Err(changed(name)) };
             }
-            entries.push(name.to_owned(), item, scratch, cancel)
+            visit(name, item)
         };
         #[cfg(target_os = "macos")]
-        let packed = darwin::list(&dir, cancel, &mut add)?;
+        let packed = darwin::list(dir, cancel, evidence == Evidence::Clone, &mut add)?;
         #[cfg(target_os = "linux")]
         let packed = false;
         if !packed {
-            for entry in fs::Dir::read_from(&dir)? {
+            for entry in fs::Dir::read_from(dir)? {
                 let entry = entry?;
                 let bytes = entry.file_name().to_bytes();
                 if !matches!(bytes, b"." | b"..") {
@@ -553,10 +660,7 @@ impl Root {
                 }
             }
         }
-        cancel.check()?;
-        check_dir(&dir, expected)?;
-        entries.finish(scratch, cancel)?;
-        Ok(Listing { dir, entries })
+        cancel.check()
     }
 }
 
@@ -586,6 +690,12 @@ pub(super) fn check_dir(dir: &File, expected: &Stamp) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Open a file as it is now, without following a link or waiting on a pipe.
+pub(super) fn open_file(dir: &File, name: &OsStr) -> io::Result<File> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    Ok(fs::openat(dir, name, flags, Mode::empty())?.into())
 }
 
 pub(super) fn open_regular(dir: &File, name: &OsStr, expected: &Stamp) -> io::Result<File> {

@@ -104,7 +104,7 @@ impl Manifest {
         cancel: &Cancellation,
     ) -> io::Result<()> {
         self.finish_with(branch, cancel, |dir, mut add| {
-            darwin::list(dir, cancel, &mut add)
+            darwin::list(dir, cancel, false, &mut add)
         })
     }
 
@@ -344,7 +344,7 @@ mod tests {
             let before = metadata(fs::fstat(dir)?)?;
             self.seen.fill(0);
             if bulk {
-                let packed = darwin::list(dir, cancel, &mut |name, stamp| {
+                let packed = darwin::list(dir, cancel, false, &mut |name, stamp| {
                     cancel.check()?;
                     let live = match stamp {
                         Some(s) => s,

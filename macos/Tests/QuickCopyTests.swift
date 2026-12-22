@@ -182,6 +182,7 @@ final class QuickCopyTests: XCTestCase {
         try await waitFor { workspace.canPreview }
         workspace.left.selectAll()
         XCTAssertEqual(workspace.selectionSummary.intent, .copy)
+        workspace.confirmNewCopies = true
         workspace.copySelection()
         let prompt = try XCTUnwrap(workspace.copyPrompt)
         XCTAssertEqual(Set(prompt.items.map(\.name)), ["Code", "file"])
@@ -199,9 +200,8 @@ final class QuickCopyTests: XCTestCase {
         XCTAssertEqual(workspace.selectionSummary.intent, .preview)
         workspace.preview()
         try await waitFor { !workspace.isWorking }
-        XCTAssertEqual(workspace.review?.summary.changes, 0)
-        XCTAssertEqual(workspace.review?.summary.conflicts, 0)
-        workspace.dismissSheet(id: try XCTUnwrap(workspace.review).id)
+        XCTAssertNil(workspace.review)
+        XCTAssertEqual(workspace.transferResult?.title, "Everything matches")
         workspace.chooseDirection(.rightToLeft)
         workspace.left.open(back)
         try await waitFor { workspace.canPreview }

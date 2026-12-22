@@ -63,6 +63,7 @@ const COMMON: u32 = libc::ATTR_CMN_RETURNED_ATTRS
     | libc::ATTR_CMN_FLAGS
     | libc::ATTR_CMN_FILEID;
 const FILE: u32 = libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_DATALENGTH;
+const ACL: u32 = 0x0040_0000; // ATTR_CMN_EXTENDED_SECURITY, between flags and file ID
 const EXT_FLAGS: u32 = 0x200; // ATTR_CMNEXT_EXT_FLAGS, sys/attr.h
 const NO_XATTRS: u64 = 2; // EF_NO_XATTRS, sys/stat.h
 
@@ -79,7 +80,7 @@ fn word(row: &[u8], at: usize) -> io::Result<u32> {
     ))
 }
 
-fn parse(row: &[u8]) -> io::Result<(&OsStr, Option<Stamp>)> {
+fn parse(row: &[u8], acls: bool) -> io::Result<(&OsStr, Option<Stamp>)> {
     // Length, five returned masks, optional error, then attrreference_t.
     let common = word(row, 4)?;
     let mut at = 24;
@@ -92,7 +93,7 @@ fn parse(row: &[u8]) -> io::Result<(&OsStr, Option<Stamp>)> {
     }
     // Missing common fields shift every later offset. Fallback statat can
     // cross a boundary before we have checked the covered entry's flags.
-    if common & !ERROR != COMMON
+    if common & !(ERROR | ACL) != COMMON
         || word(row, 8)? != 0
         || word(row, 12)? & !libc::ATTR_DIR_MOUNTSTATUS != 0
         || word(row, 16)? & !FILE != 0
@@ -111,7 +112,18 @@ fn parse(row: &[u8]) -> io::Result<(&OsStr, Option<Stamp>)> {
     }
     let name = OsStr::from_bytes(name);
     // Packed in attribute order, with only 4-byte alignment for 64-bit fields.
-    let fields = &row[at..start];
+    // A permission list adds one more reference before the file ID.
+    let mut moved = [0; 84];
+    let mut fields = &row[at..start];
+    let listed = common & ACL != 0;
+    let acl = listed && word(fields, 60)? != 0;
+    if listed {
+        let rest = fields.get(64..).ok_or_else(malformed)?;
+        let end = (56 + rest.len()).min(moved.len());
+        moved[..56].copy_from_slice(&fields[..56]);
+        moved[56..end].copy_from_slice(&rest[..end - 56]);
+        fields = &moved[..end];
+    }
     // Bulk attributes describe the firmlink or mount point itself. A later
     // statat can instead see the directory on the other side.
     let flags = word(fields, 52)?;
@@ -156,7 +168,11 @@ fn parse(row: &[u8]) -> io::Result<(&OsStr, Option<Stamp>)> {
         mtime: timestamp(wide(16) as i64, wide(24))?,
         ctime: timestamp(wide(32) as i64, wide(40))?,
         target: None,
-        plain: extended && flags & !libc::UF_TRACKED == 0 && wide(76) & NO_XATTRS != 0,
+        plain: if acls {
+            !acl
+        } else {
+            extended && flags & !libc::UF_TRACKED == 0 && wide(76) & NO_XATTRS != 0
+        },
     };
     Ok((name, Some(item)))
 }
@@ -164,6 +180,7 @@ fn parse(row: &[u8]) -> io::Result<(&OsStr, Option<Stamp>)> {
 pub(super) fn list(
     dir: &File,
     cancel: &Cancellation,
+    acls: bool,
     add: &mut impl FnMut(&OsStr, Option<Stamp>) -> io::Result<()>,
 ) -> io::Result<bool> {
     // Each listing thread walks one directory at a time. Reuse the packed
@@ -174,19 +191,20 @@ pub(super) fn list(
         static BUFFER: std::cell::RefCell<Box<Buffer>> =
             std::cell::RefCell::new(Box::new(Buffer([0; 64 * 1024])));
     }
-    BUFFER.with_borrow_mut(|buf| read_entries(dir, cancel, add, &mut buf.0))
+    BUFFER.with_borrow_mut(|buf| read_entries(dir, cancel, acls, add, &mut buf.0))
 }
 
 fn read_entries(
     dir: &File,
     cancel: &Cancellation,
+    acls: bool,
     add: &mut impl FnMut(&OsStr, Option<Stamp>) -> io::Result<()>,
     buffer: &mut [u8],
 ) -> io::Result<bool> {
     let mut attrs = libc::attrlist {
         bitmapcount: 5,
         reserved: 0,
-        commonattr: COMMON | ERROR,
+        commonattr: COMMON | ERROR | if acls { ACL } else { 0 },
         volattr: 0,
         dirattr: libc::ATTR_DIR_MOUNTSTATUS,
         fileattr: FILE,
@@ -226,7 +244,7 @@ fn read_entries(
         for _ in 0..count {
             let len = word(tail, 0)? as usize;
             let row = tail.get(..len).ok_or_else(malformed)?;
-            let (name, item) = parse(row)?;
+            let (name, item) = parse(row, acls)?;
             add(name, item)?;
             tail = &tail[len..];
         }
@@ -305,25 +323,28 @@ mod tests {
             row[at..at + 4].copy_from_slice(&value.to_ne_bytes());
         }
         row[100] = b'd';
-        assert!(parse(&row).unwrap().1.is_none());
+        assert!(parse(&row, false).unwrap().1.is_none());
         for status in [1u32, 2, 3] {
             row[88..92].copy_from_slice(&status.to_ne_bytes());
-            assert!(parse(&row).is_err(), "mount status {status}");
+            assert!(parse(&row, false).is_err(), "mount status {status}");
         }
         row[88..92].fill(0);
         row[12..16].fill(0);
-        assert!(parse(&row).is_err(), "directory without mount status");
+        assert!(
+            parse(&row, false).is_err(),
+            "directory without mount status"
+        );
         row[12..16].copy_from_slice(&libc::ATTR_DIR_MOUNTSTATUS.to_ne_bytes());
         row[4..8].copy_from_slice(&(COMMON & !libc::ATTR_CMN_FILEID).to_ne_bytes());
         row[80..84].copy_from_slice(&2u32.to_ne_bytes());
-        assert!(parse(&row).is_err(), "trigger without file ID");
+        assert!(parse(&row, false).is_err(), "trigger without file ID");
         row[80..84].fill(0);
         row[76..80].copy_from_slice(&0x00800000u32.to_ne_bytes());
-        assert!(parse(&row).is_err(), "firmlink without file ID");
+        assert!(parse(&row, false).is_err(), "firmlink without file ID");
         row[4..8].copy_from_slice(&(COMMON & !libc::ATTR_CMN_MODTIME).to_ne_bytes());
         row[76..80].fill(0);
         row[60..64].copy_from_slice(&0x00800000u32.to_ne_bytes());
-        assert!(parse(&row).is_err(), "firmlink without mtime");
+        assert!(parse(&row, false).is_err(), "firmlink without mtime");
     }
 
     #[test]
@@ -335,7 +356,7 @@ mod tests {
         let dir = File::open(temp.path())?;
         let mut hits = 0;
         let mut total = 0;
-        let bulk = list(&dir, &Cancellation::default(), &mut |name, stamp| {
+        let bulk = list(&dir, &Cancellation::default(), false, &mut |name, stamp| {
             total += 1;
             if let Some(stamp) = stamp {
                 assert_eq!(stamp, super::super::lookup(&dir, name)?);
@@ -365,7 +386,7 @@ mod tests {
             row[at..at + 4].copy_from_slice(&value.to_ne_bytes());
         }
         row[108] = b'x';
-        let plain = |row: &[u8]| parse(row).unwrap().1.unwrap().plain;
+        let plain = |row: &[u8]| parse(row, false).unwrap().1.unwrap().plain;
         assert!(!plain(&row));
         row[100..108].copy_from_slice(&NO_XATTRS.to_ne_bytes());
         assert!(plain(&row));
@@ -388,7 +409,7 @@ mod tests {
         row[20..24].copy_from_slice(&EXT_FLAGS.to_ne_bytes());
         row[24..28].copy_from_slice(&80u32.to_ne_bytes());
         row[104] = b'x';
-        assert!(parse(&row).is_err());
+        assert!(parse(&row, false).is_err());
     }
 
     #[test]
@@ -405,21 +426,24 @@ mod tests {
             row[at..at + 4].copy_from_slice(&value.to_ne_bytes());
         }
         row[100] = b'a';
-        assert!(parse(&row).unwrap().1.is_some());
+        assert!(parse(&row, false).unwrap().1.is_some());
         for n in 0..102 {
-            assert!(parse(&row[..n]).is_err());
+            assert!(parse(&row[..n], false).is_err());
         }
         row[76..80].copy_from_slice(&0x40000000u32.to_ne_bytes());
-        assert!(parse(&row).is_err());
+        assert!(parse(&row, false).is_err());
         row[16..20].fill(0);
         row[12..16].copy_from_slice(&libc::ATTR_DIR_MOUNTSTATUS.to_ne_bytes());
         row[76..80].copy_from_slice(&0x00800000u32.to_ne_bytes());
-        assert!(parse(&row).is_err());
+        assert!(parse(&row, false).is_err());
         row[76..80].fill(0);
         row[88..92].copy_from_slice(&libc::DIR_MNTSTATUS_MNTPOINT.to_ne_bytes());
-        assert!(parse(&row).is_err());
+        assert!(parse(&row, false).is_err());
         row[4..8].copy_from_slice(&(COMMON | ERROR).to_ne_bytes());
         row[24..28].copy_from_slice(&libc::EACCES.to_ne_bytes());
-        assert_eq!(parse(&row).unwrap_err().raw_os_error(), Some(libc::EACCES));
+        assert_eq!(
+            parse(&row, false).unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
     }
 }

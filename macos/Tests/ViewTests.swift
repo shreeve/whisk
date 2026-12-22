@@ -392,6 +392,7 @@ final class ViewTests: XCTestCase {
             XCTAssertNil(try FileID.read(ws.recovery.root.path))
         }
         ws.left.toggle(try XCTUnwrap(ws.left.items.first { $0.name == "notes" }))
+        ws.confirmNewCopies = true
         for approve in [false, true] {
             ws.copySelection()
             let prompt = try XCTUnwrap(ws.copyPrompt)
@@ -451,7 +452,7 @@ final class ViewTests: XCTestCase {
                 defer { window.orderOut(nil) }
                 let picker = try XCTUnwrap(view.firstControl(NSSegmentedControl.self))
                 let table = try XCTUnwrap(view.firstControl(NSTableView.self))
-                picker.selectedSegment = try XCTUnwrap((0..<picker.segmentCount).first { picker.label(forSegment: $0) == "Metadata 1" })
+                picker.selectedSegment = try XCTUnwrap((0..<picker.segmentCount).first { picker.label(forSegment: $0) == "Details 1" })
                 XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
                 try await waitFor { table.numberOfRows == 1 }
                 try await click(window, at: NSPoint(x: 774, y: 37))
@@ -497,7 +498,7 @@ final class ViewTests: XCTestCase {
             XCTAssertNotNil(view.firstControl(NSTextField.self))
             XCTAssertEqual(table.numberOfRows, 3)
             XCTAssertEqual((0..<picker.segmentCount).compactMap(picker.label(forSegment:)),
-                           ["All 3", "Delete 1", "Replace 1", "Add 1"])
+                           ["All 3", "Delete 1", "Replace 1", "New 1"])
             picker.selectedSegment = 1
             XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
             try await waitFor { table.numberOfRows == 1 }
@@ -563,6 +564,7 @@ final class ViewTests: XCTestCase {
         let ws = try await fixtures()
         defer { ws.stop() }
         ws.left.toggle(try XCTUnwrap(ws.left.items.first { $0.name == "notes" }))
+        ws.verifyContents = true
         ws.copySelection(skippingConfirmation: true)
         try await waitFor { !ws.isWorking && ws.right.isReady }
         let fm = FileManager.default
@@ -600,6 +602,7 @@ final class ViewTests: XCTestCase {
         let ws = try await fixtures()
         defer { ws.stop() }
         ws.left.toggle(try XCTUnwrap(ws.left.items.first { $0.name == "notes" }))
+        ws.verifyContents = true
         ws.copySelection(skippingConfirmation: true)
         try await waitFor { !ws.isWorking && ws.right.isReady }
         let root = ws.recovery.root.path, fm = FileManager.default
@@ -634,7 +637,7 @@ final class ViewTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: pending))
     }
 
-    func testEmptyReviewHasNoChangesToApply() async throws {
+    func testMatchingItemsReportWithoutAWindow() async throws {
         let ws = try await fixtures()
         defer { ws.stop() }
         let item = try XCTUnwrap(ws.left.items.first { $0.name == "notes" })
@@ -642,17 +645,12 @@ final class ViewTests: XCTestCase {
         ws.left.toggle(item)
         ws.preview()
         try await waitFor { !ws.isWorking }
-        let review = try XCTUnwrap(ws.review, ws.error ?? "")
-        XCTAssertEqual(review.summary.changes, 0)
-        XCTAssertEqual(review.firstPage.map(\.action), ["Skip"])
-        try await withView(WhiskReviewSheet(review: review).environment(ws), size: NSSize(width: 820, height: 650)) { view in
-            XCTAssertEqual(view.firstControl(NSTableView.self)?.numberOfRows, 1)
-            XCTAssertEqual(view.firstControl(NSSegmentedControl.self)?.segmentCount, 2)
-            ws.apply(review)
-            XCTAssertFalse(ws.isWorking)
-            XCTAssertEqual(ws.review?.id, review.id)
-        }
-        ws.dismissSheet(id: review.id)
+        XCTAssertNil(ws.sheet)
+        let result = try XCTUnwrap(ws.transferResult, ws.error ?? ws.status)
+        XCTAssertEqual(result.title, "Everything matches")
+        XCTAssertEqual(result.detail, "1 item is already the same")
+        XCTAssertFalse(result.needsAttention)
+        XCTAssertEqual(ws.status, result.title)
     }
 
     func testNativeSheetShowsConflictsAndBlocksAllWrites() async throws {
@@ -678,7 +676,7 @@ final class ViewTests: XCTestCase {
             let table = try XCTUnwrap(view.firstControl(NSTableView.self))
             let labels = (0..<picker.segmentCount).compactMap(picker.label(forSegment:))
             XCTAssertEqual(table.numberOfRows, review.summary.rows)
-            XCTAssertEqual(labels, ["All 2", "Conflict 1", "Add 1"])
+            XCTAssertEqual(labels, ["All 2", "Conflict 1", "New 1"])
             picker.selectedSegment = 1
             XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
             try await waitFor { table.numberOfRows == 1 }
@@ -701,7 +699,7 @@ final class ViewTests: XCTestCase {
             let picker = try XCTUnwrap(view.firstControl(NSSegmentedControl.self))
             let table = try XCTUnwrap(view.firstControl(NSTableView.self))
             XCTAssertEqual((0..<picker.segmentCount).compactMap(picker.label(forSegment:)),
-                           ["All 2", "Add 1", "Protect 1"])
+                           ["All 2", "New 1", "Skip 1"])
             XCTAssertEqual(table.numberOfRows, 2)
             XCTAssertFalse(reduced.permits(WhiskConsent()))
             XCTAssertTrue(reduced.permits(WhiskConsent(skippedConflicts: 1)))

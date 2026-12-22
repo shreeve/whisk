@@ -9,8 +9,10 @@ Dates use Mountain Time.
 - PairSync is now the Whisk app. Browse two folders side by side, copy, sync, and mirror with a preview. The earlier copy window is retired. The app requires macOS 27; Whisk 0.3.0 remains available for macOS 13 to 26.
 - Import PairSync's settings and unresolved jobs on first launch. Keep using its recovery folders. Ask before the first direct Copy.
 - Start each folder in a new list. Reusing the old one could leave a pane blank after quick folder changes.
-- Sync folders on this Mac and its drives in one pass. Copy each file as it is, move past anything that vanished or cannot be read, and list what was skipped. Nothing to recover after a stop: sync again. SSH syncs, Copy, and **Verify contents after transfer** still use the staged method.
-- Stop reopening every parent folder for each file below eight levels. A 60,000-file test backup with deep folders went from 41.5 to 6.4 seconds, against 15 for `rsync -a`.
+- Copy new items on this Mac in one step, without a preview, confirmation, or stages. On one APFS volume, clone whole folders where a clone keeps everything. Copying 60,000 small files in deep folders took under 2 seconds, against 23 or more for `rsync -a`. Turn on **Confirm before copying new items** to see the names first.
+- Sync folders on this Mac and its drives in one pass. Copy each file as it is, move past anything that vanished or cannot be read, and list what was skipped. Nothing to recover after a stop: sync again. SSH transfers and **Verify contents after transfer** still use the staged method.
+- Compare local folders with every core. In Quick Mode, a file with the same size and date needs no further check unless its original changed in some other way since the copy was made. Repeating a sync of 60,000 unchanged files takes 0.4 seconds, against 1.6 for `rsync -a`. A 60,000-file backup with changes went from 41.5 to 3.2 seconds, against 13.
+- Say **Everything matches** when there is nothing to do, without opening a preview. Previews list only the differences, with a count of items already the same.
 - Describe results in plain words, such as items added, replaced, or given new dates. **Show in Finder** opens the destination.
 - Fill the progress bar while rechecking reviewed items, and replace the moving bar when a total is known.
 - Drop Finder items on the source pane to select them, or a folder on the destination pane to open it.

@@ -18,8 +18,10 @@
 //! # Ok(())
 //! # }
 //! ```
+mod ahead;
 mod apply;
 mod compare;
+mod copy;
 mod direct;
 mod journal;
 mod mutation;
@@ -297,6 +299,8 @@ pub struct Review {
     cancel: Cancellation,
     source: remote::Source,
     destination: scan::Root,
+    /// Folders that could not be read. Their contents stay as they are.
+    unread: Vec<crate::Skipped>,
 }
 
 impl Review {

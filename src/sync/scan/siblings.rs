@@ -20,6 +20,7 @@ pub(in crate::sync) struct Siblings {
     bytes: usize,
     runs: Vec<Range<usize>>,
     store: Store,
+    checked: bool,
     #[cfg(target_os = "macos")]
     fold: bool,
 }
@@ -31,6 +32,24 @@ fn duplicate(name: &OsString) -> io::Error {
 impl Siblings {
     pub(in crate::sync) fn len(&self) -> usize {
         self.store.len() + self.rows.len()
+    }
+
+    /// The whole sorted listing, unless it was too large to keep in memory.
+    pub(in crate::sync) fn memory(&self) -> Option<&Entries> {
+        self.runs.is_empty().then_some(&self.rows)
+    }
+
+    /// Check a listing that fits in memory now, instead of during the join.
+    pub(in crate::sync) fn check_aliases(
+        &mut self,
+        other: &mut Self,
+        cancel: &Cancellation,
+    ) -> io::Result<()> {
+        if self.runs.is_empty() && other.runs.is_empty() {
+            super::check_aliases(&self.rows, &other.rows, cancel)?;
+            self.checked = true;
+        }
+        Ok(())
     }
 
     // Check wire order before sorting. A run is flushed only on the next
@@ -172,7 +191,9 @@ impl Siblings {
         mut visit: impl FnMut(Entries, Entries) -> io::Result<()>,
     ) -> io::Result<()> {
         if self.runs.is_empty() && other.runs.is_empty() {
-            super::check_aliases(&self.rows, &other.rows, cancel)?;
+            if !self.checked {
+                super::check_aliases(&self.rows, &other.rows, cancel)?;
+            }
             return visit(self.rows, other.rows);
         }
         #[cfg(target_os = "macos")]

@@ -24,6 +24,7 @@ final class VolumeTests: XCTestCase {
         let ws = Workspace(leftPath: src, rightPath: dst, defaults: defaults, recovery: history)
         defer { ws.stop() }
         try await waitFor { ws.canPreview }
+        ws.verifyContents = true // Keeps a job record to inspect.
         ws.left.selectAll()
         ws.copySelection(skippingConfirmation: true)
         try await waitFor { !ws.isWorking && ws.right.isReady }
@@ -39,8 +40,7 @@ final class VolumeTests: XCTestCase {
         try await waitFor { !ws.isWorking }
         XCTAssertEqual(ws.status, "Whisk job completed", ws.error ?? "")
 
-        // A selected Desktop-style folder requires a cross-volume buffered
-        // copy, followed by one exclusive rename of the protected root.
+        // Copy a protected Desktop-style folder, with sparse data, between volumes.
         let folder = src + "/Desktop"
         try createFolder(folder)
         let path = folder + "/islands"
@@ -49,6 +49,7 @@ final class VolumeTests: XCTestCase {
         addTeardownBlock {
             _ = try await Command("/bin/chmod", ["-N", folder]).run().output()
         }
+        ws.verifyContents = false // The ordinary one-step copy.
         ws.left.refresh()
         try await waitFor { ws.canPreview && ws.left.items.contains { $0.name == "Desktop" } }
         ws.left.deselectAll()

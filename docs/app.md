@@ -36,14 +36,18 @@ You can also drag items from Finder. Dropping them on the source pane opens thei
 
 | Selected names at the destination | Click | Option-click |
 |---|---|---|
-| All missing | **Copy** confirms the selected items | Copy without the confirmation |
+| All missing | **Copy** starts at once | Copy, even when confirmation is on |
 | Any matching name | **Sync** previews all changes | Apply additions immediately; review changes to existing items |
 
-The Copy confirmation shows the selected names and available file sizes from the current listing. It opens without scanning inside folders. Check **Don’t ask again for new items** and confirm Copy to skip this step on future copies. To bring it back, enable **Settings → General → Confirm before copying new items**. Cancelling leaves the preference unchanged.
+**Copy** has no preview and no stages. To check the selected names and sizes first, turn on **Settings → General → Confirm before copying new items**.
 
-Whisk counts selected top-level items and checks names against the destination listing, including hidden entries. A Copy authorizes additions only. If an item appears at the destination, Whisk requires review or stops. Use the Sync menu or keyboard shortcuts for a full preview of any selection.
+When everything selected is already the same on both sides, Whisk says **Everything matches** and opens no window. A preview lists only the differences and counts the items that are already the same.
 
-For one new folder with owner write permission, **Copy** checks the folder name and starts moving files into private storage while Whisk scans the rest. **Copying while scanning** shows bytes processed and a growing item count. Once the scan finishes, **Checking the copy** shows the totals. The progress bar stays indeterminate while Whisk checks the files and places the folder in the destination in one step, including any hard links within it. A late conflict stops publication. For a point-in-time copy, stop writers first.
+Whisk counts selected top-level items and checks names against the destination listing, including hidden entries. A Copy only adds items. If a selected name appears at the destination first, Whisk leaves it alone and lists it as skipped. Use the Sync menu or keyboard shortcuts for a full preview of any selection.
+
+Between folders on this Mac, Copy counts the items, then shows the items and data copied so far. On one APFS volume it clones whole folders where possible, which takes almost no time or space. If you stop it, finished items stay. Choose **Sync** to finish.
+
+The rest of this section covers SSH transfers and copies with **Verify contents after transfer** on. For one new folder with owner write permission, **Copy** checks the folder name and starts moving files into private storage while Whisk scans the rest. **Copying while scanning** shows bytes processed and a growing item count. Once the scan finishes, **Checking the copy** shows the totals. The progress bar stays indeterminate while Whisk checks the files and places the folder in the destination in one step, including any hard links within it. A late conflict stops publication. For a point-in-time copy, stop writers first.
 
 If you select up to 128 new writable folders without hard links, each folder can appear in one step. An interruption can leave some folders delivered and others staged. Names outside the selection stay behind. Other selections can appear one entry at a time.
 
@@ -57,7 +61,7 @@ With nothing selected, confirm the whole folder first. Option-click can start ad
 
 Check the **From** and **To** paths. The preview lists additions, replacements, metadata changes, deletions, and paths Whisk will leave alone. Use the action buttons or **⌘F** to filter the paths. **Previous** and **Next** move through pages of up to 256 rows. Sync applies the entire reviewed plan across all pages and filters.
 
-- **Quick Mode**, in the main window, starts on. Matching sizes and precise modification times can skip content comparison. This can miss edits with restored timestamps. Turn it off to compare contents. **Settings → Sync → Verify contents after transfer** controls an independent check of copied data.
+- **Quick Mode**, in the main window, starts on. A file with the same size and precise modification time counts as unchanged. This can miss edits with restored timestamps, and tags changed only on the copy. Turn it off to compare contents. **Settings → Sync → Verify contents after transfer** controls an independent check of copied data.
 - **Extras** are items only at the destination. Whisk keeps them. When the preview finds some, check **Delete 2 extra items** to remove them within the selected scope, including hidden children. Whisk compares again and updates the open preview. An extra folder counts as one item until then. If the full count is larger, Whisk shows it and asks you to confirm. Clear the checkbox to keep the extras. Unselected siblings remain outside the scope.
 - **Delete Extras**, in the main window, starts off. Turn it on to begin each preview with the deletions listed. You still confirm the count. A choice made in a preview leaves this setting alone.
 - **Changes during a sync** on this Mac do not stop it. Whisk copies each file as it is at that moment, skips anything that vanished or cannot be read, and lists the skipped items. Run another quick sync to pick up later changes. If a sync stops early, sync again. SSH syncs and **Verify contents after transfer** use a stricter staged method.

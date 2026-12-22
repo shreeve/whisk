@@ -23,6 +23,8 @@ final class WorkspaceTests: XCTestCase {
         let key = "PairSyncTests.\(UUID())"
         let defaults = try XCTUnwrap(supplied ?? UserDefaults(suiteName: key))
         addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: key) }
+        // Most of these tests cover the optional confirmation. It starts off.
+        if defaults.object(forKey: "confirmNewCopies") == nil { defaults.set(true, forKey: "confirmNewCopies") }
         let ws = Workspace(leftPath: root + "/left", rightPath: root + "/right", defaults: defaults,
                            recovery: RecoveryStore(root: URL(fileURLWithPath: root + "/recovery")))
         try await waitFor { ws.canPreview }
@@ -200,7 +202,7 @@ final class WorkspaceTests: XCTestCase {
             XCTAssertEqual(review.summary.deletions, deleting ? 1 : 0)
             // Removing a child changes its parent's mtime. Whisk restores that metadata.
             XCTAssertEqual(review.summary.changes, deleting ? 2 : 0)
-            XCTAssertEqual(review.firstPage.first { $0.path == "album" }?.action, deleting ? "Metadata" : "Skip")
+            XCTAssertEqual(review.firstPage.first { $0.path == "album" }?.action, deleting ? "Metadata" : nil)
             XCTAssertEqual(review.firstPage.first { $0.path == "album/.extra" }?.action, deleting ? "Delete" : "Keep")
             ws.apply(review)
             XCTAssertEqual(ws.review?.id, review.id)
@@ -340,13 +342,10 @@ final class WorkspaceTests: XCTestCase {
         try write(ws.right.path + "/café", "late arrival")
         ws.copySelection(skippingConfirmation: true)
         try await waitFor { !ws.isWorking }
-        let blocked = try XCTUnwrap(ws.review)
-        XCTAssertEqual(blocked.summary.conflicts, 1)
-        XCTAssertEqual(blocked.firstPage.first?.reason, "Occupied")
-        ws.apply(blocked, consent: WhiskConsent(quiescent: true))
-        XCTAssertFalse(ws.isWorking)
+        XCTAssertNil(ws.review)
+        XCTAssertEqual(ws.transferResult?.skippedItems, [.init(path: "café", kind: .exists)])
+        XCTAssertTrue(ws.statusNeedsAttention)
         XCTAssertEqual(try String(contentsOfFile: ws.right.path + "/café", encoding: .utf8), "late arrival")
-        ws.dismissSheet(id: blocked.id)
         ws.right.refresh()
         try await waitFor { ws.canPreview }
         XCTAssertEqual(ws.selectionSummary.intent, .preview)
@@ -355,7 +354,7 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(ws.selectionSummary.intent, .preview)
     }
 
-    func testNewFolderCopyStartsWithCancellableSourceScan() async throws {
+    func testNewFolderCopyStartsAtOnceAndCanBeCancelled() async throws {
         let ws = try await workspace()
         defer { ws.stop() }
         try createFolder(ws.left.path + "/Code")
@@ -367,13 +366,13 @@ final class WorkspaceTests: XCTestCase {
         for prompted in [true, false] {
             ws.copySelection(skippingConfirmation: !prompted)
             if prompted { ws.confirm(try XCTUnwrap(ws.copyPrompt)) }
-            XCTAssertEqual(ws.activity.rawValue, "Preparing copy…")
-            XCTAssertEqual(ws.activity.preparationCount(1), "1 item scanned")
-            XCTAssertEqual(ws.activity.preparationCount(70_528), "\(70_528.formatted()) items scanned")
+            XCTAssertEqual(ws.activityTitle, "Copying…")
             XCTAssertTrue(ws.activity.canCancel)
-            if prompted { ws.cancel() } else { ws.deleteExtras.toggle() }
+            ws.cancel()
             XCTAssertEqual(ws.activity, .stopping)
             try await waitFor { !ws.isWorking }
+            XCTAssertEqual(ws.status, "Copy stopped • Sync to finish")
+            try await waitFor { ws.canPreview }
             XCTAssertNil(try FileID.read(ws.right.path + "/Code"))
             XCTAssertEqual(ws.selectionSummary.intent, .copy)
         }
@@ -391,7 +390,7 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(ws.status, "Copy completed")
         XCTAssertEqual(ws.transferResult?.title, ws.status)
         XCTAssertTrue(try XCTUnwrap(ws.transferResult).detail.hasSuffix("1 item copied"))
-        XCTAssertEqual(ws.log.entries.last?.message, "✓ Copy completed")
+        XCTAssertEqual(ws.log.entries.last?.message, "✓ Copy completed • 3B copied to right  ·  1 item copied")
     }
 
     func testCompletionListsSkippedItemsWithoutOpeningLog() async throws {
@@ -405,7 +404,7 @@ final class WorkspaceTests: XCTestCase {
         ws.copySelection(skippingConfirmation: true)
         try await waitFor { !ws.isWorking && ws.right.isReady }
         XCTAssertEqual(ws.transferResult?.skippedItems, [.init(path: "project/pipe", kind: .pipe)])
-        XCTAssertTrue(ws.log.entries.last?.message.contains("project/pipe") == true)
+        XCTAssertTrue(ws.log.entries.contains { $0.message.contains("project/pipe") })
         XCTAssertFalse(ws.log.isVisible)
         XCTAssertNil(try FileID.read(ws.right.path + "/project/pipe"))
     }
@@ -1219,7 +1218,7 @@ final class WorkspaceTests: XCTestCase {
         try FileManager.default.copyItem(atPath: file.path, toPath: ws.right.path + "/" + file.name)
         ws.syncNow()
         try await waitFor { !ws.isWorking }
-        XCTAssertEqual(ws.status, "No changes needed")
+        XCTAssertEqual(ws.status, "Everything matches")
         XCTAssertEqual(ws.left.selection, [file.id])
         XCTAssertNil(ws.review)
         XCTAssertNil(try FileID.read(ws.recovery.root.path))
@@ -1247,7 +1246,8 @@ final class WorkspaceTests: XCTestCase {
             ws.preview()
             if keep {
                 try await waitFor { !ws.isWorking }
-                XCTAssertEqual(ws.review?.summary.changes, 0)
+                XCTAssertNil(ws.review, "Nothing to decide needs no window")
+                XCTAssertEqual(ws.transferResult?.title, "Everything matches")
             } else {
                 XCTAssertNotNil(ws.folderPrompt)
                 ws.dismissSheet(id: try XCTUnwrap(ws.folderPrompt).id)
@@ -1475,6 +1475,7 @@ final class WorkspaceTests: XCTestCase {
 
     func testInspectionPreservesLaterEdits() async throws {
         let ws = try await workspace()
+        ws.verifyContents = true
         ws.left.selectAll()
         ws.copySelection(skippingConfirmation: true)
         try await waitFor { !ws.isWorking && ws.right.isReady }

@@ -78,6 +78,9 @@ impl Skipped {
     const OTHER: &'static str = "special file";
     const CONFLICT: &'static str = "conflict";
     const CONFLICT_ALIAS: &'static str = "conflict alias";
+    const DENIED: &'static str = "permission denied";
+    const GONE: &'static str = "no longer there";
+    const EXISTS: &'static str = "already at the destination";
     // Metadata only. Whisk never opens or creates any of these objects.
     fn from_header(path: &Path, tag: u8) -> Option<Self> {
         let kind = match tag {

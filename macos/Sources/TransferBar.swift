@@ -34,12 +34,22 @@ struct TransferResult {
     var title: String {
         if unpublished { return "Destination unchanged" }
         guard let receipt, receipt.complete else { return "Check the destination" }
+        if matched { return "Everything matches" }
         return receipt.completionTitle(for: intent)
     }
+    /// A comparison that found nothing to do.
+    var matched: Bool { intent != .copy && receipt?.planned == 0 && reviewed?.changes == 0 }
     var needsAttention: Bool { !verified || receipt?.needsReview == true }
     var detail: String {
         if unpublished { return "Whisk stopped before changing anything. Check the log before trying again." }
         guard let receipt else { return "Whisk stopped. Check the destination and job \(id) in the log." }
+        if matched, let reviewed {
+            let count = reviewed.counts["Skip", default: 0]
+            return [count == 1 ? "1 item is already the same" : "\(count.formatted()) items are already the same",
+                    reviewed.extras > 0 ? "\(reviewed.extras.formatted()) extra in \(destination.folderName)" : "",
+                    reviewed.skipped > 0 ? "\(reviewed.skipped.formatted()) special items skipped" : ""]
+                .filter { !$0.isEmpty }.joined(separator: "  ·  ")
+        }
         if receipt.complete && receipt.sourceChanged { return WhiskReceipt.sourceWarning }
         let prefix = "\(receipt.publishedBytes.formattedFileSize) copied to \(destination.folderName)"
         let count = receipt.published.formatted()
@@ -112,7 +122,7 @@ struct TransferBar: View {
         case .planning: "Preparing sync"
         case .previewing: "Checking for changes"
         case .transferring:
-            if workspace.transfer?.onePass == true { "Syncing to \(folder)" }
+            if let transfer = workspace.transfer, transfer.onePass { "\(transfer.intent == .copy ? "Copying" : "Syncing") to \(folder)" }
             else if workspace.transferProgress?.phase == .streaming { "Copying while scanning" }
             else if streamingCopy && workspace.transferProgress?.phase == .staging { "Checking the copy" }
             else if streamingCopy && workspace.transferProgress?.phase == .publishing { "Moving the copy into \(folder)" }

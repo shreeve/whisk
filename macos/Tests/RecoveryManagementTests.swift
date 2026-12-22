@@ -166,6 +166,7 @@ final class RecoveryManagementTests: XCTestCase {
         defer { ws.stop() }
         try await waitFor { ws.canPreview }
         ws.left.selectAll()
+        ws.verifyContents = true
         ws.copySelection(skippingConfirmation: true)
         try await waitFor { !ws.isWorking && ws.right.isReady }
         let record = try XCTUnwrap(ws.lastJob)

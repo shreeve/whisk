@@ -284,3 +284,150 @@ fn cancelling_leaves_whole_files_and_syncing_again_finishes() -> io::Result<()> 
     assert!(p.apply(Mode::Update, review)?.complete());
     p.clean(Mode::Update)
 }
+
+fn copy(p: &Pair, names: &[&str]) -> io::Result<CopyOutcome> {
+    let names = names.iter().map(Into::into).collect();
+    Request::new(&p.src, &p.dst, Scope::Selected(names)).copy(&Cancellation::default())
+}
+
+#[test]
+fn copy_keeps_everything_and_leaves_existing_names_alone() -> io::Result<()> {
+    let p = Pair::new()?;
+    // Folders that can be cloned whole, beside ones that need a closer look.
+    for dir in [
+        "tree/plain/inner/empty",
+        "tree/linked",
+        "tree/special",
+        "tree/wide",
+        "taken",
+    ] {
+        fs::create_dir_all(p.src.join(dir))?;
+    }
+    fs::write(p.src.join("tree/plain/a"), b"alpha")?;
+    fs::write(p.src.join("tree/plain/inner/big"), vec![3; 5_000_000])?;
+    symlink("missing/target", p.src.join("tree/plain/inner/link"))?;
+    fs::write(p.src.join("tree/linked/one"), b"shared")?;
+    fs::hard_link(p.src.join("tree/linked/one"), p.src.join("tree/wide/two"))?;
+    let status = std::process::Command::new("mkfifo")
+        .arg(p.src.join("tree/special/pipe"))
+        .status()?;
+    assert!(status.success());
+    fs::write(p.src.join("tree/special/beside"), b"beside")?;
+    for i in 0..300 {
+        fs::write(p.src.join(format!("tree/wide/{i:03}")), format!("{i}"))?;
+    }
+    fs::write(p.src.join("loose"), b"loose")?;
+    fs::write(p.src.join("taken/new"), b"new")?;
+    fs::create_dir(p.dst.join("taken"))?;
+    fs::set_permissions(
+        p.src.join("tree/plain/a"),
+        fs::Permissions::from_mode(0o640),
+    )?;
+    #[cfg(target_os = "macos")]
+    for path in ["tree/plain/inner", "tree/special/beside"] {
+        let chmod = std::process::Command::new("chmod")
+            .args(["+a", "everyone deny delete"])
+            .arg(p.src.join(path))
+            .status()?;
+        assert!(chmod.success());
+    }
+    for dir in [
+        "tree/plain/inner/empty",
+        "tree/plain/inner",
+        "tree/plain",
+        "tree/linked",
+        "tree",
+    ] {
+        age(&p.src.join(dir))?;
+    }
+    let outcome = copy(&p, &["tree", "loose", "taken", "nowhere"])?;
+    assert_eq!(
+        skips(&outcome),
+        [
+            ("nowhere".to_owned(), "no longer there"),
+            ("taken".to_owned(), "already at the destination"),
+            ("tree/special/pipe".to_owned(), "named pipe"),
+        ]
+    );
+    assert!(outcome.complete());
+    // Seven folders, 300 numbered files, and seven others.
+    assert_eq!(outcome.published, 314);
+    assert!(!p.dst.join("taken/new").exists());
+    assert_eq!(
+        fs::read(p.dst.join("tree/plain/inner/big"))?,
+        vec![3; 5_000_000]
+    );
+    let ino = |name: &str| fs::metadata(p.dst.join(name)).map(|m| m.ino());
+    assert_eq!(ino("tree/linked/one")?, ino("tree/wide/two")?);
+    p.tidy(&p.dst)?;
+    // A full comparison agrees on contents, dates, permissions, and links.
+    fs::remove_dir_all(p.src.join("taken"))?;
+    let mut request = p.request(Mode::Update);
+    request.quick_mode = false;
+    let review = request.compare(&Cancellation::default())?;
+    for row in review.page(0, 1024)? {
+        assert!(
+            matches!(row.action, Action::Skip | Action::Keep | Action::Protect),
+            "{row:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn copy_moves_past_unreadable_items_and_stops_when_cancelled() -> io::Result<()> {
+    let p = Pair::new()?;
+    fs::create_dir_all(p.src.join("tree/locked"))?;
+    fs::write(p.src.join("tree/locked/inside"), b"hidden")?;
+    fs::write(p.src.join("tree/secret"), b"secret")?;
+    fs::write(p.src.join("tree/z"), b"copied")?;
+    let mode =
+        |name: &str, mode| fs::set_permissions(p.src.join(name), fs::Permissions::from_mode(mode));
+    mode("tree/locked", 0o000)?;
+    mode("tree/secret", 0o000)?;
+    let outcome = copy(&p, &["tree"])?;
+    let denied = "permission denied";
+    assert_eq!(
+        skips(&outcome),
+        [
+            ("tree/locked".to_owned(), denied),
+            ("tree/secret".to_owned(), denied)
+        ]
+    );
+    assert_eq!(fs::read(p.dst.join("tree/z"))?, b"copied");
+    // A preview also lists the folder it could not read, and carries on.
+    fs::create_dir_all(p.dst.join("tree/locked"))?;
+    fs::write(p.dst.join("tree/locked/kept"), b"kept")?;
+    let review = p.review(Mode::Mirror)?;
+    assert_eq!(review.summary().deletions, 0);
+    let outcome = p.apply(Mode::Mirror, review)?;
+    assert!(skips(&outcome).contains(&("tree/locked".to_owned(), denied)));
+    mode("tree/locked", 0o700)?;
+    assert_eq!(fs::read(p.dst.join("tree/locked/kept"))?, b"kept");
+    let cancel = Cancellation::default();
+    cancel.cancel();
+    let request = Request::new(&p.src, &p.dst, Scope::Selected(vec!["tree".into()]));
+    assert_eq!(
+        request.copy(&cancel).unwrap_err().kind(),
+        io::ErrorKind::Interrupted
+    );
+    Ok(())
+}
+
+#[test]
+fn empty_ranges_stay_empty() -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let p = Pair::new()?;
+    let file = fs::File::create(p.src.join("sparse"))?;
+    file.set_len(64 << 20)?;
+    file.write_all_at(b"middle", 32 << 20)?;
+    file.sync_all()?;
+    drop(file);
+    assert!(copy(&p, &["sparse"])?.complete());
+    assert_eq!(
+        fs::read(p.src.join("sparse"))?,
+        fs::read(p.dst.join("sparse"))?
+    );
+    assert!(fs::metadata(p.dst.join("sparse"))?.blocks() < 8 << 10);
+    Ok(())
+}

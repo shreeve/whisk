@@ -74,6 +74,8 @@ def trial(binary, args, case, label, pair, shared):
                    PROFILE_TEMP=str(root), PROFILE_COUNT=str(args.count),
                    PROFILE_HELPER=str(binary / 'whisk-engine'), PROFILE_VERIFY=str(int(args.verify)),
                    PROFILE_STREAM=str(int(args.stream and label == 'candidate')))
+        if label == 'copy':
+            env['PROFILE_COPY'] = '1'
         if label == 'rsync':
             env['PROFILE_RSYNC'] = '1'
         output = subprocess.check_output([binary / 'profile_sync', '--ignored', '--exact',
@@ -91,7 +93,7 @@ def main():
     cli.add_argument('--candidate', type=Path, help='use a saved candidate')
     cli.add_argument('--route', choices=['local', 'pull', 'push'], default='local')
     cli.add_argument('--case', nargs='+', choices=['small', 'wide', 'multi', 'mixed', 'repeat', 'folders',
-                                                     'incremental', 'mirror', 'backup', 'adjacent-update',
+                                                     'incremental', 'mirror', 'backup', 'unchanged', 'deep', 'adjacent-update',
                                                      'adjacent-mirror'], default=['small'])
     cli.add_argument('--warm-helper', action='store_true',
                      help='install and check the matching loopback peer before starting the clock')
@@ -101,6 +103,7 @@ def main():
     cli.add_argument('--reuse-login', action='store_true',
                      help='keep one pinned loopback login across same-build warm streaming trials')
     cli.add_argument('--rsync', action='store_true', help='also time rsync -a on the same local folders')
+    cli.add_argument('--copy', action='store_true', help='time a plain one-pass Copy instead of a sync')
     cli.add_argument('--count', type=int, default=2048)
     cli.add_argument('--pairs', type=int, default=1)
     args = cli.parse_args()
@@ -121,7 +124,7 @@ def main():
         candidate = args.candidate or Path(tmp) / 'build'
         if not args.candidate:
             build(candidate)
-        builds = [(candidate.resolve(), 'candidate')]
+        builds = [(candidate.resolve(), 'copy' if args.copy else 'candidate')]
         if args.stream:
             builds.insert(0, (candidate.resolve(), 'baseline'))
         if args.baseline:

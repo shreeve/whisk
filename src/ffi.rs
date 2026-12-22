@@ -83,10 +83,32 @@ const ACTIONS: [Action; 8] = [
     Action::Conflict,
 ];
 
+// One more count covers every row that is not already the same on both sides.
+const DIFFERENT: usize = ACTIONS.len();
+
+fn is_listed(action: Action, key: usize) -> bool {
+    if key == DIFFERENT {
+        action != Action::Skip
+    } else {
+        action as usize == key
+    }
+}
+
+fn list_key(label: &str) -> io::Result<usize> {
+    if label == "Different" {
+        return Ok(DIFFERENT);
+    }
+    ACTIONS
+        .into_iter()
+        .find(|a| format!("{a:?}") == label)
+        .map(|a| a as usize)
+        .ok_or_else(invalid)
+}
+
 // Prefix counts over the final, immutable decisions. Only the display uses
 // this index; approval consumes the original plan, including hidden rows.
 struct ActionIndex {
-    counts: Vec<[usize; ACTIONS.len()]>,
+    counts: Vec<[usize; ACTIONS.len() + 1]>,
     paths: Vec<PathHints>,
 }
 
@@ -129,12 +151,11 @@ impl ActionIndex {
     fn page(
         &self,
         review: &Plan,
-        action: Action,
+        key: usize,
         mut offset: usize,
         limit: usize,
         cancel: &Cancellation,
     ) -> io::Result<Vec<Row>> {
-        let key = action as usize;
         let total = self.counts.last().map_or(0, |counts| counts[key]);
         if offset > total || !(1..=1024).contains(&limit) {
             return Err(invalid());
@@ -147,7 +168,7 @@ impl ActionIndex {
             let before = self.counts[..block].last().map_or(0, |counts| counts[key]);
             let count = end.min(self.counts[block][key]) - offset;
             let page = review.page(block * PAGE, PAGE)?;
-            let matches = page.into_iter().filter(|r| r.action == action);
+            let matches = page.into_iter().filter(|r| is_listed(r.action, key));
             let start = rows.len();
             rows.extend(matches.skip(offset - before).take(count));
             if rows.len() - start != count {
@@ -444,7 +465,7 @@ unsafe fn compare(
                 counts: Vec::with_capacity(len.div_ceil(PAGE)),
                 paths: Vec::new(),
             };
-            let mut totals = [0usize; ACTIONS.len()];
+            let mut totals = [0usize; ACTIONS.len() + 1];
             let mut skipped_conflicts = 0;
             for offset in (0..len).step_by(PAGE) {
                 cancel.check()?;
@@ -458,6 +479,7 @@ unsafe fn compare(
                         hints.add(path);
                     }
                     totals[row.action as usize] += 1;
+                    totals[DIFFERENT] += usize::from(is_listed(row.action, DIFFERENT));
                     if matches!(
                         row.reason,
                         crate::sync::Reason::SkippedConflict | crate::sync::Reason::ConflictAlias
@@ -535,12 +557,8 @@ unsafe extern "C" fn whisk_action_page(
             let State::Reviewed(review, index) = state else {
                 return Err(invalid());
             };
-            let label = text(action)?;
-            let action = ACTIONS
-                .into_iter()
-                .find(|a| format!("{a:?}") == label)
-                .ok_or_else(invalid)?;
-            let rows = index.page(review, action, offset, limit, cancel)?;
+            let key = list_key(text(action)?)?;
+            let rows = index.page(review, key, offset, limit, cancel)?;
             Ok(display_rows(rows))
         })
     }
@@ -566,25 +584,17 @@ unsafe extern "C" fn whisk_search_page(
             let action = if label.is_empty() {
                 None
             } else {
-                Some(
-                    ACTIONS
-                        .into_iter()
-                        .find(|a| format!("{a:?}") == label)
-                        .ok_or_else(invalid)?,
-                )
+                Some(list_key(label)?)
             };
             let len = review.totals().1;
             let end = |block: usize| {
-                action.map_or_else(
-                    || ((block + 1) * PAGE).min(len),
-                    |a| index.counts[block][a as usize],
-                )
+                action.map_or_else(|| ((block + 1) * PAGE).min(len), |a| index.counts[block][a])
             };
             let mut start = offset;
             if !index.paths.is_empty() {
                 let first = action.map_or_else(
                     || offset / PAGE,
-                    |a| index.counts.partition_point(|c| c[a as usize] <= offset),
+                    |a| index.counts.partition_point(|c| c[a] <= offset),
                 );
                 for (block, hints) in index.paths.iter().enumerate().skip(first) {
                     cancel.check()?;
@@ -725,6 +735,24 @@ fn receipt(outcome: &CopyOutcome) -> Value {
         "complete": outcome.complete(), "pending": outcome.pending, "skipped": skipped,
         "skippedCount": count, "skippedConflicts": conflicts, "sourceChanged": changed
     })
+}
+
+/// Copy a selection between folders on this computer, with nothing to review.
+#[no_mangle]
+unsafe extern "C" fn whisk_copy(job: *const WhiskJob, input: *const c_char) -> *mut c_char {
+    unsafe {
+        with_job(job, |state, cancel| {
+            let (request, endpoint) = request(text(input)?)?;
+            if !matches!(state, State::New) || endpoint.is_some() || request.mode != Mode::Copy {
+                return Err(invalid());
+            }
+            *state = State::Spent;
+            let outcome = request.copy(cancel)?;
+            let result = receipt(&outcome);
+            *state = State::Reported(outcome.skipped);
+            Ok(result)
+        })
+    }
 }
 
 #[no_mangle]

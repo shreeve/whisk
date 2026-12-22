@@ -54,7 +54,7 @@ bin=$(swift build -c release --arch arm64 --show-bin-path)
 [[ "$(lipo -archs "$bin/WhiskApp")" == arm64 ]] || { echo "Expected an arm64 executable." >&2; exit 1; }
 
 # Don't replace a working bundle if a build, signature or notarization fails validation.
-dist="$whisk_src/dist"
+dist="${WHISK_DIST:-$whisk_src/dist}"
 mkdir -p "$dist"
 stage=$(mktemp -d "$dist/.build.XXXXXXXX")
 app="$stage/Whisk.app"

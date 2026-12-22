@@ -40,7 +40,14 @@ fn measure() -> io::Result<()> {
     let route = var("PROFILE_ROUTE");
     let temp = tempfile::tempdir_in(var("PROFILE_TEMP"))?;
     let base = temp.path().canonicalize()?;
-    let (src, dst, recovery) = (base.join("src"), base.join("dst"), base.join("jobs"));
+    // Set PROFILE_VOLUME to a folder on a second disposable volume to copy between them.
+    let other = env::var_os("PROFILE_VOLUME")
+        .map(tempfile::tempdir_in)
+        .transpose()?;
+    let far = other
+        .as_ref()
+        .map_or(Ok(base.clone()), |t| t.path().canonicalize())?;
+    let (src, dst, recovery) = (base.join("src"), far.join("dst"), far.join("jobs"));
     for dir in [&src, &dst, &recovery] {
         fs::create_dir(dir)?;
     }
@@ -50,7 +57,9 @@ fn measure() -> io::Result<()> {
     let repeat = case == "repeat";
     // A routine backup of deep project folders: a few files per folder, half
     // with only a different date, and one in thirty with different contents.
-    let backup = case == "backup";
+    // The same folders again, after a finished backup.
+    let unchanged = case == "unchanged";
+    let backup = case == "backup" || unchanged;
     let mixed = case == "mixed";
     let roots = if case == "multi" { 4 } else { 1 };
     let per_folder = if case == "folders" { 1 } else { 1000 };
@@ -72,7 +81,7 @@ fn measure() -> io::Result<()> {
     let path = |i| {
         if case == "wide" {
             format!("tree0/f{i:08}")
-        } else if backup {
+        } else if backup || case == "deep" {
             format!("tree0/a/b/c/d/e/f/g/h/d{:06}/f{i:08}", i / 5)
         } else {
             relative(i)
@@ -82,7 +91,7 @@ fn measure() -> io::Result<()> {
     for i in 0..count {
         let file = src.join(path(i));
         let target = dst.join(path(i));
-        if backup || i % (roots * per_folder) < roots {
+        if backup || case == "deep" || i % (roots * per_folder) < roots {
             fs::create_dir_all(file.parent().unwrap())?;
             if existing {
                 fs::create_dir_all(target.parent().unwrap())?;
@@ -93,7 +102,7 @@ fn measure() -> io::Result<()> {
             fs::write(&file, &data)?;
         }
         if existing {
-            if incremental && i % 100 == 0 || backup && i % 30 == 0 {
+            if incremental && i % 100 == 0 || backup && !unchanged && i % 30 == 0 {
                 fs::write(&target, b"stale")?;
                 bytes += data.len() as u64;
             } else {
@@ -101,7 +110,7 @@ fn measure() -> io::Result<()> {
             }
             if !deleting || i == 0 {
                 let time = filetime::FileTime::from_last_modification_time(&file.metadata()?);
-                let time = if backup && i % 2 == 0 {
+                let time = if backup && !unchanged && i % 2 == 0 {
                     filetime::FileTime::from_unix_time(time.unix_seconds() - 60, 0)
                 } else {
                     time
@@ -110,6 +119,15 @@ fn measure() -> io::Result<()> {
             }
         } else {
             bytes += data.len() as u64;
+        }
+    }
+    if unchanged {
+        // Folder dates settle last, as they do after a real sync.
+        for i in (0..count).step_by(5) {
+            let (from, to) = (src.join(path(i)), dst.join(path(i)));
+            let time = from.parent().unwrap().metadata()?;
+            let time = filetime::FileTime::from_last_modification_time(&time);
+            filetime::set_file_mtime(to.parent().unwrap(), time)?;
         }
     }
     let adjacent = matches!(case.as_str(), "adjacent-update" | "adjacent-mirror");
@@ -137,6 +155,22 @@ fn measure() -> io::Result<()> {
             .status()?;
         assert!(status.success());
         let result = json!({"case":case, "tool":"rsync -a", "files":count, "receipt_ns":start.elapsed().as_nanos()});
+        println!("PROFILE {result}");
+        return Ok(());
+    }
+    if env::var_os("PROFILE_COPY").is_some() {
+        let names = names.iter().map(Into::into).collect();
+        let start = Instant::now();
+        let outcome =
+            Request::new(&src, &dst, Scope::Selected(names)).copy(&Cancellation::default())?;
+        let elapsed = start.elapsed();
+        assert!(outcome.complete() && outcome.skipped.is_empty());
+        assert_eq!(outcome.published_bytes, bytes);
+        for i in 0..count {
+            assert_eq!(fs::read(dst.join(path(i)))?, contents(i, mixed));
+        }
+        let result = json!({"case":case, "files":count, "receipt_ns":elapsed.as_nanos(),
+            "execution":whisk::profile::take()});
         println!("PROFILE {result}");
         return Ok(());
     }

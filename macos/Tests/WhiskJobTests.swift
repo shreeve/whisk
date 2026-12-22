@@ -392,6 +392,7 @@ final class WhiskJobTests: XCTestCase {
         defer { ws.stop() }
         try await waitFor { ws.canPreview }
         ws.left.selectAll()
+        ws.verifyContents = true
         ws.copySelection(skippingConfirmation: true)
         try await waitFor { !ws.isWorking && ws.right.isReady }
         let result = try XCTUnwrap(ws.transferResult, ws.error ?? ws.status)
@@ -487,6 +488,7 @@ final class WhiskJobTests: XCTestCase {
             }
             let selected = try XCTUnwrap(ws.source.items.first { $0.name == name })
             ws.source.toggle(selected)
+            ws.confirmNewCopies = true
             ws.copySelection()
             let prompt = try XCTUnwrap(ws.copyPrompt)
             XCTAssertEqual(prompt.items.map(\.name), [name])

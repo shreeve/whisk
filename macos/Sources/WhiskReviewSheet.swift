@@ -75,8 +75,12 @@ struct WhiskReviewSheet: View {
     private var changeCount: String {
         summary.changes == 1 ? "1 change" : "\(summary.changes.formatted()) changes"
     }
+    private var same: String {
+        let count = summary.counts["Skip", default: 0]
+        return count > 0 ? "  ·  \(count.formatted()) already the same" : ""
+    }
     private var actions: [String] {
-        ["Conflict", "Delete", "Replace", "Metadata", "Add", "Protect", "Keep", "Skip"].filter { summary.counts[$0] != nil }
+        ["Conflict", "Delete", "Replace", "Metadata", "Add", "Protect", "Keep"].filter { summary.counts[$0] != nil }
     }
     private var title: String {
         if summary.skippedConflicts > 0 { return "Remaining changes" }
@@ -119,7 +123,7 @@ struct WhiskReviewSheet: View {
                 "\(changes) bypass the Trash. \(quietNotice)"
         }
         if summary.skippedConflicts > 0 && summary.changes == 0 { return "No changes remain after skipping conflicts." }
-        if summary.changes == 0 { return "No changes needed." }
+        if summary.changes == 0 { return "Everything matches." }
         return "Only additions will be applied."
     }
 
@@ -127,10 +131,10 @@ struct WhiskReviewSheet: View {
         VStack(spacing: 0) {
             header
             endpoints
-            if summary.rows > 0 {
+            if summary.different > 0 {
                 filters
                 rows
-                if summary.rows > WhiskReview.pageSize { pager }
+                if summary.different > WhiskReview.pageSize { pager }
             } else {
                 Spacer(minLength: 0)
             }
@@ -138,7 +142,7 @@ struct WhiskReviewSheet: View {
             SheetFooter {
                 if updating && showSpinner { ProgressView().controlSize(.small).accessibilityHidden(true) }
                 Text(updating && showSpinner ? "Updating preview…" : summary.conflicts > 0 ? "No changes can be applied yet." : summary.changes == 0 ? "" :
-                        "\(changeCount) will apply\(filtered || summary.rows > WhiskReview.pageSize ? " across all pages and filters" : "").")
+                        "\(changeCount) will apply\(filtered || summary.different > WhiskReview.pageSize ? " across all pages and filters" : "").")
                     .foregroundStyle(Ink.secondary).accessibilityIdentifier("review.scopeNotice")
                 Spacer()
                 Button(summary.changes == 0 ? "Close" : "Cancel") { workspace.dismissSheet(id: review.id) }
@@ -161,7 +165,7 @@ struct WhiskReviewSheet: View {
             }
         }
         .foregroundStyle(Ink.text).background(Ink.canvas)
-        .frame(minWidth: 740, idealWidth: 840, minHeight: summary.rows == 0 ? 340 : 610, idealHeight: 680)
+        .frame(minWidth: 740, idealWidth: 840, minHeight: summary.different == 0 ? 340 : 610, idealHeight: 680)
         .onAppear {
             searching = true
             begin()
@@ -190,7 +194,7 @@ struct WhiskReviewSheet: View {
     private func begin() {
         page = nil
         offsets = [0]
-        next = summary.rows > WhiskReview.pageSize ? WhiskReview.pageSize : nil
+        next = summary.different > WhiskReview.pageSize ? WhiskReview.pageSize : nil
         action = ""
         failure = nil
         deleting = nil
@@ -207,7 +211,7 @@ struct WhiskReviewSheet: View {
                     .accessibilityLabel("\(title) · \(plan.direction.label)")
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("review.title")
-                Text("\(summary.bytes.formattedFileSize)  ·  \(changeCount)\(summary.skipped > 0 ? "  ·  \(summary.skipped.formatted()) skipped" : "")")
+                Text("\(summary.bytes.formattedFileSize)  ·  \(changeCount)\(summary.skipped > 0 ? "  ·  \(summary.skipped.formatted()) skipped" : "")\(same)")
                     .font(.system(size: 13)).foregroundStyle(Ink.secondary)
                     .help(summary.bytes.exactFileSize)
                     .accessibilityIdentifier("review.size")
@@ -259,8 +263,8 @@ struct WhiskReviewSheet: View {
 
     private var kinds: some View {
         Picker("Show", selection: $action) {
-            Text("All \(summary.rows.formatted())").tag("")
-            ForEach(actions, id: \.self) { Text("\($0) \(summary.counts[$0, default: 0].formatted())").tag($0) }
+            Text("All \(summary.different.formatted())").tag("")
+            ForEach(actions, id: \.self) { Text("\(WhiskRow.label($0)) \(summary.counts[$0, default: 0].formatted())").tag($0) }
         }
         .labelsHidden().controlFocus().accessibilityIdentifier("review.kinds")
     }
@@ -403,7 +407,7 @@ struct WhiskReviewSheet: View {
         loading = true
         defer { if !Task.isCancelled { loading = false } }
         do {
-            if !input.search.isEmpty && input.offset == 0 && summary.rows > WhiskReview.pageSize {
+            if !input.search.isEmpty && input.offset == 0 && summary.different > WhiskReview.pageSize {
                 try await Task.sleep(for: .milliseconds(45))
             }
             let result = try await review.filteredPage(action: input.action, search: input.search, offset: input.offset)
@@ -422,7 +426,7 @@ private struct ReviewRow: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Label(row.action, systemImage: row.symbol)
+            Label(WhiskRow.label(row.action), systemImage: row.symbol)
                 .fontWeight(.semibold).foregroundStyle(row.tint)
                 .frame(width: 108, alignment: .leading)
             Text(row.path.displayPath)
@@ -446,7 +450,8 @@ extension WhiskReview {
     /// Offsets count rows of the selected action, before localized text search.
     func filteredPage(action: String, search: String, offset: Int) async throws -> (rows: [WhiskRow], next: Int?) {
         try Task.checkCancellation()
-        let total = action.isEmpty ? summary.rows : summary.counts[action, default: 0]
+        let total = action.isEmpty ? summary.different : summary.counts[action, default: 0]
+        let action = action.isEmpty ? Self.different : action
         // Only use ASCII negative evidence where the locale has ordinary
         // English casing. Swift still decides every displayed match.
         let indexed = total > Self.pageSize && search.utf8.count >= 3 &&
@@ -456,7 +461,7 @@ extension WhiskReview {
         var found = [WhiskRow]()
         while index < total {
             let batch: [WhiskRow]
-            if index == 0 && action.isEmpty {
+            if index == 0 && action == Self.different {
                 batch = firstPage
             } else if indexed {
                 let result = try await job.candidates(action: action, term: search, offset: index)

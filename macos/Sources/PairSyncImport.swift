@@ -6,7 +6,7 @@ import Foundation
 enum PairSyncImport {
     static let domain = "com.pairsync.app"
     static let marker = "importedPairSync"
-    // Leave out confirmNewCopies so Whisk asks before its first direct Copy,
+    // Leave out confirmNewCopies, because Whisk copies new items without asking,
     // and lastWhiskJob, which only remembers the most recent job to inspect.
     static let settings = ["appTheme", "browserSize", "checksum", "keepSelection", "preferThunderbolt", "showHidden",
                            "showKeyboardFocus", "showLog", "useWhisk", "verifyContents"]

@@ -73,7 +73,7 @@ struct ContentView: View {
             // Announce milestones once, never a stream of filenames.
             switch workspace.activity {
             case .idle where !workspace.locked: announce(workspace.status)
-            case .transferring, .stopping: announce(workspace.activity.rawValue)
+            case .transferring, .stopping: announce(workspace.activityTitle)
             default: break
             }
         }
@@ -149,7 +149,7 @@ struct ContentView: View {
                         .lineLimit(1).truncationMode(.middle).help(target.label.displayPath)
                         .accessibilityIdentifier("transfer.step")
                 } else {
-                    Text(workspace.activity.rawValue)
+                    Text(workspace.activityTitle)
                 }
                 Text(workspace.started, style: .timer)
                     .monospacedDigit()
