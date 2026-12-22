@@ -4,6 +4,7 @@ use super::bridge::Bridge;
 use super::{checked_host, direct, session::Session, wire};
 use crate::job::Cancellation;
 use crate::Transport;
+use std::cell::Cell;
 use std::io::{self, BufRead, Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
@@ -127,15 +128,26 @@ impl Connection {
             ),
         };
         if let Some(bridge) = bridge {
-            match Self::attempt(&host, control, helper, Some((&bridge, peer)), cancel) {
-                Err(Failure::Cable) => {} // Start again on the same login.
+            let cable = Some((&bridge, peer));
+            match Self::attempt(&host, control, None, helper, cable, cancel) {
+                Err(Failure::Cable(address)) => {
+                    // macOS lets ssh use the cable even when it stops Whisk.
+                    // SSH there is still far faster than over Wi-Fi.
+                    let via = address.zip(bridge.key.as_deref());
+                    if let (None, Some(_)) = (control, via) {
+                        match Self::attempt(&host, None, via, helper, None, cancel) {
+                            Ok(connection) => return Ok(connection),
+                            Err(_) => cancel.check()?,
+                        }
+                    }
+                }
                 Err(Failure::Session(e)) => return Err(e),
                 Ok(connection) => return Ok(connection),
             }
         }
-        match Self::attempt(&host, control, helper, None, cancel) {
+        match Self::attempt(&host, control, None, helper, None, cancel) {
             Err(Failure::Session(e)) => Err(e),
-            Err(Failure::Cable) => Err(io::Error::other("SSH connection unavailable")),
+            Err(Failure::Cable(_)) => Err(io::Error::other("SSH connection unavailable")),
             Ok(connection) => Ok(connection),
         }
     }
@@ -143,6 +155,7 @@ impl Connection {
     fn attempt(
         host: &str,
         control: Option<&Path>,
+        via: Option<(Ipv4Addr, &str)>,
         helper: &Path,
         cable: Option<(&Bridge, Option<Ipv4Addr>)>,
         cancel: &Cancellation,
@@ -158,7 +171,7 @@ impl Connection {
         } else {
             None
         };
-        let mut ssh = Session::open(host, control)?;
+        let mut ssh = Session::open(host, control, via)?;
         ssh.cancellable(cancel)?;
         start(&mut ssh, helper)?;
         let address = wire::get_path(&mut ssh)?;
@@ -177,10 +190,15 @@ impl Connection {
             Some((bridge, peer)) => {
                 ssh.write_all(&[CABLE])?;
                 ssh.write_all(&bridge.ip.octets())?;
-                let allowed = |ip| peer.map_or(true, |p| p == ip) && bridge.reaches(ip);
+                let offered = Cell::new(None);
+                let allowed = |ip| {
+                    let allowed = peer.map_or(true, |p| p == ip) && bridge.reaches(ip);
+                    offered.set(allowed.then_some(ip));
+                    allowed
+                };
                 let pipe = direct::client(&mut ssh, Some(bridge), allowed, cancel);
                 cancel.check()?;
-                pipe.map_err(|_| Failure::Cable)?
+                pipe.map_err(|_| Failure::Cable(offered.get()))?
             }
         };
         wire::expect(&mut ssh, b"RDY!")?;
@@ -277,7 +295,8 @@ impl Connection {
 /// Why an attempt ended. A cable that cannot be used is no reason to give up.
 /// macOS reports a missing Local Network permission as an unreachable host.
 enum Failure {
-    Cable,
+    /// With the address of the other end, if it was found.
+    Cable(Option<Ipv4Addr>),
     Session(io::Error),
 }
 

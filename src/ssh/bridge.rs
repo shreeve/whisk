@@ -2,7 +2,7 @@
 //! number alone. Both peers independently validate and bind their own end.
 use socket2::{Domain, Socket, Type};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -13,6 +13,8 @@ pub struct Bridge {
     device: String,
     index: NonZeroU32,
     mask: u32,
+    /// The name that holds the other computer's host key, for a new login.
+    pub key: Option<String>,
 }
 
 #[cfg(target_os = "macos")]
@@ -45,23 +47,26 @@ fn query(tool: &str, args: &[&str]) -> Option<String> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn permits(config: &str) -> bool {
-    let mut port = false;
+/// The name that holds the host key, if nothing in the settings chooses a route.
+fn permits(config: &str) -> Option<String> {
+    let (mut port, mut name, mut alias) = (false, None, None);
     for line in config.lines() {
         let Some((key, value)) = line.split_once(' ') else {
             continue;
         };
         match key {
             "port" => port = value == "22",
-            "addressfamily" if !matches!(value, "any" | "inet") => return false,
-            "canonicalizehostname" if value != "false" => return false,
+            "hostname" => name = Some(value),
+            "hostkeyalias" => alias = Some(value),
+            "addressfamily" if !matches!(value, "any" | "inet") => return None,
+            "canonicalizehostname" if value != "false" => return None,
             "proxyjump" | "proxycommand" | "bindaddress" | "bindinterface" | "remotecommand" => {
-                return false
+                return None
             }
             _ => {}
         }
     }
-    port
+    alias.or(name).filter(|_| port).map(str::to_owned)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -76,13 +81,10 @@ fn device(ports: &str) -> Option<&str> {
 impl Bridge {
     #[cfg(target_os = "macos")]
     pub fn discover(host: Option<&str>) -> Option<Self> {
+        let (mut key, mut typed) = (None, None);
         if let Some(host) = host {
-            let target = host.rsplit('@').next()?;
-            if target.parse::<std::net::IpAddr>().is_ok()
-                || !permits(&query("ssh", &["-G", "--", host])?)
-            {
-                return None;
-            }
+            key = Some(permits(&query("ssh", &["-G", "--", host])?)?);
+            typed = host.rsplit('@').next()?.parse::<IpAddr>().ok();
         }
         let ports = query("/usr/sbin/networksetup", &["-listallhardwareports"])?;
         let dev = device(&ports)?;
@@ -108,12 +110,19 @@ impl Bridge {
             return None;
         }
         let mask = u32::from_str_radix(inet.next()?.strip_prefix("0x")?, 16).ok()?;
-        Some(Self {
+        let bridge = Self {
             device: dev.into(),
             ip,
             index,
             mask,
-        })
+            key,
+        };
+        // A typed address chooses its own route, unless that is the cable.
+        match typed {
+            None => Some(bridge),
+            Some(IpAddr::V4(peer)) if bridge.reaches(peer) => Some(bridge),
+            Some(_) => None,
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -188,6 +197,7 @@ mod tests {
         let bridge = Bridge {
             ip: "169.254.1.2".parse().unwrap(),
             mask: 0xffff0000,
+            key: None,
             index: NonZeroU32::new(1).unwrap(),
             #[cfg(target_os = "macos")]
             device: "bridge3".into(),
@@ -205,9 +215,12 @@ mod tests {
     }
     #[test]
     fn respect_explicit_ssh_routing() {
-        assert!(permits(
-            "port 22\naddressfamily any\ncanonicalizehostname false"
-        ));
+        let plain = "port 22\nhostname studio.local\naddressfamily any\ncanonicalizehostname false";
+        assert_eq!(permits(plain).as_deref(), Some("studio.local"));
+        assert_eq!(
+            permits(&format!("{plain}\nhostkeyalias studio")).as_deref(),
+            Some("studio")
+        );
         for key in [
             "proxyjump gateway",
             "bindinterface en0",
@@ -216,7 +229,7 @@ mod tests {
             "addressfamily inet6",
             "proxycommand custom",
         ] {
-            assert!(!permits(&format!("port 22\n{key}")));
+            assert_eq!(permits(&format!("hostname a\nport 22\n{key}")), None);
         }
     }
 }

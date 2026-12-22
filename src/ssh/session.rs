@@ -2,6 +2,7 @@
 use super::PROTOCOL;
 use crate::job::Cancellation;
 use std::io::{self, IsTerminal, Read, Write};
+use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -36,7 +37,12 @@ pub(super) struct Session {
 
 impl Session {
     /// Log in, or join the caller's own login, and start the bootstrap script.
-    pub(super) fn open(host: &str, control: Option<&Path>) -> io::Result<Self> {
+    /// `via` is another address of the same computer, and the name of its key.
+    pub(super) fn open(
+        host: &str,
+        control: Option<&Path>,
+        via: Option<(Ipv4Addr, &str)>,
+    ) -> io::Result<Self> {
         let mut cmd = command();
         if let Some(path) = control {
             if !path.is_absolute() || path.as_os_str().as_bytes().contains(&b'%') {
@@ -48,6 +54,12 @@ impl Session {
                 "-oStrictHostKeyChecking=yes",
                 "-oProxyCommand=/usr/bin/false",
             ]);
+        } else if let Some((address, key)) = via {
+            // Without a word if it fails. The usual way is next.
+            cmd.args(["-q", "-oBatchMode=yes", "-oControlPath=none"])
+                .arg("-oStrictHostKeyChecking=yes")
+                .arg(format!("-oHostName={address}"))
+                .arg(format!("-oHostKeyAlias={key}"));
         } else if !io::stdin().is_terminal() {
             // Nobody is there to answer a question.
             cmd.arg("-oBatchMode=yes");
