@@ -108,9 +108,18 @@ struct ContentView: View {
             .alert("Whisk", isPresented: Binding(get: { workspace.error != nil }, set: { _ in workspace.error = nil })) {
                 Button("OK") {}
             } message: {
-                // The title already says Whisk. The log keeps the system error code.
-                Text((workspace.error ?? "").replacing(#/^Whisk: | \(os error \d+\)/#, with: ""))
+                Text(Self.explain(workspace.error ?? ""))
             }
+    }
+
+    /// The title already says Whisk, and the log keeps the exact text. Engine
+    /// messages written for diagnosis start in lower case, so introduce them.
+    static func explain(_ error: String) -> String {
+        let text = error.replacing(#/^Whisk: | \(os error \d+\)/#, with: "")
+        guard let detail = text.split(separator: "The other computer reported: ").last, detail.first?.isLowercase == true else {
+            return text
+        }
+        return "Something unexpected stopped Whisk. The log has the details.\n\n(\(text))"
     }
 
     // A review keeps its presentation while it compares again with other options.

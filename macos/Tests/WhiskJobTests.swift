@@ -120,6 +120,17 @@ final class WhiskJobTests: XCTestCase {
         XCTAssertEqual(ws.status, "Whisk job completed")
         ws.dismissSheet(id: try XCTUnwrap(ws.sheet).id)
 
+        // The top of the drive holds the recovery folder and can still receive.
+        try write(ws.left.path + "/top", "top of the drive")
+        let host = try XCTUnwrap(ws.right.remote)
+        let push = try SyncPlan(from: ws.left.endpoint, to: .init(host: host, dir: mount), mode: .update, scope: .selection(["top"]))
+        let review = try await push.preview()
+        _ = try await review.approve()
+        let receipt = try await review.job.execute(review.request, recovery: review.job.prepareUploadStorage())
+        XCTAssertTrue(receipt.complete)
+        XCTAssertEqual(try String(contentsOfFile: mount + "/top", encoding: .utf8), "top of the drive")
+        try FileManager.default.removeItem(atPath: ws.left.path + "/top")
+
         // Only fill the script's disposable 256 MB image. The receiver must
         // be able to stop mid-stream without taking down the native caller.
         let fm = FileManager.default
@@ -320,6 +331,47 @@ final class WhiskJobTests: XCTestCase {
             let file = URL(fileURLWithPath: ws.destination.path + "/" + name)
             XCTAssertEqual(try Data(contentsOf: file), payload)
         }
+    }
+
+    /// Whisk keeps its recovery folder in the receiver's home folder, which is
+    /// also a natural place to send things. Neither may block the other.
+    func testHomeFoldersCanSendAndReceive() async throws {
+        let (ws, _, base) = try await fixture()
+        defer { ws.stop() }
+        let home = whiskRoot(try XCTUnwrap(ws.right.remote?.master).home)
+        let names = ["home-\(UUID())", "home-extra-\(UUID())"]
+        defer { for name in names { try? FileManager.default.removeItem(atPath: home + "/" + name) } }
+        try createFolder(ws.left.path + "/" + names[0])
+        try write(ws.left.path + "/\(names[0])/file", "from here")
+        ws.right.open(home)
+        ws.left.refresh()
+        try await waitFor { ws.canPreview && ws.right.path == home }
+        ws.left.selectAll()
+        // Sync one selected folder into the other computer's home folder.
+        ws.preview()
+        try await waitFor { !ws.isWorking }
+        ws.apply(try XCTUnwrap(ws.review, ws.error ?? ws.status))
+        try await waitFor { !ws.isWorking && ws.right.isReady }
+        XCTAssertTrue(try XCTUnwrap(ws.transferResult, ws.error ?? ws.status).verified, ws.error ?? ws.status)
+        XCTAssertEqual(try String(contentsOfFile: home + "/\(names[0])/file", encoding: .utf8), "from here")
+
+        // Sync the whole home folder. The recovery folder is not part of it.
+        try write(ws.left.path + "/" + names[1], "extra")
+        let host = try XCTUnwrap(ws.right.remote)
+        let push = try SyncPlan(from: ws.left.endpoint, to: .init(host: host, dir: home), mode: .mirror, scope: .folder)
+        let preview = try await push.preview()
+        let rows = try await preview.job.page(offset: 0, limit: preview.summary.rows)
+        XCTAssertTrue(rows.contains { $0.path == names[1] })
+        XCTAssertFalse(rows.contains { $0.path.hasPrefix(".pairsync-recovery") }, "\(rows.map(\.path))")
+
+        // And back, with this Mac's own recovery folder inside the receiving folder.
+        let here = base + "/account"
+        try createFolder(here + "/Library/Recovery")
+        XCTAssertEqual(chmod(here + "/Library/Recovery", 0o700), 0)
+        let pull = try SyncPlan(from: .init(host: host, dir: home), to: .init(dir: here), mode: .update, scope: .selection([names[0]]))
+        let receipt = try await apply(pull.preview(), recovery: whiskRoot(here + "/Library/Recovery"))
+        XCTAssertTrue(receipt.complete)
+        XCTAssertEqual(try String(contentsOfFile: here + "/\(names[0])/file", encoding: .utf8), "from here")
     }
 
     func testSuccessOnReusedAliasPreservesOtherJob() async throws {

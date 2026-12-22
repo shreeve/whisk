@@ -30,6 +30,35 @@ final class PeerTests: XCTestCase {
         try assertSparseCopy(root + "/in/test.db", bytes: bytes)
     }
 
+    /// A real home folder holds Whisk's recovery folder. Send a new folder to
+    /// it, sync again, and bring the folder back.
+    func testRealHomeFolder() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let name = env["PAIRSYNC_TEST_PEER"] else { throw XCTSkip("Set PAIRSYNC_TEST_PEER for a second Mac.") }
+        var host = try XCTUnwrap(RemoteHost(name, ssh: SSH(helper: try XCTUnwrap(env["PAIRSYNC_TEST_WHISK"]))))
+        _ = try await host.connect()
+        let home = try XCTUnwrap(host.master).home
+        let folder = "whisk-test-\(UUID())"
+        let options = host.ssh.options + [name]
+        addTeardownBlock { _ = try await Command("/usr/bin/ssh", options + ["rm -rf ./\(folder)"]).run().output() }
+        let root = try temporaryDirectory()
+        try createFolder(root + "/out/" + folder)
+        try createFolder(root + "/in")
+        try write(root + "/out/\(folder)/file", "first")
+        let peer = SyncEndpoint(host: host, dir: home)
+        let push = try SyncPlan(from: .init(dir: root + "/out"), to: peer, mode: .update, scope: .selection([folder]))
+        for text in ["first", "second version"] {
+            try write(root + "/out/\(folder)/file", text)
+            let review = try await push.preview(thunderbolt: direct)
+            _ = try await review.approve()
+            let receipt = try await review.job.execute(review.request, recovery: review.job.prepareUploadStorage())
+            XCTAssertTrue(receipt.complete)
+        }
+        let pull = try SyncPlan(from: peer, to: .init(dir: root + "/in"), mode: .update, scope: .selection([folder]))
+        try await apply(pull.preview(thunderbolt: direct))
+        XCTAssertEqual(try String(contentsOfFile: root + "/in/\(folder)/file", encoding: .utf8), "second version")
+    }
+
     func testRoundTrip() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let name = env["PAIRSYNC_TEST_HOST"] ?? env["PAIRSYNC_TEST_PEER"] else {

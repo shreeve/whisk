@@ -64,7 +64,7 @@ pub fn fail(w: &mut impl Write, err: &io::Error) -> io::Result<()> {
 pub fn failure(r: &mut impl Read) -> io::Result<io::Error> {
     let detail = get_path(r)?;
     Ok(io::Error::other(format!(
-        "remote receiver: {}",
+        "The other computer reported: {}",
         detail.display()
     )))
 }

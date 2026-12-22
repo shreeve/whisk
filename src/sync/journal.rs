@@ -3,7 +3,7 @@
 mod evidence;
 use super::scan::{self, Kind, Root, Stamp};
 use super::tree::{self, Tree};
-use super::{mutation, store::Store, Action, CopyTotals, Record};
+use super::{mutation, store::Store, Action, CopyTotals, Record, Scope};
 use crate::job::Cancellation;
 use crate::Skipped;
 pub use evidence::RecoveryEntries;
@@ -221,7 +221,7 @@ fn check_container(root: &Root, dir: &File, name: &str) -> io::Result<()> {
 pub(super) fn peer_storage(
     path: &Path,
     destination: &Root,
-    create: Option<&super::remote::Source>,
+    create: Option<(&super::remote::Source, &Scope)>,
 ) -> io::Result<PathBuf> {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return Err(invalid());
@@ -248,7 +248,7 @@ pub(super) fn peer_storage(
             current = ancestor;
             mount = next.to_owned();
         }
-        if mount == Path::new("/") || current.initial.ino == destination.initial.ino {
+        if mount == Path::new("/") {
             return Err(io::Error::other(
                 "choose a folder inside the destination volume",
             ));
@@ -257,9 +257,7 @@ pub(super) fn peer_storage(
         let uid = unsafe { libc::geteuid() };
         (mount, current, format!(".pairsync-recovery-{uid}"))
     };
-    parent.require_outside(destination)?;
-    if let Some(source) = create {
-        source.require_outside(&parent)?;
+    if create.is_some() {
         destination.check_identity()?;
         parent.check_identity()?;
         match fs::mkdirat(&parent.fd, name.as_str(), Mode::from_raw_mode(0o700)) {
@@ -275,9 +273,12 @@ pub(super) fn peer_storage(
     {
         return Err(invalid());
     }
-    root.check_pair(destination)?;
-    if let Some(source) = create {
-        source.check_pair(&root)?;
+    match create {
+        Some((source, scope)) => {
+            destination.check_storage(&root, scope)?;
+            source.check_storage(&root, scope)?;
+        }
+        None => destination.require_outside(&root)?,
     }
     Ok(storage)
 }
@@ -300,10 +301,11 @@ impl Drop for RecoveryLock {
     }
 }
 
+/// Writers also use `check_storage` with their scope.
 pub(super) fn lock(path: &Path, destination: &Root) -> io::Result<RecoveryLock> {
     let root = Root::open(path)?;
     private(&root.fd, true)?;
-    root.check_pair(destination)?;
+    destination.require_outside(&root)?;
     if root.initial.dev != destination.initial.dev {
         return Err(io::Error::other(
             "recovery storage must be on the destination volume",

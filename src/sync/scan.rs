@@ -1,5 +1,6 @@
 //! Read one directory at a time. All lookups below a pinned root use a
 //! single literal component, and an incomplete listing is never returned.
+use super::Scope;
 use crate::job::Cancellation;
 use rustix::fs::{self, Mode, OFlags};
 use std::ffi::{OsStr, OsString};
@@ -190,6 +191,18 @@ fn check_reserved(name: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
+/// Whisk's own folder at the top of a home folder or drive. It is never part
+/// of a sync, so a sync of the folder around it can leave it in place.
+fn is_storage(name: &OsStr) -> bool {
+    let name = name.as_bytes().to_ascii_lowercase();
+    name.strip_prefix(b".pairsync-recovery")
+        .is_some_and(|rest| match rest {
+            [] => true,
+            [b'-', uid @ ..] => !uid.is_empty() && uid.iter().all(u8::is_ascii_digit),
+            _ => false,
+        })
+}
+
 pub(super) fn check_name(name: &OsStr) -> io::Result<()> {
     if name.as_bytes().contains(&0) || Path::new(name).file_name() != Some(name) {
         return Err(io::Error::other("expected a single sync path component"));
@@ -372,6 +385,66 @@ impl Root {
     }
 
     pub(super) fn check_pair(&self, other: &Self) -> io::Result<()> {
+        self.check_mount(other)?;
+        self.require_outside(other)?;
+        other.require_outside(self)
+    }
+
+    /// Whisk's storage can be inside this folder, such as in a home folder,
+    /// if nothing in the sync can reach it. The reverse is never allowed.
+    pub(super) fn check_storage(&self, storage: &Self, scope: &Scope) -> io::Result<()> {
+        self.check_mount(storage)?;
+        self.require_outside(storage)?;
+        let Some((top, direct)) = storage.top_below(self)? else {
+            return Ok(());
+        };
+        let ignored = storage.path.file_name().is_some_and(is_storage);
+        let reached = match scope {
+            Scope::All => !ignored,
+            // Listings omit the folder, but a selection can name it.
+            Scope::Selected(_) if ignored && !direct => false,
+            Scope::Selected(names) => {
+                let mut found = false;
+                for name in names {
+                    match lookup_metadata(&self.fd, name) {
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        item => found |= item.map(|i| (i.dev, i.ino))? == top,
+                    }
+                }
+                found
+            }
+        };
+        if reached {
+            return Err(io::Error::other(
+                "This sync would include Whisk’s recovery folder. Choose a narrower selection.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The child of `root` that leads here, and whether that is this folder.
+    fn top_below(&self, root: &Self) -> io::Result<Option<((u64, u64), bool)>> {
+        let mut dir = self.fd.try_clone()?;
+        let start = (self.initial.dev, self.initial.ino);
+        let mut id = start;
+        loop {
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+            dir = fs::openat(&dir, "..", flags, Mode::empty())?.into();
+            let parent = fs::fstat(&dir)?;
+            let next = (device(&parent), parent.st_ino);
+            if next == id {
+                return Ok(None);
+            }
+            if next == (root.initial.dev, root.initial.ino) {
+                return Ok(Some((id, id == start)));
+            }
+            id = next;
+        }
+    }
+
+    fn check_mount(&self, other: &Self) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        let _ = other;
         // A bind mount can hide the original parent from "..". Same-device
         // roots on different mounts cannot prove disjoint ancestry this way.
         #[cfg(target_os = "linux")]
@@ -390,8 +463,7 @@ impl Root {
                 ));
             }
         }
-        self.require_outside(other)?;
-        other.require_outside(self)
+        Ok(())
     }
 
     pub(super) fn require_outside(&self, peer: &Self) -> io::Result<()> {
@@ -399,7 +471,9 @@ impl Root {
         let mut id = (self.initial.dev, self.initial.ino);
         loop {
             if id == (peer.initial.dev, peer.initial.ino) {
-                return Err(io::Error::other("overlapping sync roots"));
+                return Err(io::Error::other(
+                    "One folder is inside the other. Choose two separate folders.",
+                ));
             }
             let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
             dir = fs::openat(&dir, "..", flags, Mode::empty())?.into();
@@ -633,6 +707,9 @@ impl Root {
         let moving = evidence != Evidence::Exact;
         let mut add = |name: &OsStr, packed: Option<Stamp>| -> io::Result<()> {
             cancel.check()?;
+            if is_storage(name) {
+                return Ok(());
+            }
             check_name(name)?;
             let item = match packed {
                 Some(item) => item,
@@ -956,6 +1033,47 @@ mod tests {
         fs::write(base.join(name), b"longer")?;
         assert!(check_regular(&root.fd, name, &file, &stamp).is_err());
         assert!(open_regular(&root.fd, name, &stamp).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn storage_can_be_inside_a_folder_only_if_the_sync_cannot_reach_it() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let home = base.join("home");
+        for dir in ["Desktop", "Library/Recovery", ".pairsync-recovery/x"] {
+            fs::create_dir_all(home.join(dir))?;
+        }
+        let root = |path: &str| Root::open(&base.join(path));
+        let only = |names: &[&str]| Scope::Selected(names.iter().map(OsString::from).collect());
+        let (top, home) = (root("home")?, home.as_path());
+        let own = root("home/.pairsync-recovery")?;
+        for scope in [Scope::All, only(&["Desktop", "missing"])] {
+            top.check_storage(&own, &scope)?;
+            root("")?.check_storage(&own, &scope)?;
+        }
+        root("")?.check_storage(&own, &only(&["home"]))?;
+        assert!(top
+            .check_storage(&own, &only(&[".pairsync-recovery"]))
+            .is_err());
+        let other = root("home/Library/Recovery")?;
+        top.check_storage(&other, &only(&["Desktop", "missing"]))?;
+        assert!(top.check_storage(&other, &only(&["Library"])).is_err());
+        assert!(top.check_storage(&other, &Scope::All).is_err());
+        for inside in [&own.path, &own.path.join("x")] {
+            assert!(Root::open(inside)?
+                .check_storage(&own, &Scope::All)
+                .is_err());
+        }
+
+        // No listing ever includes the folder. Similar names are user data.
+        fs::create_dir(home.join(".pairsync-recovery-501"))?;
+        fs::create_dir(home.join(".pairsync-recovery-old"))?;
+        let top = Root::open(home)?;
+        let list = top.list(Path::new(""), &top.initial, &Cancellation::default())?;
+        let mut names: Vec<_> = list.entries.iter().map(|e| e.0.to_owned()).collect();
+        names.sort();
+        assert_eq!(names, [".pairsync-recovery-old", "Desktop", "Library"]);
         Ok(())
     }
 

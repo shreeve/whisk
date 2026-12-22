@@ -20,7 +20,7 @@ The app was PairSync until Whisk 0.4.0. Its commits are part of this repositoryâ
 
 ## Follow a transfer
 
-For one selected Copy item, the workspace requests `copyTree` from engine-13. Whisk chooses streaming only after an exact parent join proves a new writable folder. Save the recovery locator before `execute` as for any approved job. A streaming summary describes only the root. Show processed bytes and a growing count without a percentage during `Streaming`. A full preview keeps the ordinary review. Test this path with `ProgressTests`, `WhiskJobTests`, and the local, separate-volume, SSH, and Thunderbolt directory round trips.
+For one selected Copy item, the workspace requests `copyTree` from engine-14. Whisk chooses streaming only after an exact parent join proves a new writable folder. Save the recovery locator before `execute` as for any approved job. A streaming summary describes only the root. Show processed bytes and a growing count without a percentage during `Streaming`. A full preview keeps the ordinary review. Test this path with `ProgressTests`, `WhiskJobTests`, and the local, separate-volume, SSH, and Thunderbolt directory round trips.
 
 Sample progress immediately. During streaming execution, check for the first bytes at 25 ms intervals for up to five intervals. After the first bytes or the fifth interval, sample every 125 ms. A short transfer can finish discovery between ordinary samples. `testStreamingFolderProgressThroughDestinationRefresh` requires a live byte count before completion and independently checks all 2,048 files.
 

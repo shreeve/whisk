@@ -15,13 +15,14 @@ Dates use Mountain Time.
 - Show progress and results in one bar that keeps its height, so the file lists no longer move. SSH jobs fill one progress bar from start to finish.
 - Open the preview of a whole folder without asking first. Option-click still asks. If items are checked only in the receiving folder, ask which was meant.
 - Move a backup of a protected folder, such as Documents, to the Trash. Leave the original in your home folder alone. **Delete Extras** can remove such a backup too.
+- Sync to and from a home folder over SSH, or the top of a drive. Whisk’s own recovery folder there no longer blocks the job, and is never copied or deleted.
 - Name what is being checked, and any folder that holds up a comparison for two seconds.
 - Say **Everything matches** when there is nothing to do, without opening a preview. Previews list only the differences, with a count of items already the same.
 - Describe results in plain words, such as items added, replaced, or given new dates. **Show in Finder** opens the destination.
 - Fill the progress bar while rechecking reviewed items, and replace the moving bar when a total is known.
 - Drop Finder items on the source pane to select them, or a folder on the destination pane to open it.
 - Include the `whisk` command, the app, and the private helper in one signed bundle. New icon.
-- Start copying a single new writable folder as Whisk discovers files. Show the processed bytes and growing item count, then reveal the folder in one step after checks. Requires the matching engine-13 helper.
+- Start copying a single new writable folder as Whisk discovers files. Show the processed bytes and growing item count, then reveal the folder in one step after checks. Requires the matching engine-14 helper.
 - Check for the first copied bytes more frequently so short folder copies can show progress before final checks.
 - Speed up Update and Mirror previews on local APFS and remote folders by checking the first and last blocks of several large files concurrently. Each file that passes these checks still gets a full comparison.
 - Distinguish Copy from Sync in the result and log. Show the number of copied items on success and retain uncertainty counts for interrupted jobs.
@@ -56,7 +57,7 @@ Dates use Mountain Time.
 - Recheck the source endpoint after validating a sealed folder so a moved source parent stops publication.
 - Check and remove independent private files with up to four workers when stopping a large streaming Copy. Recheck the recovery path and private containers for every removal. Preserve the preparation if a container moves or a staged file changes.
 - Receive the complete directory or symlink metadata reply before creating the private name, so a disconnect during that reply leaves no unrecorded slot.
-- Whisk 0.4.0 provides [reviewed Copy, Update, and Mirror](docs/engine.md) through Rust and a C interface for PairSync. One destination writer handles local storage, authenticated SSH, and verified Thunderbolt TLS. Standalone addition-only copy uses `WHISK-8`. The private `pairsync/0.4.0/engine-13` peer requires matching request, summary, streaming, progress, and recovery frames. Match the static library and helper at build time.
+- Whisk 0.4.0 provides [reviewed Copy, Update, and Mirror](docs/engine.md) through Rust and a C interface for PairSync. One destination writer handles local storage, authenticated SSH, and verified Thunderbolt TLS. Standalone addition-only copy uses `WHISK-8`. The private `pairsync/0.4.0/engine-14` peer requires matching request, summary, streaming, progress, and recovery frames. Match the static library and helper at build time.
 - Check private hard-link names created ahead of their review batch during cancellation. Preserve uncertain objects. Interrupt stalled SSH and Thunderbolt transfers on cancellation.
 - Publish up to 128 independent new writable folders in review order. Account for a stop between renames, including a source folder that disappears after its sibling arrives.
 - Keep whole-folder publication when Update or Mirror also selects unchanged regular files.

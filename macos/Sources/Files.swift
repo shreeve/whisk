@@ -240,8 +240,8 @@ struct RecoveryStore: Sendable {
             mount = next
             id = ancestor
         }
-        guard mount != "/", id != target.id else {
-            throw UserError("Choose a folder inside the destination volume so Whisk can stage files outside it.")
+        guard mount != "/" else {
+            throw UserError("Choose a folder inside the destination volume.")
         }
         return RecoveryStore(mount: mount, id: id)
     }
@@ -296,12 +296,15 @@ struct RecoveryStore: Sendable {
         let storage = try Directory(nearest.path)
         for endpoint in [plan.source, plan.destination] where endpoint.isLocal {
             let folder = try Directory(endpoint.dir)
-            let overlap = UserError("This sync would include Whisk's recovery folder. Choose a narrower selection.")
+            let overlap = UserError("This sync would include Whisk’s recovery folder. Choose a narrower selection.")
             if nearest == root && folder.ancestors.contains(storage.id) { throw overlap }
             guard storage.ancestors.contains(folder.id) else { continue }
             let names: Set<String>
             switch plan.scope {
-            case .folder: throw overlap
+            // The engine never lists the folder at the top of an attached volume.
+            case .folder:
+                if volume != nil { continue }
+                throw overlap
             case .selection(let selected): names = Set(selected)
             }
             for name in names {

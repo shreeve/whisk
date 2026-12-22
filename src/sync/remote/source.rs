@@ -903,6 +903,17 @@ impl Source {
         }
     }
 
+    pub(in crate::sync) fn check_storage(&self, storage: &Root, scope: &Scope) -> io::Result<()> {
+        match self {
+            Self::Local(root)
+            | Self::Peer {
+                loopback: Some(root),
+                ..
+            } => root.check_storage(storage, scope),
+            Self::Peer { .. } => Ok(()),
+        }
+    }
+
     pub(in crate::sync) fn require_outside(&self, other: &Root) -> io::Result<()> {
         match self {
             Self::Local(root)

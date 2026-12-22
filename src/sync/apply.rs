@@ -743,7 +743,7 @@ impl ApprovedCopy {
         journal::peer_storage(
             &self.review.request.destination,
             &self.review.destination,
-            Some(&self.review.source),
+            Some((&self.review.source, &self.review.request.scope)),
         )
     }
 
@@ -809,7 +809,8 @@ impl ApprovedCopy {
             destination.check_identity()?;
             source.check_pair(destination)?;
             let private = journal::lock(recovery, destination)?;
-            source.check_pair(&private)?;
+            destination.check_storage(&private, &current.scope)?;
+            source.check_storage(&private, &current.scope)?;
             Ok(private)
         })()
         .map_err(super::unpublished)?;
