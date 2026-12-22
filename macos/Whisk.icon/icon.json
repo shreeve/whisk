@@ -1,17 +1,17 @@
 {
-  "fill": { "solid": "srgb:1,1,1,1" },
+  "fill": { "solid": "srgb:0.08,0.39,0.96,1" },
   "groups": [
     {
       "layers": [
         {
-          "name": "Slipstream",
-          "image-name": "whisk.png",
+          "name": "W",
+          "image-name": "W.png",
           "glass": false,
-          "position": { "scale": 0.68, "translation-in-points": [0, -6] }
+          "position": { "scale": 0.5, "translation-in-points": [0, 0] }
         },
         {
-          "name": "White keycap",
-          "image-name": "Keycap.svg",
+          "name": "Blue tile",
+          "image-name": "Tile.svg",
           "glass": false
         }
       ],

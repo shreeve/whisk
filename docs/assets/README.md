@@ -1,8 +1,8 @@
 # Whisk artwork
 
-**Slipstream** is the Whisk identity. Use the transparent [blue W](whisk.png) for the project logo and [the 1280 × 640 card](social-preview.png) for social previews.
+The Whisk icon folds two arrows into a W, in the white and aqua of the PairSync arrows it replaces. Edit [the full artwork](icon.svg). The app icon in [macos/Whisk.icon](../../macos/Whisk.icon/) holds the same tile and W as separate layers, and macOS applies the corner shape.
 
-![Whisk — Fast file transfers.](social-preview.png)
+The website keeps the earlier [winged W](whisk.png) and [social card](social-preview.png) until the first release with the new icon.
 
 ## Design archive
 
@@ -10,6 +10,6 @@
 
 | Concept | Transparent logo | 1280 × 640 card |
 | --- | --- | --- |
-| Slipstream | [Logo](whisk.png) | [Card](social-preview.png) |
+| Slipstream | [Logo](ideas/Slipstream-logo.png) | [Card](ideas/Slipstream-1280x640.png) |
 | Relay | [Logo](ideas/Relay-logo.png) | [Card](ideas/Relay-1280x640.png) |
 | Folio | [Logo](ideas/Folio-logo.png) | [Card](ideas/Folio-1280x640.png) |
