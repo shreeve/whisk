@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
-pub(super) const PROTOCOL: &str = concat!("pairsync/", env!("CARGO_PKG_VERSION"), "/engine-14");
+pub(super) const PROTOCOL: &str = concat!("pairsync/", env!("CARGO_PKG_VERSION"), "/engine-15");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Route {
@@ -22,6 +22,9 @@ enum Control {
     #[cfg(test)]
     Fixture(Box<dyn Read + Send>),
 }
+
+pub(crate) type Input<'a> = Box<dyn Read + Send + 'a>;
+pub(crate) type Output<'a> = Box<dyn Write + Send + 'a>;
 
 pub(crate) struct Connection {
     control: Control,
@@ -203,6 +206,48 @@ impl Connection {
             Some(pipe) => pipe.read_exact(bytes),
             None => self.read_exact(bytes),
         }
+    }
+
+    /// Both directions at once. Requests stay on SSH, and replies take the
+    /// data path. Neither side may send anything after the last exchange that
+    /// uses these halves until the other has seen it end.
+    fn split(&mut self) -> io::Result<(Input<'_>, Output<'_>, Option<&mut direct::Pipe>)> {
+        let (input, output): (Input<'_>, Output<'_>) = match &mut self.control {
+            Control::Client(ssh) => {
+                let early = ssh.buffer().to_vec();
+                io::BufRead::consume(ssh, early.len());
+                let (input, output) = ssh.get_mut().split();
+                (
+                    Box::new(io::Cursor::new(early).chain(input)),
+                    Box::new(output),
+                )
+            }
+            Control::Server(_, out) => {
+                out.flush()?;
+                // Standard output scans for lines. Write past it.
+                let raw = rustix::io::dup(&*out)?;
+                (Box::new(io::stdin()), Box::new(std::fs::File::from(raw)))
+            }
+            #[cfg(test)]
+            Control::Fixture(input) => (Box::new(input), Box::new(io::sink())),
+        };
+        Ok((input, output, self.data.as_mut()))
+    }
+
+    /// Requests to read, and where to write the replies.
+    pub(crate) fn serving(&mut self) -> io::Result<(Input<'_>, Output<'_>)> {
+        let (requests, control, data) = self.split()?;
+        Ok((requests, data.map_or(control, |pipe| Box::new(pipe) as _)))
+    }
+
+    /// Where to write requests, and the replies to read.
+    pub(crate) fn asking(&mut self) -> io::Result<(Output<'_>, Input<'_>)> {
+        let (control, requests, data) = self.split()?;
+        Ok((requests, data.map_or(control, |pipe| Box::new(pipe) as _)))
+    }
+
+    pub(crate) fn data_socket(&self) -> Option<std::sync::Arc<std::net::TcpStream>> {
+        self.data.as_ref().map(direct::Pipe::socket)
     }
 
     // Terminal read only. The SSH reader may already have the next request

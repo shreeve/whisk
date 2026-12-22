@@ -194,21 +194,43 @@ fn pipe_io<T: AsRawFd>(
     }
 }
 
+/// One direction of a session, for a thread of its own.
+pub(super) struct Half<'a, T>(&'a mut T, Option<&'a Cancellation>);
+
+impl Read for Half<'_, ChildStdout> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        pipe_io(self.0, self.1, libc::POLLIN, |rx| rx.read(buf))
+    }
+}
+
+impl Write for Half<'_, ChildStdin> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        pipe_io(self.0, self.1, libc::POLLOUT, |tx| tx.write(buf))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Session {
+    pub(super) fn split(&mut self) -> (Half<'_, ChildStdout>, Half<'_, ChildStdin>) {
+        let cancel = self.cancel.as_ref();
+        (
+            Half(&mut self.rx, cancel),
+            Half(self.tx.as_mut().unwrap(), cancel),
+        )
+    }
+}
+
 impl Read for Session {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        pipe_io(&mut self.rx, self.cancel.as_ref(), libc::POLLIN, |rx| {
-            rx.read(buf)
-        })
+        // The write side may already be closed.
+        Half(&mut self.rx, self.cancel.as_ref()).read(buf)
     }
 }
 impl Write for Session {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        pipe_io(
-            self.tx.as_mut().unwrap(),
-            self.cancel.as_ref(),
-            libc::POLLOUT,
-            |tx| tx.write(buf),
-        )
+        self.split().1.write(buf)
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())

@@ -654,6 +654,16 @@ impl Review {
         self.authorize(None)
     }
 
+    /// A new copy in one pass leaves names that are taken alone, and lists them.
+    pub(super) fn approve_new(self, current: &Request) -> io::Result<ApprovedCopy> {
+        self.current(current)?;
+        require(
+            current.mode == Mode::Copy && !current.verify_content && !current.stream_copy,
+            "requires a one-pass Copy review",
+        )?;
+        self.authorize(None)
+    }
+
     /// Update keeps extras. Mirror authorizes only the reviewed deletion set.
     pub fn approve_sync(
         self,
@@ -676,6 +686,7 @@ impl Review {
     }
 
     fn authorize(self, consent: Option<SyncAuthorization>) -> io::Result<ApprovedCopy> {
+        let new = consent.is_none() && self.summary.conflicts > 0;
         let mut count = 0;
         let mut directories = 0;
         let mut aliases = HashMap::new();
@@ -684,6 +695,7 @@ impl Review {
             let record = record?;
             match record.row.action {
                 Action::Keep | Action::Protect | Action::Skip => continue,
+                Action::Conflict if new => continue,
                 Action::Replace | Action::Metadata | Action::Delete
                     if consent.is_some_and(|a| a.quiescent) =>
                 {
@@ -722,7 +734,7 @@ impl Review {
             "unreviewed destination aliases",
         )?;
         require(
-            count != 0 || self.summary.skipped != 0 || consent.is_some(),
+            count != 0 || self.summary.skipped != 0 || consent.is_some() || new,
             "nothing to publish",
         )?;
         let mut nonce = [0; 16];
@@ -757,6 +769,12 @@ impl ApprovedCopy {
     pub fn sync(self, current: &Request) -> io::Result<CopyOutcome> {
         self.review.current(current).map_err(super::unpublished)?;
         super::direct::run(&self.review, self.count)
+    }
+
+    /// The review and its number of changes, for one pass from a peer.
+    pub(super) fn ready(&self, current: &Request) -> io::Result<(&Review, usize)> {
+        self.review.current(current)?;
+        Ok((&self.review, self.count))
     }
 
     /// Requires a private, pre-existing recovery folder on the destination

@@ -147,7 +147,7 @@ fn run_workers(
 }
 
 pub(super) struct Reader {
-    root: Root,
+    pub(super) root: Root,
     directories: tree::Tree,
     open: Option<(File, Stamp, PathBuf)>,
     compare: Comparator,
@@ -193,13 +193,13 @@ fn boot() -> io::Result<OsString> {
 
 // Borrow the approved names once per phase. A linear scan per file makes
 // version checks quadratic on large explicit selections.
-struct ScopeIndex<'a> {
+pub(super) struct ScopeIndex<'a> {
     selected: Option<HashSet<&'a OsStr>>,
     excluded: HashSet<&'a OsStr>,
 }
 
 impl<'a> ScopeIndex<'a> {
-    fn new(req: &'a Request) -> Self {
+    pub(super) fn new(req: &'a Request) -> Self {
         Self {
             selected: match &req.scope {
                 Scope::All => None,
@@ -208,7 +208,7 @@ impl<'a> ScopeIndex<'a> {
             excluded: req.excluded.iter().map(OsString::as_os_str).collect(),
         }
     }
-    fn check(&self, path: &Path) -> io::Result<()> {
+    pub(super) fn check(&self, path: &Path) -> io::Result<()> {
         tree::validate(path)?;
         if let Some(names) = &self.selected {
             if !names.contains(path.iter().next().ok_or_else(invalid)?) {
@@ -502,6 +502,10 @@ impl Reader {
                 b"LIST" | b"PAIR" if authorize.is_none() => {
                     let local = (&command == b"PAIR").then_some(req.destination.as_path());
                     self.list(io, &scope, cancel, local)?;
+                }
+                b"TREE" if authorize.is_none() && self.open.is_none() && !req.verify_content => {
+                    self.selected_root = None;
+                    listing::serve(&self.root, &mut self.directories, io, req, cancel)?;
                 }
                 b"HASH" if authorize.is_none() && req.mode != Mode::Copy => {
                     self.hashes(io, &scope, cancel)?
@@ -854,7 +858,7 @@ impl Source {
         }
     }
 
-    fn channel(&self) -> io::Result<&Channel> {
+    pub(super) fn channel(&self) -> io::Result<&Channel> {
         match self {
             Self::Peer { channel, .. } => Ok(channel),
             _ => Err(invalid()),

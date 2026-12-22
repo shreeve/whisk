@@ -494,6 +494,17 @@ impl Root {
         Ok(())
     }
 
+    /// For the end of a pass. When a drive goes away, its items only look as
+    /// if they had vanished one by one.
+    pub(super) fn still_there(&self) -> io::Result<()> {
+        self.check_identity().map_err(|_| {
+            io::Error::other(format!(
+                "{} is no longer there. Its drive may have been disconnected.",
+                self.path.display()
+            ))
+        })
+    }
+
     // Publishing children changes a directory's timestamps and entry count.
     // Its name must still resolve to the pinned directory.
     pub(super) fn check_identity(&self) -> io::Result<()> {

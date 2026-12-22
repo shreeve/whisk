@@ -192,7 +192,7 @@ final class QuickCopyTests: XCTestCase {
         XCTAssertNil(workspace.error)
         XCTAssertTrue(try XCTUnwrap(workspace.transferResult).detail.contains(" copied to "))
         XCTAssertEqual(workspace.transferResult?.skippedItems, [.init(path: "Code/endpoint", kind: .socket), .init(path: "Code/pipe", kind: .pipe)])
-        XCTAssertTrue(workspace.log.entries.last?.message.contains("Code/pipe") == true)
+        XCTAssertTrue(workspace.log.entries.contains { $0.message.contains("Code/pipe") })
         XCTAssertTrue(workspace.left.selection.isEmpty)
         XCTAssertEqual(workspace.right.items.count, 2)
         workspace.dismissTransferResult()
@@ -215,7 +215,8 @@ final class QuickCopyTests: XCTestCase {
         XCTAssertEqual(workspace.transferResult?.skippedItems, [])
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: back + "/Code/link"), "pipe")
         XCTAssertTrue(workspace.outstandingJobs.isEmpty)
-        XCTAssertNotNil(UserDefaults(suiteName: key)?.dictionary(forKey: "lastWhiskJob")?["id"] as? String)
+        // One pass leaves nothing to recover.
+        XCTAssertNil(UserDefaults(suiteName: key)?.dictionary(forKey: "lastWhiskJob"))
         XCTAssertEqual(try String(contentsOfFile: back + "/Code/README", encoding: .utf8), "text")
     }
 }

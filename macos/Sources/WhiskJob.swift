@@ -160,7 +160,8 @@ struct WhiskRequest: Encodable, Sendable {
         }
         source = plan.source.enginePath
         destination = plan.destination.enginePath
-        if intent == .copy, streamCopy, case .selection(let names) = plan.scope, names.count == 1 {
+        // Without verification, one pass needs no separate listing for a new folder.
+        if intent == .copy, streamCopy, verify, case .selection(let names) = plan.scope, names.count == 1 {
             // The receiver establishes absence and eligibility under pinned roots.
             mode = "copyTree"
         } else {
@@ -253,6 +254,8 @@ struct WhiskReceipt: Decodable, Sendable, Equatable {
     let sourceChanged: Bool
     let skipped: [SkippedItem]
     let complete, pending: Bool
+    /// A copy between Macs sent its data over SSH.
+    var ssh: Bool? = nil
     var needsReview: Bool { sourceChanged || skippedConflicts > 0 || skipped.contains { $0.kind.needsAttention } }
 
     var publicationSummary: String {
@@ -494,9 +497,10 @@ final class WhiskJob: @unchecked Sendable {
         try await run(executing: true) { try whisk_execute($0, request.json, recovery) }
     }
 
-    /// Copy between folders on this Mac without a review.
+    /// Copy new names in one pass without a review.
     func copy(_ request: WhiskRequest) async throws -> WhiskReceipt {
-        try await run { try whisk_copy($0, request.json) }
+        try await request.remote?.verifyHelper()
+        return try await run { try whisk_copy($0, request.json) }
     }
 
     func checkReceipt(_ destination: SyncEndpoint, recovery: String, id: String, helper: String) async throws -> WhiskReceipt {
@@ -624,8 +628,8 @@ struct WhiskReview: Identifiable {
     /// The engine's name for every row except those already the same.
     static let different = "Different"
 
-    /// Work on this Mac happens in one pass, with no job to recover. Sync again after a stop.
-    var onePass: Bool { plan.source.host == nil && plan.destination.host == nil && !verify }
+    /// Unless contents are verified, work happens in one pass with no job to recover. Sync again after a stop.
+    var onePass: Bool { !verify }
 
     var stopped: String { intent == .copy ? "Copy stopped • Sync to finish" : "Sync stopped • Sync again to finish" }
 

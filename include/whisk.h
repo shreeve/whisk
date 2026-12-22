@@ -69,6 +69,8 @@ char *whisk_search_page(const WhiskJob *job, const char *action, const char *ter
 /* Approval consumes the review and returns {id}. Consent is specific to this
  * review. Confirm skippedConflicts (including withheld aliases) and deletions
  * exactly. Use 0 or 1 for booleans. Execution consumes approval on every attempt.
+ * Unless the request verifies contents or uses copyTree, execution is one pass: it
+ * writes no recovery files, and an interrupted job is simply compared again.
  * Recovery must be private, on the destination volume, and outside both trees.
  * Receipt: {planned,bytes,published,publishedBytes,staged,uncertain,complete,pending,
  * skippedCount,skippedConflicts,sourceChanged,skipped:[{path,kind}]}. skipped contains the last
@@ -76,7 +78,8 @@ char *whisk_search_page(const WhiskJob *job, const char *action, const char *ter
  * source) cover the full list. Only complete=true confirms publication. */
 char *whisk_approve(const WhiskJob *job, const char *request, uint8_t quiescent,
                     size_t deletions, uint8_t confirm_empty, size_t skipped_conflicts);
-/* Local folders only. Copies names that are free at the destination, without a review. */
+/* Copies names that are free at the destination, in one pass and without a review.
+ * The receipt adds {ssh}: file data travelled over SSH. */
 char *whisk_copy(const WhiskJob *job, const char *request);
 char *whisk_execute(const WhiskJob *job, const char *request, const char *recovery);
 /* After execute, check_receipt, or inspect returns a receipt, page all skipped paths and

@@ -47,16 +47,33 @@ final class PeerTests: XCTestCase {
         try write(root + "/out/\(folder)/file", "first")
         let peer = SyncEndpoint(host: host, dir: home)
         let push = try SyncPlan(from: .init(dir: root + "/out"), to: peer, mode: .update, scope: .selection([folder]))
-        for text in ["first", "second version"] {
+        // With and without the separate reread. Only the reread keeps recovery files.
+        for (text, verify) in [("first", false), ("second version", true), ("a third version", false)] {
             try write(root + "/out/\(folder)/file", text)
-            let review = try await push.preview(thunderbolt: direct)
+            let review = try await push.preview(thunderbolt: direct, verify: verify)
+            // macOS can refuse an unsigned test the local network, and Whisk then uses SSH.
+            if direct, review.summary.ssh == true { print("NOTE The direct connection was refused. This ran over SSH.") }
             _ = try await review.approve()
-            let receipt = try await review.job.execute(review.request, recovery: review.job.prepareUploadStorage())
+            let recovery = verify ? try await review.job.prepareUploadStorage() : root
+            let receipt = try await review.job.execute(review.request, recovery: recovery)
             XCTAssertTrue(receipt.complete)
+            let again = try await push.preview(thunderbolt: direct, verify: false)
+            XCTAssertEqual(again.summary.changes, 0)
         }
         let pull = try SyncPlan(from: peer, to: .init(dir: root + "/in"), mode: .update, scope: .selection([folder]))
         try await apply(pull.preview(thunderbolt: direct))
-        XCTAssertEqual(try String(contentsOfFile: root + "/in/\(folder)/file", encoding: .utf8), "second version")
+        XCTAssertEqual(try String(contentsOfFile: root + "/in/\(folder)/file", encoding: .utf8), "a third version")
+        // The one-step copy, to a folder that already has one of the names.
+        try createFolder(root + "/copies")
+        let copy = try SyncPlan(from: peer, to: .init(dir: root + "/copies"), mode: .update, scope: .selection([folder]))
+        let request = try WhiskRequest(copy, intent: .copy, verify: false, left: UUID(), right: UUID(),
+                                       helper: host.ssh.helper, thunderbolt: direct)
+        let receipt = try await WhiskJob().copy(request)
+        XCTAssertEqual([receipt.published, receipt.skippedCount], [2, 0])
+        XCTAssertTrue(direct || receipt.ssh == true)
+        XCTAssertEqual(try String(contentsOfFile: root + "/copies/\(folder)/file", encoding: .utf8), "a third version")
+        let again = try await WhiskJob().copy(request)
+        XCTAssertEqual([again.published, again.skippedCount], [0, 1])
     }
 
     func testRoundTrip() async throws {

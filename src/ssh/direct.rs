@@ -97,6 +97,11 @@ impl Pipe {
         ))
     }
 
+    /// Release a peer that still waits on this connection.
+    pub fn socket(&self) -> Arc<TcpStream> {
+        self.socket.clone()
+    }
+
     pub fn transport(&self) -> io::Result<Transport> {
         Ok(if self.bridge {
             Transport::Thunderbolt(

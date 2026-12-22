@@ -123,7 +123,7 @@ impl<F: FnMut(&[u8]) -> io::Result<()>> Write for Output<F> {
 pub(super) const BLOCK: usize = 1024 * 1024;
 
 #[derive(Debug)]
-struct ShortSpan;
+pub(super) struct ShortSpan;
 
 impl std::fmt::Display for ShortSpan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -132,14 +132,14 @@ impl std::fmt::Display for ShortSpan {
 }
 impl std::error::Error for ShortSpan {}
 
-fn short_span(e: &io::Error) -> bool {
+pub(super) fn short_span(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|cause| cause.is::<ShortSpan>())
 }
 
 // Reuse the copy core's recycling pipe to overlap the two ends of long
 // spans. Each input is length limited so a short final block cannot consume
 // the next control frame on an SSH-only transfer.
-fn transfer(
+pub(super) fn transfer(
     range: Range<u64>,
     slots: usize,
     pool: &mut crate::ring::Pool,
@@ -724,7 +724,7 @@ fn non_regular(
     install_non_regular(incoming, stamp, dir, slot, cancel)
 }
 
-fn install_non_regular(
+pub(super) fn install_non_regular(
     incoming: Option<attrs::Incoming>,
     stamp: &Stamp,
     dir: &File,

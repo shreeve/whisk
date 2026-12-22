@@ -279,6 +279,11 @@ impl Incoming {
             || self.wanted.attrs.values().map(Vec::len).sum::<usize>() > 65_536
     }
 
+    /// Access rules could hide a folder's contents from its owner.
+    pub(super) fn guarded(&self) -> bool {
+        !self.wanted.acl.is_empty()
+    }
+
     pub(super) fn regular(r: &mut impl Read) -> io::Result<Self> {
         Self::read(r, 1)
     }

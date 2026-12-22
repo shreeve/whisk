@@ -10,6 +10,9 @@ mod attrs;
 mod browse;
 pub use browse::{BrowseItem, PreviewRequest};
 mod codec;
+mod listing;
+pub(super) use listing::Far;
+mod pass;
 pub(super) mod payload;
 mod source;
 
@@ -115,7 +118,7 @@ pub struct RemoteReview {
 
 enum Approval {
     Pull(Box<ApprovedCopy>),
-    Push(Box<source::Reader>, store::Store),
+    Push(Box<source::Reader>, store::Store, u64),
 }
 
 pub struct RemoteApproved {
@@ -171,6 +174,22 @@ impl Endpoint {
             },
             plan,
         })
+    }
+
+    /// Copy a selection to names that are free at the destination, in one pass
+    /// and without a review. Anything skipped is listed.
+    pub fn copy(
+        &self,
+        request: &Request,
+        cancel: &Cancellation,
+    ) -> io::Result<(CopyOutcome, Transport)> {
+        if request.mode != Mode::Copy || request.scope == Scope::All {
+            return Err(io::Error::other("Copy needs a selection"));
+        }
+        let review = self.compare(request, cancel)?;
+        let transport = review.transport();
+        let outcome = review.approve(request, Consent::New)?.sync(request)?;
+        Ok((outcome, transport))
     }
 
     pub(crate) fn recovery_path(
@@ -610,7 +629,7 @@ impl RemoteReview {
     }
 
     pub fn approve_copy(self, current: &Request) -> io::Result<RemoteApproved> {
-        self.approve(current, None)
+        self.approve(current, Consent::Copy)
     }
 
     pub fn approve_sync(
@@ -618,14 +637,10 @@ impl RemoteReview {
         current: &Request,
         consent: SyncAuthorization,
     ) -> io::Result<RemoteApproved> {
-        self.approve(current, Some(consent))
+        self.approve(current, Consent::Sync(consent))
     }
 
-    fn approve(
-        self,
-        current: &Request,
-        consent: Option<SyncAuthorization>,
-    ) -> io::Result<RemoteApproved> {
+    fn approve(self, current: &Request, consent: Consent) -> io::Result<RemoteApproved> {
         self.job.current(current)?;
         let (id, approval) = match self.plan {
             Plan::Pull(review) => {
@@ -635,12 +650,17 @@ impl RemoteReview {
             Plan::Push(reader, store, summary) => {
                 let id = self.job.channel.with(|io| {
                     let mut data = (summary.skipped_conflicts as u64).to_be_bytes().to_vec();
-                    if let Some(auth) = consent {
-                        data.extend_from_slice(&[auth.quiescent.into(), auth.confirm_empty.into()]);
-                        data.extend_from_slice(&(auth.deletions as u64).to_be_bytes());
-                        send(io, b"AUTH", &data)?;
-                    } else {
-                        send(io, b"COPY", &data)?;
+                    match consent {
+                        Consent::Sync(auth) => {
+                            data.extend_from_slice(&[
+                                auth.quiescent.into(),
+                                auth.confirm_empty.into(),
+                            ]);
+                            data.extend_from_slice(&(auth.deletions as u64).to_be_bytes());
+                            send(io, b"AUTH", &data)?;
+                        }
+                        Consent::Copy => send(io, b"COPY", &data)?,
+                        Consent::New => send(io, b"NEW!", &data)?,
                     }
                     expect(io, b"JOB!")?;
                     let bytes = wire::read::<32>(io)?;
@@ -649,7 +669,7 @@ impl RemoteReview {
                     }
                     String::from_utf8(bytes.to_vec()).map_err(io::Error::other)
                 })?;
-                (id, Approval::Push(reader, store))
+                (id, Approval::Push(reader, store, summary.bytes_to_copy))
             }
         };
         self.job.cancel.check()?;
@@ -661,14 +681,19 @@ impl RemoteReview {
     }
 }
 
-fn approve(
-    review: Review,
-    request: &Request,
-    consent: Option<SyncAuthorization>,
-) -> io::Result<ApprovedCopy> {
+#[derive(Clone, Copy)]
+enum Consent {
+    Copy,
+    /// One pass that leaves taken names alone.
+    New,
+    Sync(SyncAuthorization),
+}
+
+fn approve(review: Review, request: &Request, consent: Consent) -> io::Result<ApprovedCopy> {
     match consent {
-        Some(consent) => review.approve_sync(request, consent),
-        None => review.approve_copy(request),
+        Consent::Sync(consent) => review.approve_sync(request, consent),
+        Consent::Copy => review.approve_copy(request),
+        Consent::New => review.approve_new(request),
     }
 }
 
@@ -689,6 +714,44 @@ impl RemoteApproved {
         &self.id
     }
 
+    /// Apply the review in one pass, without a recovery folder. Items that
+    /// changed or vanished are copied as they are now, or skipped and listed.
+    pub fn sync(self, current: &Request) -> io::Result<CopyOutcome> {
+        self.job.current(current).map_err(unpublished)?;
+        if current.verify_content || current.stream_copy {
+            return Err(unpublished(invalid()));
+        }
+        #[cfg(target_os = "macos")]
+        let _policy = scan::inhibit_hydration().map_err(unpublished)?;
+        let channel = self.job.channel;
+        let cancel = &self.job.cancel;
+        let outcome = channel.with(|io| match self.approval {
+            Approval::Pull(approved) => {
+                let (review, count) = approved.ready(current)?;
+                send(io, b"PASS", &[])?;
+                pass::receive(review, count, io)
+            }
+            Approval::Push(reader, store, bytes) => {
+                let mut count = 0;
+                for item in records(&store) {
+                    let action = item?.row.action;
+                    count += usize::from(!matches!(
+                        action,
+                        Action::Keep | Action::Protect | Action::Skip
+                    ));
+                }
+                send(io, b"PASS", &[])?;
+                pass::send(&reader.root, io, current, cancel, (count, bytes))?;
+                expect(io, b"DONE")?;
+                codec::outcome(io)
+            }
+        });
+        cancel.check()?;
+        let outcome = outcome?;
+        channel.finish()?;
+        Ok(outcome)
+    }
+
     pub fn execute(self, current: &Request, recovery: &Path) -> io::Result<CopyOutcome> {
         self.job.current(current).map_err(unpublished)?;
         if !recovery.is_absolute() {
@@ -707,7 +770,7 @@ impl RemoteApproved {
                 channel.check(b"STOP", &[])?;
                 result
             }
-            Approval::Push(mut reader, store) => channel.with(|io| {
+            Approval::Push(mut reader, store, _) => channel.with(|io| {
                 let mut data = self.id.as_bytes().to_vec();
                 put_path(&mut data, recovery)?;
                 send(io, b"EXEC", &data)?;
@@ -813,14 +876,15 @@ fn receiver(channel: &Channel, req: &Request, cancel: &Cancellation) -> io::Resu
         return Ok(());
     };
     let consent = channel.with(|io| {
-        if !matches!(&command, b"COPY" | b"AUTH")
+        if !matches!(&command, b"COPY" | b"NEW!" | b"AUTH")
             || number(io)? != review.summary.skipped_conflicts as u64
         {
             return Err(invalid());
         }
         match &command {
-            b"COPY" => Ok(None),
-            b"AUTH" => Ok(Some(SyncAuthorization {
+            b"COPY" => Ok(Consent::Copy),
+            b"NEW!" => Ok(Consent::New),
+            b"AUTH" => Ok(Consent::Sync(SyncAuthorization {
                 quiescent: flag(io)?,
                 confirm_empty: flag(io)?,
                 deletions: number(io)? as usize,
@@ -829,9 +893,23 @@ fn receiver(channel: &Channel, req: &Request, cancel: &Cancellation) -> io::Resu
         }
     })?;
     let approved = approve(review, req, consent)?;
-    let recovery = channel.with(|io| {
+    let command = channel.with(|io| {
         send(io, b"JOB!", approved.id().as_bytes())?;
-        let prepared = match &tag(io)? {
+        tag(io)
+    })?;
+    if &command == b"PASS" {
+        if req.verify_content || req.stream_copy {
+            return Err(invalid());
+        }
+        let (review, count) = approved.ready(req)?;
+        let outcome = channel.with(|io| pass::receive(review, count, io))?;
+        return channel.with(|io| put_outcome(io, &outcome));
+    }
+    if matches!(consent, Consent::New) {
+        return Err(invalid());
+    }
+    let recovery = channel.with(|io| {
+        let prepared = match &command {
             b"HOME" => {
                 let storage = approved.prepare_recovery()?;
                 send_path(io, &storage)?;
@@ -958,6 +1036,9 @@ fn serve(channel: &Channel) -> io::Result<()> {
             let mut reader = source::Reader::open(&req, io)?;
             match &reader.serve(io, &req, &cancel, None, None)? {
                 b"QUIT" => return Ok(()),
+                b"PASS" if !req.verify_content && !req.stream_copy => {
+                    return pass::send(&reader.root, io, &req, &cancel, (0, 0));
+                }
                 b"EXEC" => (),
                 _ => return Err(invalid()),
             }

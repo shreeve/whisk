@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory() as tmp:
             subprocess.run([tests['recovery_management'], '--exact',
                             'detailed_recovery_spills_and_prioritizes_uncertainty'],
                            cwd=project, env=env, check=True, timeout=150)
-            peers = list((root / 'remote/.local/lib/pairsync').glob('*/engine-14/whisk'))
+            peers = list((root / 'remote/.local/lib/pairsync').glob('*/engine-15/whisk'))
             assert len(peers) == 1
             subprocess.run([tests['whisk'], '--exact',
                             'sync::apply::tests::interrupted_linked_replacements_account_for_both_inodes'],
@@ -48,7 +48,7 @@ with tempfile.TemporaryDirectory() as tmp:
             if control.exists():
                 subprocess.run([*cmd, '-O', 'exit', '127.0.0.1'], timeout=10)
         assert not (root / 'remote/.local/bin/whisk').exists()
-        peers = list((root / 'remote/.local/lib/pairsync').glob('*/engine-14/whisk'))
+        peers = list((root / 'remote/.local/lib/pairsync').glob('*/engine-15/whisk'))
         assert len(peers) == 1
         peer = peers[0]
         protocol = subprocess.check_output([peer, '--whisk-engine-protocol'], text=True).strip()

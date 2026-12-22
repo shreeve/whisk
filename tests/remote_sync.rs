@@ -1097,6 +1097,239 @@ fn streaming_tree(base: &Path, ep: Endpoint) -> io::Result<()> {
     Ok(())
 }
 
+const QUIET: SyncAuthorization = SyncAuthorization {
+    quiescent: true,
+    deletions: 0,
+    confirm_empty: false,
+};
+
+fn leftovers(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for item in fs::read_dir(root)? {
+        let item = item?;
+        if item.file_name().as_bytes().starts_with(b".whisk-") {
+            found.push(item.path());
+        }
+        if item.file_type()?.is_dir() {
+            found.extend(leftovers(&item.path())?);
+        }
+    }
+    Ok(found)
+}
+
+/// One pass, with sources that change between the comparison and the copy.
+fn one_pass(base: &Path, endpoint: Endpoint) -> io::Result<()> {
+    let (src, dst) = (base.join("source"), base.join("destination"));
+    for path in [&src, &dst] {
+        fs::create_dir_all(path)?;
+    }
+    let token = Cancellation::default();
+    let mut req = Request::new(&src, &dst, Scope::All);
+    req.mode = Mode::Mirror;
+    req.excluded.push("private".into());
+    fs::create_dir_all(src.join("sub/deep/empty"))?;
+    for i in 0..300 {
+        fs::write(src.join(format!("sub/deep/f{i}")), format!("small {i}"))?;
+    }
+    let bulk: Vec<u8> = (0..(20 << 20) + 77).map(|i: u32| (i >> 7) as u8).collect();
+    fs::write(src.join("bulk"), &bulk)?;
+    fs::write(src.join("middle"), &bulk[..3 << 20])?;
+    for name in ["edited", "vanished", "denied", "shorter", "private", "same"] {
+        fs::write(src.join(name), vec![b'x'; 4096])?;
+    }
+    fs::write(src.join("shrinks"), &bulk)?;
+    fs::write(src.join("hard"), b"two names")?;
+    fs::hard_link(src.join("hard"), src.join("sub/other"))?;
+    symlink("../dangling//target", src.join("sub/link"))?;
+    fs::create_dir(src.join("lost"))?;
+    fs::write(src.join("lost/child"), b"gone too")?;
+    fs::create_dir(src.join("readonly"))?;
+    fs::write(src.join("readonly/child"), b"child")?;
+    fs::set_permissions(src.join("readonly"), fs::Permissions::from_mode(0o500))?;
+    fs::set_permissions(src.join("sub/deep"), fs::Permissions::from_mode(0o750))?;
+    const GAP: u64 = 40 << 20;
+    let holes = fs::File::create(src.join("holes"))?;
+    holes.set_len(3 * GAP)?;
+    holes.write_all_at(b"first", GAP)?;
+    holes.write_all_at(b"second", 2 * GAP)?;
+    drop(holes);
+    assert!(Command::new("mkfifo")
+        .arg(src.join("pipe"))
+        .status()?
+        .success());
+
+    let approved = endpoint.compare(&req, &token)?.approve_sync(&req, QUIET)?;
+    fs::write(src.join("edited"), b"a new version")?;
+    fs::remove_file(src.join("vanished"))?;
+    fs::remove_dir_all(src.join("lost"))?;
+    fs::set_permissions(src.join("denied"), fs::Permissions::from_mode(0o000))?;
+    fs::write(src.join("shorter"), b"")?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(src.join("shrinks"))?
+        .set_len(5 << 20)?;
+    let outcome = approved.sync(&req)?;
+    let skipped: Vec<_> = outcome
+        .skipped
+        .iter()
+        .map(|s| s.path.to_str().unwrap())
+        .collect();
+    assert_eq!(
+        skipped,
+        ["denied", "lost", "lost/child", "pipe", "vanished"],
+        "{:?}",
+        outcome.skipped
+    );
+    assert!(outcome.complete() && !outcome.pending);
+    for name in ["lost", "vanished", "denied", "private", "pipe"] {
+        assert!(!dst.join(name).try_exists()?, "{name}");
+    }
+    assert_eq!(fs::read(dst.join("edited"))?, b"a new version");
+    assert_eq!(fs::read(dst.join("shorter"))?, b"");
+    assert_eq!(fs::read(dst.join("shrinks"))?, &bulk[..5 << 20]);
+    assert_eq!(fs::read(dst.join("bulk"))?, bulk);
+    assert_eq!(fs::read(dst.join("middle"))?, &bulk[..3 << 20]);
+    assert_eq!(fs::read(dst.join("holes"))?, fs::read(src.join("holes"))?);
+    assert!(fs::metadata(dst.join("holes"))?.blocks() * 512 < GAP);
+    assert_eq!(
+        fs::read_link(dst.join("sub/link"))?.as_os_str(),
+        "../dangling//target"
+    );
+    assert_eq!(
+        fs::metadata(dst.join("hard"))?.ino(),
+        fs::metadata(dst.join("sub/other"))?.ino()
+    );
+    for name in [
+        "sub",
+        "sub/deep",
+        "sub/deep/empty",
+        "sub/deep/f7",
+        "readonly",
+    ] {
+        let (a, b) = (fs::metadata(src.join(name))?, fs::metadata(dst.join(name))?);
+        assert_eq!(
+            (a.mode(), a.modified()?),
+            (b.mode(), b.modified()?),
+            "{name}"
+        );
+    }
+    assert_eq!(leftovers(&dst)?, Vec::<PathBuf>::new());
+
+    // Unchanged, apart from what could not be read.
+    fs::set_permissions(src.join("denied"), fs::Permissions::from_mode(0o600))?;
+    let review = endpoint.compare(&req, &token)?;
+    let changed: Vec<_> = review
+        .rows()
+        .map(|r| r.unwrap())
+        .filter(|r| r.action != Action::Skip && r.action != Action::Protect)
+        .map(|r| (r.path, r.action))
+        .collect();
+    assert_eq!(changed, [("denied".into(), Action::Add)]);
+    assert_eq!(review.approve_sync(&req, QUIET)?.sync(&req)?.published, 1);
+
+    // Details, replacements, and reviewed deletions. One extra returns.
+    fs::remove_file(src.join("pipe"))?;
+    fs::set_permissions(src.join("same"), fs::Permissions::from_mode(0o640))?;
+    fs::write(src.join("middle"), b"now small")?;
+    fs::remove_file(src.join("bulk"))?;
+    symlink("elsewhere", src.join("bulk"))?;
+    fs::remove_dir_all(src.join("sub/deep"))?;
+    fs::write(dst.join("extra"), b"old")?;
+    fs::write(dst.join("private"), b"kept")?;
+    let review = endpoint.compare(&req, &token)?;
+    let deletions = review.summary().deletions;
+    assert_eq!(deletions, 303);
+    let consent = SyncAuthorization { deletions, ..QUIET };
+    let approved = review.approve_sync(&req, consent)?;
+    fs::write(src.join("extra"), b"back")?;
+    let outcome = approved.sync(&req)?;
+    assert_eq!(outcome.skipped.len(), 1, "{:?}", outcome.skipped);
+    assert_eq!(outcome.skipped[0].path, Path::new("extra"));
+    assert_eq!(fs::read(dst.join("extra"))?, b"old");
+    assert_eq!(fs::read(dst.join("private"))?, b"kept");
+    assert_eq!(fs::read(dst.join("middle"))?, b"now small");
+    assert_eq!(fs::read_link(dst.join("bulk"))?, Path::new("elsewhere"));
+    assert_eq!(fs::metadata(dst.join("same"))?.mode() & 0o777, 0o640);
+    assert!(!dst.join("sub/deep").try_exists()?);
+
+    // New copies never replace a name that appears later.
+    let copies = base.join("copies");
+    fs::create_dir(&copies)?;
+    let mut copy = Request::new(
+        &src,
+        &copies,
+        Scope::Selected(vec!["same".into(), "sub".into()]),
+    );
+    copy.mode = Mode::Copy;
+    let approved = endpoint.compare(&copy, &token)?.approve_copy(&copy)?;
+    fs::write(copies.join("same"), b"someone else")?;
+    let outcome = approved.sync(&copy)?;
+    assert_eq!(outcome.skipped.len(), 1);
+    assert_eq!(fs::read(copies.join("same"))?, b"someone else");
+    assert!(copies.join("sub/other").try_exists()?);
+    assert_eq!(leftovers(base)?, Vec::<PathBuf>::new());
+
+    // The same in one call. Taken names are listed, whole folders included.
+    fs::create_dir(copies.join("readonly"))?;
+    copy.scope = Scope::Selected(vec!["sub".into(), "readonly".into(), "hard".into()]);
+    let (outcome, transport) = endpoint.copy(&copy, &token)?;
+    assert_eq!(transport, Transport::Ssh(1));
+    let skipped: Vec<_> = outcome.skipped.iter().map(|s| (&*s.path, s.kind)).collect();
+    let taken = "already at the destination";
+    assert_eq!(
+        skipped,
+        [(Path::new("readonly"), taken), (Path::new("sub"), taken)]
+    );
+    assert_eq!(outcome.published, 1);
+    assert_eq!(fs::read(copies.join("hard"))?, b"two names");
+    let (outcome, _) = endpoint.copy(&copy, &token)?;
+    assert_eq!((outcome.published, outcome.skipped.len()), (0, 3));
+
+    // Verification keeps the reviewed, recoverable method.
+    copy.verify_content = true;
+    copy.scope = Scope::Selected(vec!["edited".into()]);
+    let approved = endpoint.compare(&copy, &token)?.approve_copy(&copy)?;
+    assert!(approved.sync(&copy).is_err());
+
+    // Cancel during a large file. Nothing private stays behind.
+    let big = fs::File::create(src.join("long"))?;
+    for i in 0..256 {
+        big.write_all_at(&bulk[..1 << 20], i << 20)?;
+    }
+    copy.verify_content = false;
+    copy.scope = Scope::Selected(vec!["long".into()]);
+    let cancel = Cancellation::default();
+    let approved = endpoint.compare(&copy, &cancel)?.approve_copy(&copy)?;
+    let watcher = {
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            while cancel.progress().processed == 0 {
+                std::thread::yield_now();
+            }
+            cancel.cancel();
+        })
+    };
+    let error = approved.sync(&copy).unwrap_err();
+    watcher.join().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}");
+    assert!(!copies.join("long").try_exists()?);
+    // The other end cleans up as soon as it sees the connection close. Without
+    // a real server, cancelling kills that helper itself.
+    let served = std::env::var_os("WHISK_ENGINE_SSHD_SOCKET").is_some();
+    if endpoint.direction == Direction::Push && !served {
+        for path in leftovers(&copies)? {
+            fs::remove_file(path)?;
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !leftovers(&copies)?.is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(leftovers(&copies)?, Vec::<PathBuf>::new());
+    fs::set_permissions(src.join("readonly"), fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(dst.join("readonly"), fs::Permissions::from_mode(0o700))
+}
+
 fn mixed_probe_rounds(base: &Path) -> io::Result<()> {
     let mut req = Request::new(base.join("left"), base.join("right"), Scope::All);
     req.quick_mode = false;
@@ -1171,6 +1404,10 @@ fn helper_both_directions() -> io::Result<()> {
         let base = temp.path().canonicalize()?;
         mixed_probe_rounds(&base)?;
         for direction in [Direction::Push, Direction::Pull] {
+            one_pass(
+                &base.join(format!("pass-{direction:?}")),
+                endpoint(direction),
+            )?;
             streaming_tree(
                 &base.join(format!("stream-{direction:?}")),
                 endpoint(direction),

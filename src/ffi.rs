@@ -739,18 +739,25 @@ fn receipt(outcome: &CopyOutcome) -> Value {
     })
 }
 
-/// Copy a selection between folders on this computer, with nothing to review.
+/// Copy a selection in one pass, with nothing to review.
 #[no_mangle]
 unsafe extern "C" fn whisk_copy(job: *const WhiskJob, input: *const c_char) -> *mut c_char {
     unsafe {
         with_job(job, |state, cancel| {
             let (request, endpoint) = request(text(input)?)?;
-            if !matches!(state, State::New) || endpoint.is_some() || request.mode != Mode::Copy {
+            if !matches!(state, State::New) || request.mode != Mode::Copy || request.stream_copy {
                 return Err(invalid());
             }
             *state = State::Spent;
-            let outcome = request.copy(cancel)?;
-            let result = receipt(&outcome);
+            let (outcome, ssh) = match endpoint {
+                None => (request.copy(cancel)?, false),
+                Some(peer) => {
+                    let (outcome, transport) = peer.copy(&request, cancel)?;
+                    (outcome, matches!(transport, crate::Transport::Ssh(_)))
+                }
+            };
+            let mut result = receipt(&outcome);
+            result["ssh"] = json!(ssh);
             *state = State::Reported(outcome.skipped);
             Ok(result)
         })
@@ -784,7 +791,11 @@ unsafe extern "C" fn whisk_execute(
                 }
                 (Approval::Local(a), None) => a.execute(&current, path),
                 (Approval::Remote(expected, a), Some(live)) if expected == live => {
-                    a.execute(&current, path)
+                    if current.verify_content || current.stream_copy {
+                        a.execute(&current, path)
+                    } else {
+                        a.sync(&current)
+                    }
                 }
                 _ => Err(crate::sync::unpublished(invalid())),
             }

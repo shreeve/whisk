@@ -142,6 +142,72 @@ pub(super) fn put_entry(data: &mut Vec<u8>, path: &Path, stamp: &Stamp) -> io::R
     )
 }
 
+/// One listed item. The device is the same for a whole tree.
+pub(super) fn put_stamp(data: &mut Vec<u8>, s: &Stamp) -> io::Result<()> {
+    data.push(s.kind as u8 | u8::from(s.plain) << 7);
+    data.extend_from_slice(&s.mode.to_be_bytes());
+    for n in [s.ino, s.links, s.size] {
+        data.extend_from_slice(&n.to_be_bytes());
+    }
+    for (seconds, nanos) in [s.mtime, s.ctime] {
+        data.extend_from_slice(&seconds.to_be_bytes());
+        data.extend_from_slice(&(nanos as u32).to_be_bytes());
+    }
+    if s.kind == Kind::Link {
+        wire::path(data, s.target.as_deref().ok_or_else(invalid)?)?;
+    }
+    Ok(())
+}
+
+pub(super) fn get_stamp(r: &mut impl Read, dev: u64) -> io::Result<Stamp> {
+    let fixed = wire::read::<53>(r)?;
+    let mut data = &fixed[..];
+    let code = wire::read::<1>(&mut data)?[0];
+    let kind = [
+        Kind::Dir,
+        Kind::File,
+        Kind::Link,
+        Kind::Pipe,
+        Kind::Socket,
+        Kind::Character,
+        Kind::Block,
+        Kind::Special,
+    ]
+    .into_iter()
+    .find(|&k| k as u8 == code & 0x7f)
+    .ok_or_else(invalid)?;
+    let mode = u32::from_be_bytes(wire::read(&mut data)?);
+    let (ino, links, size) = (number(&mut data)?, number(&mut data)?, number(&mut data)?);
+    let mut time = || -> io::Result<(i64, i64)> {
+        let seconds = i64::from_be_bytes(wire::read(&mut data)?);
+        Ok((seconds, u32::from_be_bytes(wire::read(&mut data)?).into()))
+    };
+    let (mtime, ctime) = (time()?, time()?);
+    let target = match kind {
+        Kind::Link => Some(path(r)?.into_os_string()),
+        _ => None,
+    };
+    if links == 0
+        || mode & !0o7777 != 0
+        || mtime.1.max(ctime.1) >= 1_000_000_000
+        || target.as_ref().is_some_and(|t| t.is_empty())
+    {
+        return Err(invalid());
+    }
+    Ok(Stamp {
+        kind,
+        dev,
+        ino,
+        links,
+        size,
+        mode,
+        mtime,
+        ctime,
+        target,
+        plain: code & 0x80 != 0,
+    })
+}
+
 pub(super) fn entry(r: &mut impl Read) -> io::Result<(PathBuf, Stamp)> {
     let item = get_record(r)?;
     if item.destination.is_some()
@@ -279,7 +345,7 @@ pub(super) fn summary(r: &mut impl Read) -> io::Result<Summary> {
     })
 }
 
-const SKIPS: [&str; 9] = [
+const SKIPS: [&str; 14] = [
     crate::Skipped::PIPE,
     crate::Skipped::SOCKET,
     crate::Skipped::CHARACTER,
@@ -289,6 +355,11 @@ const SKIPS: [&str; 9] = [
     "changed source",
     crate::Skipped::CONFLICT,
     crate::Skipped::CONFLICT_ALIAS,
+    crate::Skipped::DENIED,
+    crate::Skipped::GONE,
+    crate::Skipped::EXISTS,
+    direct::TAKEN,
+    direct::FAILED,
 ];
 
 pub(super) fn put_outcome(w: &mut impl Write, value: &CopyOutcome) -> io::Result<()> {

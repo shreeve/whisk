@@ -335,7 +335,7 @@ final class Workspace {
     private func prepareReview(_ plan: SyncPlan, intent: SyncIntent, since start: ContinuousClock.Instant) {
         let leftID = left.revision, rightID = right.revision
         let verify = verifyContents
-        if intent == .copy, !verify, plan.source.host == nil, plan.destination.host == nil {
+        if intent == .copy, !verify {
             return copy(plan, since: start, leftID: leftID, rightID: rightID)
         }
         let preparation: Activity = switch intent {
@@ -542,6 +542,11 @@ final class Workspace {
         transferRate = nil
     }
 
+    private func explainRoute(_ request: WhiskRequest, ssh: Bool?) {
+        guard request.remote?.route == "thunderbolt", ssh == true else { return }
+        log.append("Couldn’t open the direct Thunderbolt connection. Using SSH, which is slower. To allow the direct connection, turn on Whisk in System Settings → Privacy & Security → Local Network, then reopen Whisk.")
+    }
+
     private func compare(_ plan: SyncPlan, intent: SyncIntent, verify: Bool,
                          leftID: UUID, rightID: UUID, replacing previous: WhiskReview? = nil,
                          requestedDeletions: Int? = nil) async throws {
@@ -554,9 +559,7 @@ final class Workspace {
             defer { stopProgress(updates) }
             summary = try await engine.compare(request)
         }
-        if request.remote?.route == "thunderbolt", summary.ssh == true {
-            log.append("Couldn’t open the direct Thunderbolt connection. Using SSH, which is slower. To allow the direct connection, turn on Whisk in System Settings → Privacy & Security → Local Network, then reopen Whisk.")
-        }
+        explainRoute(request, ssh: summary.ssh)
         // An open review always stays a review, even when only additions remain.
         // With nothing to do or decide, say so without opening a window.
         let display = previous != nil || summary.conflicts > 0 ||
@@ -766,7 +769,7 @@ final class Workspace {
         }
     }
 
-    /// One pass between folders on this Mac. Nothing to recover or inspect afterwards.
+    /// One pass. Nothing to recover or inspect afterwards.
     private func sync(_ review: WhiskReview, id: String) async throws {
         let engine = review.job, plan = review.plan
         activity = .transferring
@@ -781,6 +784,7 @@ final class Workspace {
             } else {
                 try await engine.execute(request, recovery: recovery.root.path)
             }
+            explainRoute(request, ssh: receipt.ssh)
         } catch {
             destination.refresh()
             throw error

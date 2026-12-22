@@ -4,7 +4,7 @@
 //! anything that vanished or cannot be read, and report it at the end. Two
 //! rules hold throughout: a name always has its complete old or new contents,
 //! and only reviewed items are deleted. After an interruption, sync again.
-use super::apply::reverse;
+pub(super) use super::apply::reverse;
 use super::journal::CopyOutcome;
 use super::scan::{self, Kind, Stamp};
 use super::{records, stage, Action, Reason, Record, Review};
@@ -24,11 +24,12 @@ use std::sync::{mpsc, Mutex};
 const BATCH: usize = 64;
 pub(super) const BUFFER: usize = 1024 * 1024;
 
-const TAKEN: &str = "changed at the destination";
-const FAILED: &str = "could not copy";
+pub(super) const TAKEN: &str = "changed at the destination";
+pub(super) const FAILED: &str = "could not copy";
 
 pub(super) struct Job<'a> {
-    pub(super) source: &'a File,
+    /// None when the source is on another computer.
+    pub(super) source: Option<&'a File>,
     pub(super) destination: &'a File,
     pub(super) cancel: &'a Cancellation,
     #[cfg(target_os = "macos")]
@@ -42,7 +43,7 @@ pub(super) struct Job<'a> {
     pub(super) moved: AtomicU64,
     planned: (usize, u64),
     pub(super) skipped: Mutex<Vec<Skipped>>,
-    stop: AtomicBool,
+    pub(super) stop: AtomicBool,
 }
 
 /// The whole job must stop, not just this item.
@@ -74,7 +75,7 @@ pub(super) fn retry_unfit(error: &io::Error) -> bool {
 }
 
 /// Less storage than data means empty ranges, unless macOS compressed the file.
-fn sparse(file: &File, size: u64) -> io::Result<bool> {
+pub(super) fn sparse(file: &File, size: u64) -> io::Result<bool> {
     let live = file.metadata()?;
     #[cfg(target_os = "macos")]
     if std::os::macos::fs::MetadataExt::st_flags(&live) & libc::UF_COMPRESSED != 0 {
@@ -85,7 +86,7 @@ fn sparse(file: &File, size: u64) -> io::Result<bool> {
 
 impl<'a> Job<'a> {
     pub(super) fn new(
-        source: &'a File,
+        source: Option<&'a File>,
         destination: &'a File,
         cancel: &'a Cancellation,
         planned: (usize, u64),
@@ -115,6 +116,10 @@ impl<'a> Job<'a> {
             skipped: Mutex::new(skipped),
             stop: AtomicBool::new(false),
         }
+    }
+
+    fn source_folder(&self, path: &Path) -> io::Result<File> {
+        folder(self.source.ok_or(io::ErrorKind::InvalidInput)?, path)
     }
 
     pub(super) fn outcome(self) -> CopyOutcome {
@@ -159,12 +164,18 @@ impl<'a> Job<'a> {
         });
     }
 
-    fn temporary(&self) -> OsString {
+    pub(super) fn temporary(&self) -> OsString {
         format!("{}{}", self.prefix, self.next.fetch_add(1, Relaxed)).into()
     }
 
     /// Swap a finished temporary item into its real name.
-    fn land(&self, dir: &File, temp: &OsStr, name: &OsStr, replace: bool) -> io::Result<()> {
+    pub(super) fn land(
+        &self,
+        dir: &File,
+        temp: &OsStr,
+        name: &OsStr,
+        replace: bool,
+    ) -> io::Result<()> {
         let result = if replace {
             fs::renameat(dir, temp, dir, name)
         } else {
@@ -342,7 +353,9 @@ impl<'a> Job<'a> {
 
     fn batch(&self, items: &[Record], buffer: &mut [u8]) -> io::Result<()> {
         let path = parent(&items[0].row.path);
-        let dirs = folder(self.source, path).and_then(|s| Ok((s, folder(self.destination, path)?)));
+        let dirs = self
+            .source_folder(path)
+            .and_then(|s| Ok((s, folder(self.destination, path)?)));
         let (src, dst) = match dirs {
             Ok(dirs) => dirs,
             Err(e) if fatal(&e) => return Err(e),
@@ -373,7 +386,9 @@ impl<'a> Job<'a> {
     }
 
     pub(super) fn make_folder(&self, path: &Path, parent: &File, name: &OsStr) -> io::Result<()> {
-        folder(self.source, path)?;
+        if self.source.is_some() {
+            self.source_folder(path)?;
+        }
         match fs::mkdirat(parent, name, Mode::from_raw_mode(0o700)) {
             Err(rustix::io::Errno::EXIST) => folder(self.destination, path).map(drop),
             result => Ok(result?),
@@ -381,7 +396,7 @@ impl<'a> Job<'a> {
     }
 
     pub(super) fn finish_folder(&self, path: &Path) -> io::Result<u64> {
-        let input = folder(self.source, path)?;
+        let input = self.source_folder(path)?;
         let output = folder(self.destination, path)?;
         stage::metadata::apply(&input, &output)?;
         stage::set_mode_time(&output, &scan::metadata(fs::fstat(&input)?)?)?;
@@ -389,6 +404,20 @@ impl<'a> Job<'a> {
     }
 
     fn delete(&self, item: &Record, dir: &File) -> io::Result<u64> {
+        self.delete_unless(item, dir, |name| {
+            self.source_folder(parent(&item.row.path))
+                .and_then(|src| scan::lookup(&src, name))
+                .is_ok()
+        })
+    }
+
+    /// Remove a reviewed extra, unless the source now has that name.
+    pub(super) fn delete_unless(
+        &self,
+        item: &Record,
+        dir: &File,
+        returned: impl FnOnce(&OsStr) -> bool,
+    ) -> io::Result<u64> {
         let name = item
             .row
             .path
@@ -406,10 +435,7 @@ impl<'a> Job<'a> {
         // A folder's own date changes as its reviewed contents go away.
         let same = (live.kind, live.dev, live.ino) == (reviewed.kind, reviewed.dev, reviewed.ino)
             && (directory || (live.size, live.mtime) == (reviewed.size, reviewed.mtime));
-        let returned = folder(self.source, parent(&item.row.path))
-            .and_then(|src| scan::lookup(&src, name))
-            .is_ok();
-        if !same || returned {
+        if !same || returned(name) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         let flags = if directory {
@@ -425,6 +451,24 @@ impl<'a> Job<'a> {
         removed.map(|()| 0)
     }
 
+    /// Give a file that already landed one more name.
+    pub(super) fn link(
+        &self,
+        other: &Path,
+        dst: &File,
+        name: &OsStr,
+        replace: bool,
+    ) -> io::Result<u64> {
+        let dir = folder(self.destination, parent(other))?;
+        let from = other.file_name().ok_or(io::ErrorKind::InvalidData)?;
+        let temp = self.temporary();
+        fs::linkat(&dir, from, dst, &temp, AtFlags::empty())?;
+        self.land(dst, &temp, name, replace)?;
+        // Renaming between two names of one file leaves both.
+        let _ = fs::unlinkat(dst, &temp, AtFlags::empty());
+        Ok(0)
+    }
+
     /// Names that share one file at the source also share one in the copy.
     pub(super) fn linked(&self, items: &[Record], buffer: &mut [u8]) -> io::Result<()> {
         let mut first: HashMap<(u64, u64), &Path> = HashMap::new();
@@ -437,21 +481,9 @@ impl<'a> Job<'a> {
                 let name = path.file_name().ok_or(io::ErrorKind::InvalidData)?;
                 let dst = folder(self.destination, parent(path))?;
                 if let Some(other) = first.get(&(stamp.dev, stamp.ino)) {
-                    let dir = folder(self.destination, parent(other))?;
-                    let temp = self.temporary();
-                    fs::linkat(
-                        &dir,
-                        other.file_name().unwrap(),
-                        &dst,
-                        &temp,
-                        AtFlags::empty(),
-                    )?;
-                    self.land(&dst, &temp, name, replace)?;
-                    // Renaming between two names of one file leaves both.
-                    let _ = fs::unlinkat(&dst, &temp, AtFlags::empty());
-                    return Ok(0);
+                    return self.link(other, &dst, name, replace);
                 }
-                let src = folder(self.source, parent(path))?;
+                let src = self.source_folder(parent(path))?;
                 self.copy((&src, &dst), name, replace, buffer)
             })();
             if result.is_ok() {
@@ -463,13 +495,33 @@ impl<'a> Job<'a> {
     }
 }
 
-struct Parents<'a> {
+/// Why the review itself leaves this item alone, if the outcome lists it.
+pub(super) fn left_out(item: &Record) -> Option<&'static str> {
+    match item.row.reason {
+        // Only a new copy starts with conflicts, which are names in use.
+        _ if item.row.action == Action::Conflict => Some(if item.destination.is_some() {
+            Skipped::EXISTS
+        } else {
+            Skipped::CONFLICT
+        }),
+        Reason::Special => item.source.as_ref().and_then(|s| s.kind.skipped()),
+        Reason::SkippedConflict => Some(Skipped::CONFLICT),
+        Reason::ConflictAlias => Some(Skipped::CONFLICT_ALIAS),
+        _ => None,
+    }
+}
+
+pub(super) struct Parents<'a> {
     root: &'a File,
     recent: Option<(PathBuf, File)>,
 }
 
-impl Parents<'_> {
-    fn open(&mut self, path: &Path) -> io::Result<&File> {
+impl<'a> Parents<'a> {
+    pub(super) fn new(root: &'a File) -> Self {
+        Self { root, recent: None }
+    }
+
+    pub(super) fn open(&mut self, path: &Path) -> io::Result<&File> {
         let path = parent(path);
         if self
             .recent
@@ -492,7 +544,7 @@ pub(super) fn run(review: &Review, count: usize) -> io::Result<CopyOutcome> {
     source.check_pair(destination)?;
     let planned = (count, review.summary.bytes_to_copy);
     let job = Job::new(
-        &source.fd,
+        Some(&source.fd),
         &destination.fd,
         &review.cancel,
         planned,
@@ -532,10 +584,7 @@ pub(super) fn run(review: &Review, count: usize) -> io::Result<CopyOutcome> {
             .collect();
         let read = (|| -> io::Result<()> {
             let mut batch: Vec<Record> = Vec::with_capacity(BATCH);
-            let mut parents = Parents {
-                root: job.destination,
-                recent: None,
-            };
+            let mut parents = Parents::new(job.destination);
             let mut reported = std::time::Instant::now();
             for item in records(&review.records) {
                 if job.stop.load(Relaxed) {
@@ -548,13 +597,7 @@ pub(super) fn run(review: &Review, count: usize) -> io::Result<CopyOutcome> {
                 }
                 let item = item?;
                 let path = &item.row.path;
-                let special = match item.row.reason {
-                    Reason::Special => item.source.as_ref().and_then(|s| s.kind.skipped()),
-                    Reason::SkippedConflict => Some(Skipped::CONFLICT),
-                    Reason::ConflictAlias => Some(Skipped::CONFLICT_ALIAS),
-                    _ => None,
-                };
-                if let Some(kind) = special {
+                if let Some(kind) = left_out(&item) {
                     let path = path.clone();
                     job.skipped.lock().unwrap().push(Skipped { path, kind });
                     continue;
@@ -633,10 +676,7 @@ pub(super) fn run(review: &Review, count: usize) -> io::Result<CopyOutcome> {
     if review.summary.deletions > 0 {
         source.check_identity()?;
         destination.check_identity()?;
-        let mut parents = Parents {
-            root: job.destination,
-            recent: None,
-        };
+        let mut parents = Parents::new(job.destination);
         for item in reverse(&review.records) {
             review.cancel.check()?;
             let item = item?;
@@ -660,6 +700,8 @@ pub(super) fn run(review: &Review, count: usize) -> io::Result<CopyOutcome> {
             job.settle(path, job.finish_folder(path))?;
         }
     }
+    source.still_there()?;
+    destination.still_there()?;
     job.report();
     Ok(job.outcome())
 }

@@ -1,6 +1,6 @@
 use super::ahead::{self, Ahead, Pair, Slot};
 use super::compare::{Comparator, Comparison};
-use super::remote::Source;
+use super::remote::{Far, Source};
 use super::scan::{self, Entries, Kind, Listing, Root, Siblings, Stamp};
 use super::{
     store::Store, Action, Cancellation, Mode, Reason, Record, Request, Review, Row, Scope,
@@ -131,6 +131,9 @@ struct Planner<'a> {
     last_report: std::time::Instant,
     selected: Option<BTreeSet<&'a OsStr>>,
     excluded: HashSet<&'a OsStr>,
+    /// The source streams its listings from another computer.
+    far: bool,
+    clock: Clock,
     comparator: Comparator,
     comparisons: HashMap<OsString, Comparison>,
     pending: Vec<Directory>,
@@ -213,7 +216,18 @@ pub(super) fn build_from(
     if let Ok(local) = source.local() {
         let rules = planner.rules();
         let ahead = Ahead::new(local, &destination, cancel, rules, &scratch);
-        ahead.run(|| planner.walk(&ahead, &source, stream))?;
+        ahead.run(|| planner.walk(&ahead, None, &source, stream))?;
+    } else if !request.verify_content && stream.is_none() {
+        planner.far = true;
+        planner.clock = Far::open(&source)?;
+        let rules = planner.rules();
+        let mut far = Far::start(&source, &destination, request, rules)?;
+        let ahead = Ahead::new(&destination, &destination, cancel, rules, &scratch);
+        ahead.run(|| {
+            planner.walk(&ahead, Some(&mut far), &source, stream)?;
+            far.drain(&ahead)
+        })?;
+        far.finish()?;
     } else {
         // Keep the peer connection on this thread. While the source lists
         // remotely, a local worker can already list the destination.
@@ -257,13 +271,13 @@ pub(super) fn build_from(
     planner.review.records.finish()?;
     // Local folders may change meanwhile. Only the roots must be the same ones.
     match source.local() {
-        Ok(root) => {
-            root.check_identity()?;
-            destination.check_identity()?;
-        }
-        Err(_) => {
+        Err(_) if !planner.far => {
             source.revalidate()?;
             destination.revalidate()?;
+        }
+        _ => {
+            source.check_identity()?;
+            destination.check_identity()?;
         }
     }
     cancel.check()?;
@@ -430,9 +444,44 @@ impl Review {
 pub(super) struct Rules {
     quick: bool,
     copy: bool,
+    clock: Clock,
+}
+
+/// How change times at the source relate to those at the destination.
+#[derive(Clone, Copy)]
+pub(super) enum Clock {
+    /// Nanoseconds to take from the source's time, with any uncertainty.
+    Offset(i64),
+    Unrelated,
+}
+
+impl Clock {
+    fn earlier(self, source: (i64, i64), destination: (i64, i64)) -> bool {
+        let nanos = |t: (i64, i64)| i128::from(t.0) * 1_000_000_000 + i128::from(t.1);
+        match self {
+            // The margin of an offset always counts against trusting a copy.
+            Self::Offset(0) => source < destination,
+            Self::Offset(offset) => nanos(source) - i128::from(offset) < nanos(destination),
+            Self::Unrelated => false,
+        }
+    }
 }
 
 impl Rules {
+    /// For listing one side only.
+    pub(super) fn none() -> Self {
+        Self {
+            quick: false,
+            copy: true,
+            clock: Clock::Unrelated,
+        }
+    }
+
+    /// Whether tags, permissions, or flags could still differ.
+    pub(super) fn needs_details(self, s: &Stamp, d: &Stamp) -> bool {
+        s.mode == d.mode && s.mtime == d.mtime && !self.details_match(s, d)
+    }
+
     fn quick_match(self, s: &Stamp, d: &Stamp) -> bool {
         self.quick && s.mtime == d.mtime
     }
@@ -444,15 +493,14 @@ impl Rules {
     /// Quick Mode trusts tags and permissions on a copy that is newer than
     /// the last change of any kind to its original. Edited tags change ctime.
     fn details_match(self, s: &Stamp, d: &Stamp) -> bool {
-        s.plain && d.plain || (self.quick && s.ctime < d.ctime)
+        s.plain && d.plain || (self.quick && self.clock.earlier(s.ctime, d.ctime))
     }
 
     pub(super) fn needs_open(self, s: &Stamp, d: &Stamp) -> bool {
         if self.copy || s.kind != d.kind || s.kind.skipped().is_some() || s.target != d.target {
             return false;
         }
-        let dated = s.mode == d.mode && s.mtime == d.mtime;
-        let details = dated && !self.details_match(s, d);
+        let details = self.needs_details(s, d);
         if s.kind != Kind::File {
             return details;
         }
@@ -468,6 +516,7 @@ impl<'a> Planner<'a> {
         Rules {
             quick: self.request.quick_mode && self.review.summary.quick_mode_available,
             copy: self.request.mode == Mode::Copy,
+            clock: self.clock,
         }
     }
 
@@ -495,19 +544,26 @@ impl<'a> Planner<'a> {
     fn walk(
         &mut self,
         ahead: &Ahead<'_>,
+        mut far: Option<&mut Far<'_>>,
         source: &Source,
         stream: Option<&OsStr>,
     ) -> io::Result<()> {
         // Anything that needs an exact snapshot still stops at the first error.
-        let exact = self.request.verify_content || self.request.mode == Mode::Copy;
+        let exact = self.request.verify_content || (self.request.mode == Mode::Copy && !self.far);
         let mut comparator = Comparator::default();
         while let Some(mut directory) = self.next(stream)? {
-            let slot = directory
-                .slot
-                .take()
-                .unwrap_or_else(|| Arc::new(request_slot(&directory)));
             self.cancel.reading(Some(&directory.path));
-            let pair = match ahead.take(&slot, &mut comparator) {
+            let taken = match &mut far {
+                Some(far) if directory.source.is_some() => far.take(&directory.path, ahead),
+                _ => {
+                    let slot = directory
+                        .slot
+                        .take()
+                        .unwrap_or_else(|| Arc::new(request_slot(&directory)));
+                    ahead.take(&slot, &mut comparator)
+                }
+            };
+            let pair = match taken {
                 Err(e)
                     if !exact
                         && !directory.path.as_os_str().is_empty()
@@ -549,7 +605,10 @@ impl<'a> Planner<'a> {
                     .map(|_| root.reopen(&directory.path))
                     .transpose()
             };
-            let left = (reopen(ahead.source, &directory.source)?, left);
+            let left = match far {
+                Some(_) => (None, left),
+                None => (reopen(ahead.source, &directory.source)?, left),
+            };
             let right = (reopen(ahead.destination, &directory.destination)?, right);
             self.comparisons = evidence;
             self.join(directory, left, right, source, ahead.destination)?;
@@ -560,7 +619,7 @@ impl<'a> Planner<'a> {
                 .iter_mut()
                 .rev()
                 .take(if roomy { ahead::WINDOW } else { 1 })
-                .filter(|d| d.slot.is_none())
+                .filter(|d| d.slot.is_none() && (far.is_none() || d.source.is_none()))
                 .map(|d| {
                     let slot = Arc::new(request_slot(d));
                     d.slot = Some(slot.clone());
@@ -619,6 +678,8 @@ impl<'a> Planner<'a> {
             last_report: std::time::Instant::now(),
             selected,
             excluded,
+            far: false,
+            clock: Clock::Offset(0),
             comparator: Comparator::default(),
             comparisons: HashMap::new(),
             pending: Vec::new(),
@@ -701,7 +762,7 @@ impl<'a> Planner<'a> {
         }
         // Reverse once across all windows to keep the global traversal order.
         self.pending[start..].reverse();
-        if source.is_remote() {
+        if source.is_remote() && !self.far {
             if let (Some(dir), Some(stamp)) = (dst, parent.destination) {
                 scan::check_dir(&dir, &stamp)?;
             }
@@ -717,7 +778,8 @@ impl<'a> Planner<'a> {
         source: &Source,
         scratch: &dyn Fn() -> io::Result<File>,
     ) -> io::Result<()> {
-        let remote = dst.filter(|_| source.is_remote() && self.request.mode != Mode::Copy);
+        let remote =
+            dst.filter(|_| source.is_remote() && !self.far && self.request.mode != Mode::Copy);
         let parallel = match (src, dst) {
             (Some(left), Some(right))
                 if cfg!(target_os = "macos")
@@ -1096,6 +1158,8 @@ impl<'a> Planner<'a> {
             Kind::File => {
                 let result = match evidence {
                     Some(evidence) => evidence,
+                    // Only a folder too large for memory has undecided files.
+                    None if self.far => return Ok((Replace, ContentMismatch, 0)),
                     None => compare_pair(
                         (
                             src.ok_or_else(|| io::Error::other("missing remote comparison"))?,
@@ -1120,6 +1184,9 @@ impl<'a> Planner<'a> {
             _ => unreachable!("special files are protected before content comparison"),
         };
         if matched == Skip && evidence.is_none() && !self.rules().details_match(s, d) {
+            if self.far {
+                return Ok((Metadata, reason, 0));
+            }
             if let (Some(src), Some(dst)) = (src, dst) {
                 if details_differ((src, dst), name, s, d) {
                     return Ok((Metadata, reason, 0));

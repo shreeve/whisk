@@ -401,7 +401,7 @@ impl Request {
             files.len() + roots().map(|f| f.items).sum::<usize>(),
             files.iter().map(|(_, s)| s.size).sum::<u64>() + roots().map(|f| f.bytes).sum::<u64>(),
         );
-        let job = Job::new(&source.fd, &destination.fd, cancel, planned, skipped);
+        let job = Job::new(Some(&source.fd), &destination.fd, cancel, planned, skipped);
         job.report();
         let tree = Tree {
             job: &job,
@@ -440,6 +440,8 @@ impl Request {
                 }
             }
         }
+        source.still_there()?;
+        destination.still_there()?;
         job.report();
         Ok(job.outcome())
     }
