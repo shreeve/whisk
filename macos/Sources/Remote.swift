@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct SSH: Equatable, Sendable {
     let config: String?
@@ -19,7 +20,7 @@ struct SSH: Equatable, Sendable {
             "-o", "ClearAllForwardings=yes", "-o", "UpdateHostKeys=no"
         ]
         if let dir = Self.controlDirectory {
-            options += ["-o", "ControlMaster=auto", "-o", "ControlPath=\(dir)/\(thunderbolt?.socket ?? "%C")", "-o", "ControlPersist=60"]
+            options += ["-o", "ControlMaster=auto", "-o", "ControlPath=\(dir)/\(thunderbolt?.socket ?? "%C")", "-o", "ControlPersist=3600"]
         }
         return options
     }
@@ -47,6 +48,12 @@ struct RemoteHost: Equatable, Sendable {
     private(set) var isThisMac: Bool
     private var bootSession: String?
     private(set) var master: SSHMaster?
+
+    /// The shared login expired or dropped, such as after sleep.
+    var connectionLost: Bool {
+        guard let master else { return false }
+        return (try? master.check()) == nil
+    }
 
     /// Ports belong in the SSH config.
     init?(_ name: String, ssh: SSH = SSH()) {
@@ -96,6 +103,7 @@ struct RemoteHost: Equatable, Sendable {
 
     private mutating func connectOnce(preferThunderbolt: Bool) async throws -> String {
         ssh.thunderbolt = nil
+        try await SSHMaster.settle()
         let script = #"printf 'PairSync\0%s\0%s' "$PWD" "$(\#(Self.sessionProbe))""#
         let fields = try await shell(script, connecting: true).components(separatedBy: "\0")
         guard fields.count == 3, fields[0].hasSuffix("PairSync"), fields[1].isAbsoluteFolder,
@@ -172,7 +180,7 @@ struct SSHMaster: Equatable, Sendable {
     let home: String
     let darwin: Bool
 
-    private static let lost = UserError("The pinned SSH connection is unavailable. Reconnect and preview again.")
+    private static let lost = UserError("The SSH connection closed. Try again to reconnect.")
 
     private static func run(_ script: String, control: String, host: String) async throws -> String {
         let args = ["-F", "/dev/null", "-S", control, "-oControlMaster=no", "-oBatchMode=yes",
@@ -210,6 +218,31 @@ struct SSHMaster: Equatable, Sendable {
         return parts.count == 2 && (1..<Int(IF_NAMESIZE)).contains(parts[1].utf8.count) &&
             parts[1].allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) } &&
             withUnsafeBytes(of: ipv6) { $0[0] == 0xfe && $0[1] & 0xc0 == 0x80 }
+    }
+
+    /// End the shared login now rather than when it expires. Does not wait.
+    func close() {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.arguments = ["-F", "/dev/null", "-S", control, "-O", "exit", "--", address]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        Self.closing.withLock { $0.append(self) }
+        try? process.run()
+    }
+
+    private static let closing = OSAllocatedUnfairLock(initialState: [SSHMaster]())
+
+    /// A login that is still closing accepts one more command and then drops it.
+    static func settle() async throws {
+        let masters = closing.withLock { list in
+            defer { list = [] }
+            return list
+        }
+        for master in masters {
+            for _ in 0..<100 where (try? master.check()) != nil { try await Task.sleep(for: .milliseconds(20)) }
+        }
     }
 
     func check() throws {

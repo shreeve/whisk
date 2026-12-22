@@ -2,14 +2,43 @@ import Observation
 import Sparkle
 import SwiftUI
 
+/// Quitting stops a transfer cleanly, and only after asking.
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    static weak var workspace: Workspace?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let workspace = Self.workspace, workspace.isWorking, !workspace.activity.isPreparing else { return .terminateNow }
+        if workspace.activity == .transferring {
+            let alert = NSAlert()
+            let action = workspace.transfer?.intent == .copy ? "copying" : "syncing"
+            alert.messageText = "Whisk is still \(action). Stop and quit?"
+            alert.informativeText = "Finished files stay in place. Run it again later to copy the rest."
+            alert.addButton(withTitle: "Keep Going")
+            alert.addButton(withTitle: "Stop and Quit")
+            guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+            workspace.cancel()
+        }
+        // Wait for the engine to remove the file it was writing.
+        Task {
+            while workspace.isWorking { try? await Task.sleep(for: .milliseconds(50)) }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+}
+
 @main
 struct WhiskMain: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var workspace: Workspace
     @AppStorage("appTheme") private var theme: AppTheme = .system
 
     init() {
         PairSyncImport.runIfNeeded()
-        _workspace = State(initialValue: Workspace())
+        let workspace = Workspace()
+        AppDelegate.workspace = workspace
+        _workspace = State(initialValue: workspace)
     }
 
     var body: some Scene {
@@ -17,6 +46,8 @@ struct WhiskMain: App {
             ContentView()
                 .environment(workspace)
                 .modifier(KeyboardFocus())
+                // Closing the only window quits. Leave that to Quit, which asks.
+                .windowDismissBehavior([.transferring, .stopping].contains(workspace.activity) ? .disabled : .automatic)
                 .onAppear { workspace.updates.start() }
                 .onChange(of: theme, initial: true) { theme.apply() }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
@@ -87,9 +118,14 @@ struct WhiskCommands: Commands {
         CommandMenu("Sync") {
             sync(.leftToRight)
             sync(.rightToLeft)
+            if workspace.keepsRecords { records }
+        }
+    }
+
+    @ViewBuilder private var records: some View {
             Divider()
             Button("Inspect Last Job") { workspace.inspectLastJob() }
-                .disabled(workspace.locked)
+                .disabled(workspace.locked || workspace.lastJob == nil)
             Button("Inspect Job by ID…") { workspace.requestInspection() }
                 .disabled(workspace.locked || !workspace.destination.isReady)
             if !workspace.outstandingJobs.isEmpty {
@@ -104,7 +140,6 @@ struct WhiskCommands: Commands {
             }
             Button("Show Recovery Files") { workspace.showRecoveryFiles() }
                 .disabled(workspace.locked)
-        }
     }
 
     private func selection(_ side: Side, all: Bool) -> some View {

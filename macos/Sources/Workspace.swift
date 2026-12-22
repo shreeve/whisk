@@ -22,7 +22,7 @@ enum SyncIntent {
 
     var actionName: String { self == .copy ? "Copy" : "Sync" }
 
-    static let quickHint = "Option-click skips review for additions. Changes to existing items require review on every connection."
+    static let quickHint = "Option-click copies new items right away. You still review changes to existing items."
 
     func actionTitle(count: Int, quick: Bool) -> String {
         if count == 0 { return quick ? "Sync Folder Now…" : "Sync Folder…" }
@@ -113,6 +113,8 @@ final class Workspace {
     private(set) var status = "Ready"
     private(set) var direction = SyncDirection.leftToRight
     var error: String?
+    /// A saved job that could not be found, which the person can drop from the menu.
+    private(set) var forgettable: WhiskRecord?
     var showingSettings = false
 
     var browserSize: BrowserSize {
@@ -209,6 +211,13 @@ final class Workspace {
 
     func browser(_ side: Side) -> FileBrowserViewModel { side == .left ? left : right }
 
+    /// Both panes can share one login, so close it only with the last of them.
+    func disconnect(_ side: Side) {
+        let pane = browser(side), other = side == .left ? right : left
+        if let master = pane.remote?.master, other.remote?.master?.control != master.control { master.close() }
+        pane.disconnect()
+    }
+
     func chooseDirection(_ value: SyncDirection) {
         guard !locked else { return }
         result = nil
@@ -270,6 +279,14 @@ final class Workspace {
     private func start(direction requested: SyncDirection?, intent: SyncIntent, skippingConfirmation: Bool = false) {
         let begin = ContinuousClock.now
         guard canPreview else { return }
+        // A login can drop while the window sits idle. Read the folder again
+        // on a new one, then carry on with the same request.
+        if let pane = [left, right].first(where: { $0.remote?.connectionLost == true }) {
+            pane.refresh { [weak self] in
+                self?.start(direction: requested, intent: intent, skippingConfirmation: skippingConfirmation)
+            }
+            return
+        }
         result = nil
         if let requested { direction = requested }
         do {
@@ -365,6 +382,19 @@ final class Workspace {
         (defaults.dictionary(forKey: "lastWhiskJob") as? [String: String]).flatMap(WhiskRecord.init(saved:))
     }
 
+    /// Only verified transfers, and jobs from earlier versions, keep records.
+    var keepsRecords: Bool { verifyContents || !outstandingJobs.isEmpty || lastJob != nil }
+
+    func dismissError() {
+        error = nil
+        forgettable = nil
+    }
+
+    func forget(_ record: WhiskRecord) {
+        outstandingJobs.removeAll { $0 == record }
+        log.append("Removed job \(record.id) from the list. Its files, if any, were left in place: \(record.recovery.displayPath)")
+    }
+
     func inspectLastJob() {
         guard !locked else { return }
         guard let record = lastJob else {
@@ -416,14 +446,21 @@ final class Workspace {
         do {
             inspect(id: record.id, target: try receiver(record), saved: record, manageCompleted: manageCompleted)
         } catch {
+            if record.host == nil { offerToForget(record) }
             self.error = error.localizedDescription
         }
+    }
+
+    private func offerToForget(_ record: WhiskRecord?) {
+        forgettable = record.flatMap { outstandingJobs.contains($0) ? $0 : nil }
     }
 
     private func inspect(id: String, target: SyncEndpoint, saved: WhiskRecord?, manageCompleted: Bool) {
         // A saved locator alone cannot distinguish Copy from Sync.
         let intent = result?.id == id && result?.destination == target ? result?.intent : nil
         launch(.inspectingJob) {
+            var found = false
+            defer { if !found, !Task.isCancelled { self.offerToForget(saved) } }
             let job = try WhiskJob()
             let storage: String
             if target.host != nil {
@@ -439,6 +476,7 @@ final class Workspace {
             self.log.append("Whisk job \(id) • \(target.label.displayPath) • \(storage.displayPath)")
             let receipt = try await job.inspect(target, recovery: storage, id: id, helper: self.whiskExecutable)
             let info = try await job.recoveryInfo()
+            found = true
             try Task.checkCancellation()
             if receipt.complete {
                 self.status = receipt.skippedCount == 0 ? "Whisk job completed" : receipt.completionTitle(for: intent)
@@ -624,7 +662,7 @@ final class Workspace {
             reduced.setting = current.setting
             self.sheet = .review(reduced)
             self.status = "Review remaining changes • No changes made"
-            self.log.append("Whisk • Remaining changes: \(summary.changes.formatted()) • Protected due to conflicts: \(summary.skippedConflicts.formatted())")
+            self.log.append("Whisk • Remaining changes: \(summary.changes.formatted()) • Skipped because of conflicts: \(summary.skippedConflicts.formatted())")
         }
     }
 
@@ -787,6 +825,7 @@ final class Workspace {
             explainRoute(request, ssh: receipt.ssh)
         } catch {
             destination.refresh()
+            if (error as? WhiskJob.Failure)?.cancelled == true { throw CancellationError() }
             throw error
         }
         let elapsed = (ContinuousClock.now - operationStart) / .seconds(1)
@@ -852,8 +891,11 @@ final class Workspace {
         // Only the native status timer needs a wall-clock date.
         operationStart = start
         started = Date().addingTimeInterval((start - .now) / .seconds(1))
+        // An idle Mac would otherwise sleep and drop the connection.
+        let awake = ProcessInfo.processInfo.beginActivity(options: .userInitiated, reason: "Whisk is working")
         job = Task {
             defer {
+                ProcessInfo.processInfo.endActivity(awake)
                 self.transfer = nil
                 self.activity = .idle
                 job = nil
@@ -901,5 +943,6 @@ final class Workspace {
         if let sheet { dismissSheet(id: sheet.id) }
         left.stop()
         right.stop()
+        for master in [left, right].compactMap({ $0.remote?.master }) { master.close() }
     }
 }

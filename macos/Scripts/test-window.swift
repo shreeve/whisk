@@ -581,7 +581,7 @@ struct Fixture {
                 }
                 let apply = try ui.element("review.apply")
                 try require(apply.attribute(kAXEnabledAttribute) as? Bool == !deleting, "Only deletions need another approval")
-                _ = try ui.element("review.warning", containing: "bypass the Trash")
+                _ = try ui.element("review.warning", containing: "do not go to the Trash")
                 let checkbox = try ui.element("review.deletions", containing: "Delete 1 extra item")
                 try require(checkbox.attribute(kAXValueAttribute) as? Bool == false, "Deletion approval must start unchecked")
                 let initial = try sheetFrame()

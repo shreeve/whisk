@@ -638,7 +638,8 @@ final class WhiskJobTests: XCTestCase {
             let entries = try fm.contentsOfDirectory(atPath: pending).sorted()
             if push {
                 let (fresh, profile, _) = try await fixture()
-                defer { fresh.stop() }
+                // Both share one SSH login, so leave it open for the first.
+                defer { fresh.left.stop(); fresh.right.stop() }
                 fresh.right.open(record.destination)
                 try await waitFor { fresh.canPreview }
                 XCTAssertTrue(fresh.outstandingJobs.isEmpty)

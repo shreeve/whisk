@@ -144,13 +144,15 @@ struct SettingsSheet: View {
                 option("Show hidden files", "⇧⌘. toggles both panes. Whole folders always include hidden items.",
                        $workspace.showHidden, id: "showHidden")
             }
-            card {
-                HStack {
-                    Label("Recovery files", systemImage: "folder").fontWeight(.semibold)
-                    Spacer()
-                    Button("Show in Finder") { workspace.showRecoveryFiles() }
-                        .buttonStyle(ActionStyle(.secondary, height: 30))
-                        .accessibilityIdentifier("settings.recovery")
+            if workspace.keepsRecords {
+                card {
+                    HStack {
+                        Label("Recovery files", systemImage: "folder").fontWeight(.semibold)
+                        Spacer()
+                        Button("Show in Finder") { workspace.showRecoveryFiles() }
+                            .buttonStyle(ActionStyle(.secondary, height: 30))
+                            .accessibilityIdentifier("settings.recovery")
+                    }
                 }
             }
         }
@@ -162,24 +164,24 @@ struct SettingsSheet: View {
             heading("File comparison")
             card {
                 option("Quick Mode",
-                       "Trust matching sizes and modification times where supported. Turn off to compare contents, including edits with restored timestamps.",
+                       "Files with the same size and date count as the same. Turn off to compare their contents too, which is slower.",
                        $workspace.quickMode, id: "quickMode")
                 Hairline()
                 option("Verify contents after transfer",
-                       "Reread copied files on both sides to compare checksums. This can take time on large transfers.",
+                       "Read every copied file again to check it. This is slower.",
                        $workspace.verifyContents, id: "verifyContents")
             }
             heading("Transfers")
             card {
-                option("Use a verified Thunderbolt data connection",
-                       "Whisk uses your SSH login for authentication and control. It can install a private helper in ~/.local/lib/pairsync on the other Mac.",
+                option("Use Thunderbolt when available",
+                       "Whisk logs in over SSH, adds a small helper to the other Mac, and sends the files over the cable.",
                        $workspace.useThunderboltData, id: "useWhisk")
                 Hairline()
                 option("Keep source items selected after a successful sync",
                        "Checks normally clear after a successful transfer. Interrupted transfers always keep them.",
                        $workspace.keepSelection, id: "keepSelection")
             }
-            Label("Whisk stores recovery data on the destination Mac. Deletions bypass the Trash. Keep a separate backup. You can open existing local archives in Finder.",
+            Label("Files that a sync deletes or replaces do not go to the Trash. Keep a separate backup.",
                   systemImage: "info.circle")
                 .foregroundStyle(Ink.secondary).fixedSize(horizontal: false, vertical: true)
         }
@@ -211,7 +213,7 @@ struct SettingsSheet: View {
                     }
                 }
                 if !updates.available {
-                    Text("Automatic updates are available in the signed distribution build.")
+                    Text("This copy of Whisk can’t update itself.")
                         .foregroundStyle(Ink.secondary)
                 }
             }

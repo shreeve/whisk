@@ -141,7 +141,7 @@ struct FileBrowserPane: View {
             icon("arrow.clockwise", "Refresh", action: pane.refresh)
             Ink.edge.frame(width: 1, height: 21).padding(.leading, 5).padding(.trailing, 12)
             Button {
-                if pane.remote != nil { pane.disconnect() } else { pane.beginConnection() }
+                if pane.remote != nil { workspace.disconnect(side) } else { pane.beginConnection() }
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: pane.remote == nil ? "terminal" : "lock")

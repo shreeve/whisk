@@ -364,7 +364,7 @@ struct DeleteSheet: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(folder ? "This removes the folder and all of its contents." : "This permanently removes the file.")
                             .fontWeight(.semibold).foregroundStyle(Ink.danger)
-                        Text("This SSH action bypasses the Trash. Whisk cannot undo it or recover the item.")
+                        Text("This deletes it right away, without using the Trash. You can’t undo it.")
                     }
                 } else {
                     Text(folder ? "The folder and its contents will move to the Trash. You can restore them in Finder."

@@ -14,9 +14,9 @@ extension WhiskRow {
         case "TypeMismatch": return "Different item types"
         case "Excluded": return "Excluded"
         case "Special": return "Special file"
-        case "ProtectedChild": return "Contains protected items"
-        case "HardLink": return "Hard links differ"
-        case "PrivilegedMode": return "Privileged permissions"
+        case "ProtectedChild": return "Contains skipped items"
+        case "HardLink": return "Shared files differ"
+        case "PrivilegedMode": return "Special permissions"
         case "Directory": return "Matching folder"
         case "LinkEqual": return "Same link target"
         case "LinkMismatch": return "Different link target"
@@ -25,8 +25,8 @@ extension WhiskRow {
         case "QuickMatch": return "Size and date match"
         case "HeadMismatch", "TailMismatch", "ContentMismatch": return "Contents differ"
         case "ContentEqual": return "Same contents"
-        case "SkippedConflict": return "Skipped conflict"
-        case "ConflictAlias": return "Linked to a conflict"
+        case "SkippedConflict": return "Skipped"
+        case "ConflictAlias": return "Linked to a skipped item"
         default: return reason
         }
     }
@@ -112,18 +112,22 @@ struct WhiskReviewSheet: View {
                 "Items in conflict can’t be synced. Skip them to continue with the rest."
         }
         if detailsOnly {
-            return "Only details such as dates or permissions will change. File contents stay the same.\(quietNotice)"
+            return "Only dates or permissions will change. File contents stay the same.\(quietNotice)"
         }
         if summary.requiresQuiet {
             if summary.deletions == 0 && summary.counts["Replace", default: 0] == 0 {
-                return "Whisk will update file or folder details in place. Existing file contents stay the same.\(quietNotice)"
+                return "Only dates or permissions of existing items will change. Their contents stay the same.\(quietNotice)"
             }
             let changes = summary.deletions == 0 ? "Replaced files" : "Replacements and deletions"
             let recount = review.requestedDeletions.map { $0 != summary.deletions } == true && consent.deletions == 0
-            return recount ? "The full count is \(summary.deletions.formatted()). Check the list, then confirm. \(changes) bypass the Trash." :
-                "\(changes) bypass the Trash.\(quietNotice)"
+            return recount ? "The full count is \(summary.deletions.formatted()). Check the list, then confirm. \(changes) do not go to the Trash." :
+                "\(changes) do not go to the Trash.\(quietNotice)"
         }
         if summary.skippedConflicts > 0 && summary.changes == 0 { return "No changes remain after skipping conflicts." }
+        if summary.changes == 0 && review.extras > 0 {
+            let extras = review.extras == 1 ? "1 extra item is" : "\(review.extras.formatted()) extra items are"
+            return "Nothing to update. \(extras) only in \(plan.destination.folderName)."
+        }
         if summary.changes == 0 { return "Everything matches." }
         return ""
     }
@@ -364,11 +368,11 @@ struct WhiskReviewSheet: View {
                 .foregroundStyle(danger ? Ink.danger : Ink.secondary)
             }
             if !plan.checksum && !summary.quickAvailable {
-                Text("Precise timestamps unavailable. Whisk compared file contents.").foregroundStyle(Ink.secondary)
+                Text("Dates were not exact enough, so Whisk compared the contents.").foregroundStyle(Ink.secondary)
             }
             if summary.skippedConflicts > 0 && summary.changes > 0 {
                 Toggle(summary.skippedConflicts == 1 ? "Skip the conflicting item and its contents." :
-                       "Skip \(summary.skippedConflicts.formatted()) conflicting items and affected hard links, including folder contents.", isOn: Binding(
+                       "Skip \(summary.skippedConflicts.formatted()) items in conflict, with everything inside or linked to them.", isOn: Binding(
                     get: { consent.skippedConflicts == summary.skippedConflicts },
                     set: { consent.skippedConflicts = $0 ? summary.skippedConflicts : 0 }
                 )).accessibilityIdentifier("review.confirmSkipped")
@@ -376,7 +380,7 @@ struct WhiskReviewSheet: View {
             if summary.conflicts == 0 {
                 if review.extras > 0 && review.intent != .copy { extras }
                 if summary.requiresEmptyConfirmation {
-                    Toggle("No source items remain in scope. Remove the reviewed destination items.", isOn: $consent.confirmEmpty)
+                    Toggle("The source is empty. Delete these items from the receiving folder anyway.", isOn: $consent.confirmEmpty)
                         .accessibilityIdentifier("review.empty")
                 }
             }
@@ -408,8 +412,8 @@ struct WhiskReviewSheet: View {
         .fontWeight(.semibold)
         .foregroundStyle(deleting ?? (summary.deletions > 0) ? Ink.danger : Ink.text)
         .lineLimit(1).truncationMode(.middle)
-        .help("Includes hidden items. Deleted items bypass the Trash.")
-        .accessibilityHint("Includes hidden items. Deleted items bypass the Trash.")
+        .help("Includes hidden items. Deleted items do not go to the Trash.")
+        .accessibilityHint("Includes hidden items. Deleted items do not go to the Trash.")
         .accessibilityIdentifier("review.deletions")
     }
 
@@ -427,6 +431,7 @@ struct WhiskReviewSheet: View {
             try Task.checkCancellation()
             page = result.rows
             next = result.next
+            failure = nil
         } catch {
             if !Task.isCancelled { failure = error.localizedDescription }
         }
@@ -612,10 +617,10 @@ struct SyncPromptView: View {
     private var warning: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(plan.mode == .mirror
-                 ? "Delete Extras is on. Review destination-only items before deleting them."
+                 ? "Delete Extras is on. You confirm before anything is deleted."
                  : "Sync can overwrite matching files. Extra items stay unless you choose to delete them.")
             if quick {
-                Text("Additions can start immediately. Changes to existing items require review.").fontWeight(.semibold)
+                Text("New items copy right away. You still review changes to existing items.").fontWeight(.semibold)
             } else {
                 Text("You’ll review the changes first.").foregroundStyle(Ink.secondary)
             }

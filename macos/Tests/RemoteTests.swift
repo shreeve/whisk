@@ -352,6 +352,20 @@ final class RemoteTests: XCTestCase {
         try await waitFor { pane.isReady }
         XCTAssertEqual(pane.path, pane.home)
         pane.selectAll()
+        // The login drops, as after sleep. The next folder opens on a new one.
+        let selection = pane.selection
+        try XCTUnwrap(pane.remote?.master).close()
+        try await waitFor { pane.remote?.connectionLost == true }
+        pane.refresh()
+        try await waitFor { pane.isReady }
+        XCTAssertNil(pane.loadError)
+        XCTAssertEqual(pane.selection, selection)
+        XCTAssertEqual(pane.remote?.connectionLost, false)
+        try XCTUnwrap(pane.remote?.master).close()
+        try await waitFor { pane.remote?.connectionLost == true }
+        pane.open(subfolder.path)
+        try await waitFor { pane.isReady }
+        XCTAssertEqual(pane.path, subfolder.path)
         pane.disconnect()
         XCTAssertTrue(pane.visibleItems.isEmpty)
         XCTAssertTrue(pane.displayedSelection.isEmpty)

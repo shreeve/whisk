@@ -105,8 +105,11 @@ struct ContentView: View {
                 case .deletion(let request): DeleteSheet(request: request)
                 }
             }
-            .alert("Whisk", isPresented: Binding(get: { workspace.error != nil }, set: { _ in workspace.error = nil })) {
-                Button("OK") {}
+            .alert("Whisk", isPresented: Binding(get: { workspace.error != nil }, set: { _ in workspace.dismissError() })) {
+                if let record = workspace.forgettable {
+                    Button("Remove from List", role: .destructive) { workspace.forget(record) }
+                }
+                Button("OK", role: .cancel) {}
             } message: {
                 Text(Self.explain(workspace.error ?? ""))
             }
@@ -156,11 +159,11 @@ struct SyncOptions: View {
         HStack(spacing: 15) {
             Toggle("Quick Mode", isOn: $workspace.quickMode)
                 .foregroundStyle(Ink.text)
-                .help("Trust matching sizes and precise modification times where supported. This can miss edits with restored timestamps. Turn off to compare contents.")
+                .help("Files with the same size and date count as the same. Turn off to compare their contents too.")
                 .accessibilityIdentifier("quickMode")
             Toggle("Delete Extras", isOn: $workspace.deleteExtras)
                 .foregroundStyle(workspace.deleteExtras ? Ink.danger : Ink.text)
-                .help("Review removals within the sync scope. Copy only adds missing items.")
+                .help("Also delete items that are only in the receiving folder. You confirm first.")
                 .accessibilityIdentifier("deleteExtras")
         }
         .toggleStyle(.checkbox)

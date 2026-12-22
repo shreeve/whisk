@@ -13,8 +13,8 @@ final class ViewTests: XCTestCase {
         XCTAssertEqual(label("Skip", "QuickMatch"), "Size and date match")
         XCTAssertEqual(label("Metadata", "QuickMatch"), "Dates or permissions")
         XCTAssertEqual(label("Metadata", "Directory"), "Dates or permissions")
-        XCTAssertEqual(label("Conflict", "PrivilegedMode"), "Privileged permissions")
-        XCTAssertEqual(label("Protect", "ConflictAlias"), "Linked to a conflict")
+        XCTAssertEqual(label("Conflict", "PrivilegedMode"), "Special permissions")
+        XCTAssertEqual(label("Protect", "ConflictAlias"), "Linked to a skipped item")
         XCTAssertEqual(label("Replace", "TailMismatch"), "Contents differ")
         XCTAssertEqual(label("Conflict", "Unknown"), "Unknown")
     }

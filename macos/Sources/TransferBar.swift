@@ -38,7 +38,7 @@ struct TransferResult {
     var title: String {
         if unpublished { return "Destination unchanged" }
         guard let receipt, receipt.complete else { return "Check the destination" }
-        if matched { return "Everything matches" }
+        if matched { return reviewed?.extras ?? 0 > 0 ? "Nothing to update" : "Everything matches" }
         return receipt.completionTitle(for: intent)
     }
     /// A comparison that found nothing to do.
@@ -431,7 +431,7 @@ final class TransferLog {
             append(WhiskReceipt.sourceWarning + " Review the source before syncing again.", isError: true)
         }
         if receipt.skippedConflicts > 0 {
-            append("Skipped due to conflicts: \(receipt.skippedConflicts.formatted())", isError: true)
+            append("Skipped because of conflicts: \(receipt.skippedConflicts.formatted())", isError: true)
         }
         append(receipt.skipped.map { "Skipped " + $0.description }, isError: false)
     }
@@ -453,7 +453,7 @@ struct LogPanel: View {
             HStack {
                 Label("Sync log", systemImage: "terminal").fontWeight(.medium)
                 if log.omitted > 0 {
-                    Text("\(log.omitted) lines omitted").foregroundStyle(.secondary)
+                    Text("\(log.omitted) earlier lines not shown").foregroundStyle(.secondary)
                 }
                 Spacer()
                 if let report = log.skippedReport {

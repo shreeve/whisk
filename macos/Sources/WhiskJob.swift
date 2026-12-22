@@ -67,7 +67,7 @@ struct SyncPlan: Equatable, Sendable {
         switch scope {
         case .folder:
             if mode == .mirror && destination.dir == "/" {
-                throw UserError("Can't mirror an entire folder to the filesystem root.")
+                throw UserError("Whisk can’t sync a whole folder with extras deleted onto the top level of a disk.")
             }
         case .selection(let names):
             guard !names.isEmpty, names.allSatisfy(\.isItemName), Set(names).count == names.count else {
@@ -240,11 +240,20 @@ struct SkippedItem: Equatable, Sendable, Decodable {
 
         /// The destination is missing something that a person may want to fix.
         var needsAttention: Bool { [.denied, .taken, .exists, .failed].contains(self) }
+        var label: String {
+            switch self {
+            case .pipe, .socket, .character, .block: "special file (\(rawValue))"
+            case .changed: "changed while copying"
+            case .missing: "no longer there"
+            case .conflictAlias: "linked to a conflict"
+            default: rawValue
+            }
+        }
     }
 
     let path: String
     let kind: Kind
-    var description: String { "\(kind.rawValue)  ·  \(path.displayPath)" }
+    var description: String { "\(kind.label)  ·  \(path.displayPath)" }
 }
 
 struct WhiskReceipt: Decodable, Sendable, Equatable {
@@ -256,7 +265,11 @@ struct WhiskReceipt: Decodable, Sendable, Equatable {
     let complete, pending: Bool
     /// A copy between Macs sent its data over SSH.
     var ssh: Bool? = nil
-    var needsReview: Bool { sourceChanged || skippedConflicts > 0 || skipped.contains { $0.kind.needsAttention } }
+    /// Covers every skipped item. `skipped` holds only the last of them.
+    var leftOut: Bool? = nil
+    var needsReview: Bool {
+        sourceChanged || skippedConflicts > 0 || leftOut == true || skipped.contains { $0.kind.needsAttention }
+    }
 
     var publicationSummary: String {
         // An unfinished folder scan can report just the approved root and

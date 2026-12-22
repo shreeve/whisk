@@ -729,13 +729,23 @@ fn receipt(outcome: &CopyOutcome) -> Value {
         .skipped
         .iter()
         .any(|s| matches!(s.kind, "changed source" | "missing source"));
+    let left_out = outcome.skipped.iter().any(|s| {
+        matches!(
+            s.kind,
+            crate::Skipped::DENIED
+                | crate::Skipped::EXISTS
+                | "changed at the destination"
+                | "could not copy"
+        )
+    });
     let skipped = skipped_rows(&outcome.skipped[count.saturating_sub(256)..]);
     json!({
         "planned": outcome.planned, "bytes": outcome.bytes_to_copy,
         "published": outcome.published, "publishedBytes": outcome.published_bytes,
         "staged": outcome.staged, "uncertain": outcome.uncertain,
         "complete": outcome.complete(), "pending": outcome.pending, "skipped": skipped,
-        "skippedCount": count, "skippedConflicts": conflicts, "sourceChanged": changed
+        "skippedCount": count, "skippedConflicts": conflicts, "sourceChanged": changed,
+        "leftOut": left_out
     })
 }
 

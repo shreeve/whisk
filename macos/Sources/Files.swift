@@ -107,6 +107,7 @@ func listLocal(_ dir: String) async throws -> [FileItem] {
         if name == "." || name == ".." { continue }
         var info = stat()
         guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT { continue } // Removed while the folder was read.
             throw POSIXError(.init(rawValue: errno) ?? .EIO)
         }
         let type = info.st_mode & S_IFMT

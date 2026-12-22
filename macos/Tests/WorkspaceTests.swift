@@ -1639,4 +1639,64 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertNotNil(ws.error)
         XCTAssertEqual(try String(contentsOfFile: item.path, encoding: .utf8), "replacement")
     }
+
+    func testCancellingASyncThatHasStartedIsNotAnError() async throws {
+        let ws = try await workspace()
+        defer { ws.stop() }
+        for d in 0..<40 {
+            try createFolder(ws.left.path + "/d\(d)")
+            for f in 0..<250 { try write(ws.left.path + "/d\(d)/f\(f)", "x\(f)") }
+        }
+        ws.left.refresh()
+        try await waitFor { ws.canPreview }
+        ws.left.selectAll()
+        ws.preview()
+        try await waitFor { !ws.isWorking }
+        let review = try XCTUnwrap(ws.review, ws.error ?? "")
+        ws.apply(review)
+        try await waitFor { (review.job.progress()?.published ?? 0) > 100 }
+        ws.cancel()
+        try await waitFor { !ws.isWorking }
+        XCTAssertNil(ws.error)
+        XCTAssertTrue(ws.statusNeedsAttention)
+    }
+
+    func testAnUnreadableFileBehindManySkipsNeedsAttention() async throws {
+        let ws = try await workspace()
+        defer { ws.stop() }
+        let dir = ws.left.path + "/dir"
+        try createFolder(dir)
+        try write(dir + "/a-secret", "x")
+        XCTAssertEqual(chmod(dir + "/a-secret", 0), 0)
+        for i in 0..<300 { XCTAssertEqual(mkfifo(dir + "/pipe\(i)", 0o600), 0) }
+        ws.left.refresh()
+        try await waitFor { ws.canPreview }
+        ws.left.toggle(try XCTUnwrap(ws.left.items.first { $0.name == "dir" }))
+        ws.copySelection(skippingConfirmation: true)
+        try await waitFor { !ws.isWorking }
+        let result = try XCTUnwrap(ws.transferResult)
+        XCTAssertEqual(result.skippedCount, 301)
+        XCTAssertTrue(result.needsAttention)
+        XCTAssertFalse(ws.left.selection.isEmpty)
+    }
+
+    func testAJobThatCannotBeFoundCanBeRemovedFromTheList() async throws {
+        let key = "WhiskTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: key))
+        addTeardownBlock { UserDefaults.standard.removePersistentDomain(forName: key) }
+        defaults.set([["id": String(repeating: "a", count: 32), "destination": "/private/var/empty/gone",
+                       "recovery": "/private/var/empty/gone-recovery"]], forKey: "outstandingWhiskJobs")
+        let ws = try await workspace(defaults: defaults)
+        defer { ws.stop() }
+        let record = try XCTUnwrap(ws.outstandingJobs.first)
+        try await waitFor { ws.canPreview }
+        ws.inspectJob(record)
+        try await waitFor { !ws.isWorking }
+        XCTAssertNotNil(ws.error)
+        XCTAssertEqual(ws.forgettable, record)
+        ws.forget(record)
+        ws.dismissError()
+        XCTAssertTrue(ws.outstandingJobs.isEmpty)
+        XCTAssertNil(ws.forgettable)
+    }
 }

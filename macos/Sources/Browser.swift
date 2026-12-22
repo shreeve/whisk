@@ -47,7 +47,7 @@ final class FileBrowserViewModel {
     /// Display only. Navigation invalidates the working set immediately, but
     /// presents the last complete listing until its replacement can be drawn.
     private struct Listing {
-        let endpoint: SyncEndpoint
+        var endpoint: SyncEndpoint
         let items: [FileItem]
         let rows: [FileItem]
         let selection: Set<String>
@@ -61,6 +61,7 @@ final class FileBrowserViewModel {
     private var loadingFrom: UUID?
     private var showHidden: Bool
     private var remoteHome = "/"
+    @ObservationIgnored private var preferThunderbolt = true
     private var localPath: String
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var indicatorTask: Task<Void, Never>?
@@ -314,10 +315,11 @@ final class FileBrowserViewModel {
         }
         loadTask = Task { [weak self] in
             do {
-                let listed = if let host = next.host { try await host.list(next.dir) }
+                let listed = if let host = next.host { try await self?.list(next, on: host) ?? [] }
                              else { try await listLocal(next.dir) }
                 try Task.checkCancellation()
                 guard let self else { return }
+                let next = endpoint
                 items = listed
                 if restoringSelection, let previous, previous.endpoint == next {
                     selection = previous.selection
@@ -331,7 +333,7 @@ final class FileBrowserViewModel {
                 items = []
                 rows = []
                 // A failed return has no other listing to fall back to.
-                if let previous, previous.endpoint == next {
+                if let previous, previous.endpoint == endpoint {
                     selectionNeedsReview = previous.selectionNeedsReview || !previous.selection.isEmpty
                     self.previous = nil
                 }
@@ -339,7 +341,7 @@ final class FileBrowserViewModel {
                 selection = []
                 hasListing = previous != nil
                 navigationNotice = nil
-                loadError = FolderFailure(next, error: error)
+                loadError = FolderFailure(endpoint, error: error)
             }
             self?.indicatorTask?.cancel()
             self?.showsLoadingIndicator = false
@@ -350,6 +352,25 @@ final class FileBrowserViewModel {
     }
 
     // MARK: - Connection
+
+    /// Log in again when the connection has dropped, then read the same folder.
+    /// Only a listing does this. A transfer keeps the connection it started on.
+    private func list(_ next: SyncEndpoint, on host: RemoteHost) async throws -> [FileItem] {
+        if !host.connectionLost {
+            do { return try await host.list(next.dir) }
+            catch {
+                try Task.checkCancellation()
+                guard host.connectionLost else { throw error }
+            }
+        }
+        var fresh = host
+        let home = try await fresh.connect(preferThunderbolt: preferThunderbolt)
+        try Task.checkCancellation()
+        remoteHome = home
+        endpoint = SyncEndpoint(host: fresh, dir: next.dir)
+        if let previous { self.previous?.endpoint = SyncEndpoint(host: fresh, dir: previous.endpoint.dir) }
+        return try await fresh.list(next.dir)
+    }
 
     func beginConnection() {
         guard remote == nil else { return }
@@ -365,6 +386,7 @@ final class FileBrowserViewModel {
             return
         }
         isConnecting = true
+        self.preferThunderbolt = preferThunderbolt
         connectError = nil
         connectTask = Task { [weak self] in
             do {
