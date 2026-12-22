@@ -97,6 +97,10 @@ final class ProgressTests: XCTestCase {
         XCTAssertEqual(end.bytes, 4)
         XCTAssertEqual(end.published, 1)
         XCTAssertEqual(end.entries, 1)
+        let recheck = WhiskProgress(phase: .preparing, entries: 3, published: 0, bytes: 10, processed: 0)
+        XCTAssertNil(recheck.displayFraction(streamingCopy: false))
+        XCTAssertEqual(recheck.displayFraction(streamingCopy: false, reviewed: 4), 0.75)
+        XCTAssertEqual(recheck.displayFraction(streamingCopy: false, reviewed: 2), 1)
         XCTAssertEqual(WhiskProgress(phase: .staging, entries: 8, published: 0, bytes: 10, processed: 3).fraction, 0.3)
         XCTAssertEqual(WhiskProgress(phase: .publishing, entries: 8, published: 6, bytes: 10, processed: 10).fraction, 0.75)
     }

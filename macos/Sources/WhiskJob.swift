@@ -330,8 +330,10 @@ struct WhiskProgress: Decodable, Sendable, Equatable {
 
     // All bytes are staged before a streaming folder's final checks.
     // Its single rename has no intermediate published count.
-    func displayFraction(streamingCopy: Bool) -> Double? {
-        streamingCopy ? nil : fraction
+    // The recheck before applying knows its total from the reviewed rows.
+    func displayFraction(streamingCopy: Bool, reviewed: Int = 0) -> Double? {
+        if phase == .preparing, reviewed > 0 { return min(1, Double(entries) / Double(reviewed)) }
+        return streamingCopy ? nil : fraction
     }
 }
 

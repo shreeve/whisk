@@ -199,10 +199,14 @@ struct TransferBar: View {
                         .fixedSize()
                         .accessibilityIdentifier("transfer.engine")
                 }
-                ProgressView(value: activity == .transferring ? workspace.transferProgress?.displayFraction(streamingCopy: streamingCopy) : nil)
+                let fraction = activity == .transferring ? workspace.transferProgress?.displayFraction(
+                    streamingCopy: streamingCopy, reviewed: workspace.transfer?.summary.rows ?? 0) : nil
+                ProgressView(value: fraction)
                     .tint(Ink.accent)
                     .progressViewStyle(.linear)
                     .accessibilityLabel(title)
+                    // A moving bar can keep its last frame when it gains a value. Start a new one.
+                    .id(fraction == nil)
                 if activity.canCancel {
                     Button { workspace.cancel() } label: {
                         Label("Cancel", systemImage: "xmark")
