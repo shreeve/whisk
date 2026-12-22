@@ -3,7 +3,7 @@
 //! receiver never allocates a buffer proportional to the fork length.
 use crate::job::Cancellation;
 use crate::ssh::wire::read;
-use crate::sync::stage::metadata;
+use crate::sync::files::metadata;
 #[cfg(target_os = "macos")]
 use metadata::darwin::{self, Acl};
 use rustix::fs;
@@ -58,7 +58,7 @@ impl Record {
         let (names, mut record) = {
             use std::os::macos::fs::MetadataExt;
             let mut names = names;
-            let flags = darwin::portable_flags(file, _stat.st_flags())?;
+            let flags = darwin::portable_flags(_stat.st_flags());
             let record = Self {
                 flags,
                 acl: Acl::read(file)?
@@ -179,34 +179,44 @@ impl Record {
     }
 }
 
-/// The same canonical bytes as send for a known-plain regular file.
-pub(super) fn plain_digest() -> u128 {
-    static EMPTY: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
-    *EMPTY.get_or_init(|| {
-        let mut bytes = Vec::with_capacity(HEADER + 4);
-        Record::default().write(&mut bytes, 1).unwrap();
-        bytes.extend_from_slice(b"MEND");
-        xxhash_rust::xxh3::xxh3_128(&bytes)
-    })
+/// Details of one item, read but not yet sent.
+pub(super) struct Outgoing<'a> {
+    file: &'a File,
+    record: Record,
+    kind: u8,
 }
 
-/// The caller checks the source stamp and sends the enclosing completion tag.
-pub(in crate::sync) fn send(w: &mut impl Write, file: &File) -> io::Result<()> {
-    let stat = file.metadata()?;
-    let kind = kind(&stat, None)?;
-    let record = Record::capture(file, &stat)?;
-    record.write(w, kind)?;
-    #[cfg(target_os = "macos")]
-    {
-        let size = record.fork as usize;
-        let mut buf = vec![0; darwin::CHUNK.min(size)];
-        for offset in (0..size).step_by(darwin::CHUNK) {
-            let chunk = &mut buf[..darwin::CHUNK.min(size - offset)];
-            darwin::read_chunk(file, offset, chunk)?;
-            w.write_all(chunk)?;
-        }
+impl<'a> Outgoing<'a> {
+    pub(super) fn new(file: &'a File) -> io::Result<Self> {
+        let stat = file.metadata()?;
+        Ok(Self {
+            file,
+            record: Record::capture(file, &stat)?,
+            kind: kind(&stat, None)?,
+        })
     }
-    w.write_all(b"MEND")
+
+    /// Too much to hold in memory for many files at once.
+    pub(super) fn large(&self) -> bool {
+        self.record.fork > 64 * 1024
+    }
+
+    pub(super) fn write(&self, w: &mut impl Write) -> io::Result<()> {
+        self.record.write(w, self.kind)?;
+        #[cfg(target_os = "macos")]
+        {
+            let size = self.record.fork as usize;
+            let mut buf = vec![0; darwin::CHUNK.min(size)];
+            for offset in (0..size).step_by(darwin::CHUNK) {
+                let chunk = &mut buf[..darwin::CHUNK.min(size - offset)];
+                darwin::read_chunk(self.file, offset, chunk)?;
+                w.write_all(chunk)?;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        let _ = self.file;
+        w.write_all(b"MEND")
+    }
 }
 
 // Pin the descriptor version before the first blocking request or reply.
@@ -250,19 +260,6 @@ impl<'a> Destination<'a> {
     }
 }
 
-/// MEND terminates the record. Only the enclosing reply confirms the source
-/// stayed valid. No part of the record may be installed before that check.
-pub(super) fn receive_checked<R: Read>(
-    r: &mut R,
-    destination: Destination<'_>,
-    cancel: &Cancellation,
-    finish: impl FnOnce(&mut R) -> io::Result<()>,
-) -> io::Result<()> {
-    let incoming = Incoming::read(r, destination.kind)?;
-    finish(r)?;
-    incoming.apply(destination, cancel)
-}
-
 // Only complete records may leave the ordered reader. A resource fork
 // remains spooled, independent of the regular file's payload size.
 pub(super) struct Incoming {
@@ -273,12 +270,6 @@ pub(super) struct Incoming {
 }
 
 impl Incoming {
-    pub(super) fn large(&self) -> bool {
-        self.wanted.fork != 0
-            || self.wanted.attrs.len() > 64
-            || self.wanted.attrs.values().map(Vec::len).sum::<usize>() > 65_536
-    }
-
     /// Access rules could hide a folder's contents from its owner.
     pub(super) fn guarded(&self) -> bool {
         !self.wanted.acl.is_empty()
@@ -328,8 +319,6 @@ impl Incoming {
         destination: Destination<'_>,
         cancel: &Cancellation,
     ) -> io::Result<()> {
-        #[cfg(feature = "profile-sync")]
-        let _timer = crate::profile::Timer::start(&crate::profile::METADATA_APPLY_NS);
         if self.kind != destination.kind {
             return Err(invalid());
         }
@@ -408,9 +397,12 @@ mod tests {
     use tempfile::NamedTempFile;
 
     fn receive(r: &mut impl Read, file: &File) -> io::Result<()> {
-        receive_checked(r, Destination::new(file)?, &Cancellation::default(), |_| {
-            Ok(())
-        })
+        let destination = Destination::new(file)?;
+        Incoming::read(r, destination.kind)?.apply(destination, &Cancellation::default())
+    }
+
+    fn send(w: &mut impl Write, file: &File) -> io::Result<()> {
+        Outgoing::new(file)?.write(w)
     }
 
     fn encoded(file: &File) -> io::Result<Vec<u8>> {
@@ -449,15 +441,6 @@ mod tests {
             assert!(receive(&mut bytes.as_slice(), dest.as_file()).is_err());
             assert_eq!(dest.as_file().metadata()?.st_flags(), expected);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn plain_digest_matches_streamed_empty_record() -> io::Result<()> {
-        let file = NamedTempFile::new()?;
-        let mut hash = xxhash_rust::xxh3::Xxh3Default::new();
-        hash.update(&encoded(file.as_file())?);
-        assert_eq!(plain_digest(), hash.digest128());
         Ok(())
     }
 
@@ -724,7 +707,7 @@ mod tests {
                 let name = path.file_name().unwrap();
                 if suffix == "-link" {
                     let stamp = crate::sync::scan::lookup(&pin, name)?;
-                    crate::sync::stage::open_link(&pin, name, &stamp)
+                    crate::sync::files::open_link(&pin, name, &stamp)
                 } else {
                     File::open(path)
                 }

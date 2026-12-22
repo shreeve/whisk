@@ -8,11 +8,11 @@
 //! Each reply is read in full before the next request, so neither side can
 //! fill a pipe while the other does the same.
 use super::*;
-use crate::job::Progress;
 use crate::sync::ahead::{Ahead, Pair, Slot, WINDOW};
 use crate::sync::compare::{rounds, Comparator, Comparison};
 use crate::sync::plan::{Clock, Rules};
-use std::collections::{HashMap, HashSet, VecDeque};
+use source::Included;
+use std::collections::{HashMap, VecDeque};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -27,6 +27,7 @@ const DETAILS: u8 = 1 << 3;
 const LISTED: u8 = 1;
 const GONE: u8 = 2;
 const DENIED: u8 = 3;
+const EVICTED: u8 = 4;
 
 fn now() -> i64 {
     SystemTime::now()
@@ -42,33 +43,6 @@ fn descends(stamp: &Stamp) -> bool {
     stamp.kind == Kind::Dir && !stamp.privileged_mode()
 }
 
-/// Names that take part in the comparison.
-struct Names<'a> {
-    selected: Option<HashSet<&'a OsStr>>,
-    excluded: HashSet<&'a OsStr>,
-}
-
-impl<'a> Names<'a> {
-    fn new(req: &'a Request) -> Self {
-        let set = |names: &'a [OsString]| names.iter().map(OsString::as_os_str).collect();
-        Self {
-            selected: match &req.scope {
-                Scope::All => None,
-                Scope::Selected(names) => Some(set(names)),
-            },
-            excluded: set(&req.excluded),
-        }
-    }
-
-    fn selects(&self, parent: &Path, name: &OsStr) -> bool {
-        !parent.as_os_str().is_empty() || self.selected.as_ref().map_or(true, |s| s.contains(name))
-    }
-
-    fn enters(&self, parent: &Path, name: &OsStr) -> bool {
-        self.selects(parent, name) && !self.excluded.contains(name)
-    }
-}
-
 // The source.
 
 struct Pending {
@@ -80,16 +54,13 @@ struct Pending {
 /// Answer one comparison, from TREE until TEND.
 pub(super) fn serve(
     root: &Root,
-    directories: &mut tree::Tree,
     io: &mut Connection,
     req: &Request,
     cancel: &Cancellation,
 ) -> io::Result<()> {
-    *directories = tree::Tree::default();
     send(io, b"TREE", &now().to_be_bytes())?;
-    let names = Names::new(req);
-    let scratch = || root.scratch();
-    let ahead = Ahead::new(root, root, cancel, Rules::none(), &scratch);
+    let names = Included::new(req);
+    let ahead = Ahead::new(root, root, cancel, Rules::none());
     ahead.run(|| {
         let top = Slot::new(Path::new(""), Some(&root.initial), None);
         let mut pending = vec![Pending {
@@ -101,14 +72,9 @@ pub(super) fn serve(
         loop {
             cancel.check()?;
             match &tag(io)? {
-                b"PROG" => {
-                    let p = progress(io)?;
-                    if io.is_client() {
-                        cancel.report(p);
-                    }
-                }
+                b"PROG" => progress(io, cancel)?,
                 b"MORE" => {
-                    let data = window(&ahead, &names, directories, &mut pending, &mut comparator)?;
+                    let data = window(&ahead, &names, &mut pending, &mut comparator)?;
                     io.write_all(&data)?;
                     io.flush()?;
                 }
@@ -133,25 +99,9 @@ pub(super) fn serve(
     })
 }
 
-fn progress(io: &mut Connection) -> io::Result<Progress> {
-    let phase = wire::read::<1>(io)?[0];
-    let p = Progress {
-        entries: number(io)? as usize,
-        bytes: number(io)?,
-        processed: number(io)?,
-        published: number(io)? as usize,
-        ..Progress::default()
-    };
-    if phase != p.phase as u8 || (p.bytes, p.processed, p.published) != (0, 0, 0) {
-        return Err(invalid());
-    }
-    Ok(p)
-}
-
 fn window(
     ahead: &Ahead<'_>,
-    names: &Names<'_>,
-    directories: &mut tree::Tree,
+    names: &Included<'_>,
     pending: &mut Vec<Pending>,
     comparator: &mut Comparator,
 ) -> io::Result<Vec<u8>> {
@@ -168,6 +118,7 @@ fn window(
                 data.push(match e.kind() {
                     io::ErrorKind::NotFound => GONE,
                     io::ErrorKind::PermissionDenied => DENIED,
+                    _ if e.raw_os_error() == Some(libc::EDEADLK) => EVICTED,
                     _ => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
                 });
                 put_path(&mut data, &path)?;
@@ -191,7 +142,6 @@ fn window(
                 put_stamp(&mut data, stamp)?;
                 if descends(stamp) && names.enters(&path, name) {
                     let path = path.join(name);
-                    directories.remember(&path, stamp)?;
                     pending.push(Pending {
                         slot: Arc::new(Slot::new(&path, Some(stamp), None)),
                         path,
@@ -228,7 +178,7 @@ struct Question {
 impl Question {
     fn read(io: &mut Connection) -> io::Result<Self> {
         let path = path(io)?;
-        tree::validate(&path)?;
+        scan::check_path(&path)?;
         Ok(Self {
             path,
             size: number(io)?,
@@ -266,8 +216,8 @@ fn digest(
         if ask.rounds & DETAILS != 0 {
             let live = scan::lookup(&dir, name)?;
             let mut data = Vec::new();
-            if let Some(file) = payload::metadata_file(&dir, name, &live)? {
-                attrs::send(&mut data, &file)?;
+            if let Some(file) = files::metadata_file(&dir, name, &live)? {
+                attrs::Outgoing::new(&file)?.write(&mut data)?;
             }
             answer.push(xxhash_rust::xxh3::xxh3_128(&data));
         }
@@ -297,11 +247,10 @@ fn digests(
         }
         Ok(done)
     };
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
     let mut answers: Vec<Option<Vec<u128>>> = Vec::new();
     answers.resize_with(asked.len(), || None);
     std::thread::scope(|scope| -> io::Result<()> {
-        let others: Vec<_> = (1..threads.min(asked.len().div_ceil(4)))
+        let others: Vec<_> = (1..threads().min(asked.len().div_ceil(4)))
             .map(|_| scope.spawn(work))
             .collect();
         let mut result = work();
@@ -326,6 +275,8 @@ fn digests(
 
 struct Frame {
     path: PathBuf,
+    /// The destination has this folder too, and `pair` includes it.
+    shared: bool,
     pair: io::Result<Pair>,
 }
 
@@ -342,7 +293,7 @@ struct Open {
 
 pub(in crate::sync) struct Far<'a> {
     source: &'a Source,
-    names: Names<'a>,
+    names: Included<'a>,
     rules: Rules,
     comparator: Comparator,
     /// Folders on both sides, with a reader that may already be at work.
@@ -359,11 +310,12 @@ impl<'a> Far<'a> {
             expect(io, b"TREE")?;
             let theirs = i64::from_be_bytes(wire::read(io)?);
             let after = now();
-            // Allow for the reply's travel time and coarse clocks.
+            // Allow for the reply's travel time and coarse clocks. A change at
+            // the source then seems later than it was, never earlier.
             let offset = theirs.saturating_sub(before / 2 + after / 2);
             let margin = (after - before).max(0).saturating_add(1_000_000_000);
             Ok(if offset.abs() < SKEW {
-                Clock::Offset(offset.saturating_add(margin))
+                Clock::Offset(offset.saturating_sub(margin))
             } else {
                 Clock::Unrelated
             })
@@ -380,7 +332,7 @@ impl<'a> Far<'a> {
         source.channel()?.with(|io| send(io, b"MORE", &[]))?;
         Ok(Self {
             source,
-            names: Names::new(req),
+            names: Included::new(req),
             rules,
             comparator: Comparator::default(),
             shared: HashMap::from([(PathBuf::new(), Arc::new(top))]),
@@ -393,15 +345,27 @@ impl<'a> Far<'a> {
         if self.more {
             return Err(invalid());
         }
-        self.source.channel()?.check(b"TEND", &[])
+        self.source.channel()?.with(|io| {
+            send(io, b"TEND", &[])?;
+            expect(io, b"OKAY")
+        })
     }
 
     /// The planner skips folders below a conflict. Everything else arrives in
     /// the order that it asks.
-    pub(in crate::sync) fn take(&mut self, path: &Path, ahead: &Ahead<'_>) -> io::Result<Pair> {
+    pub(in crate::sync) fn take(
+        &mut self,
+        path: &Path,
+        shared: bool,
+        ahead: &Ahead<'_>,
+    ) -> io::Result<Pair> {
         loop {
             while let Some(frame) = self.frames.pop_front() {
                 if frame.path.as_os_str() == path.as_os_str() {
+                    // Never mistake a folder that was not read for an empty one.
+                    if frame.pair.is_ok() && frame.shared != shared {
+                        return Err(invalid());
+                    }
                     return frame.pair;
                 }
             }
@@ -448,31 +412,45 @@ impl<'a> Far<'a> {
                                 return Err(invalid());
                             }
                             let stamp = get_stamp(io, device)?;
-                            pair.left.push(name, stamp, ahead.scratch, cancel)?;
+                            pair.left.push(name, stamp, &tempfile::tempfile, cancel)?;
                         }
                     }
-                    pair.left.finish(ahead.scratch, cancel)?;
+                    pair.left.finish(&tempfile::tempfile, cancel)?;
                     Ok(pair)
                 }
                 GONE => Err(io::ErrorKind::NotFound.into()),
                 DENIED => Err(io::ErrorKind::PermissionDenied.into()),
+                EVICTED => Err(io::Error::from_raw_os_error(libc::EDEADLK)),
                 _ => return Err(invalid()),
             };
-            frames.push(Frame { path, pair });
+            frames.push(Frame {
+                path,
+                shared: false,
+                pair,
+            });
         })?;
         let mut open = Vec::new();
         for (index, frame) in frames.iter_mut().enumerate() {
             cancel.check()?;
             let slot = self.shared.remove(&frame.path);
-            let (Some(slot), Ok(pair)) = (slot, &mut frame.pair) else {
+            let Ok(pair) = &mut frame.pair else {
                 continue;
             };
-            match ahead.take(&slot, &mut self.comparator) {
-                Ok(mut own) => {
-                    pair.right = std::mem::take(&mut own.right);
-                    pair.left.check_aliases(&mut pair.right, cancel)?;
-                    self.match_up(index, &frame.path, pair, ahead, &mut open);
+            let names = self.rules.names;
+            let Some(slot) = slot else {
+                // Even a new folder needs names that its disk can tell apart.
+                if let Err(e) = pair.left.pair_names(&mut pair.right, names, cancel) {
+                    frame.pair = Err(e);
                 }
+                continue;
+            };
+            frame.shared = true;
+            let own = ahead.take(&slot, &mut self.comparator).and_then(|own| {
+                pair.right = own.right;
+                pair.left.pair_names(&mut pair.right, names, cancel)
+            });
+            match own {
+                Ok(()) => self.match_up(index, &frame.path, pair, ahead, &mut open),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => frame.pair = Err(e),
             }
@@ -495,11 +473,25 @@ impl<'a> Far<'a> {
         ahead: &Ahead<'_>,
         open: &mut Vec<Open>,
     ) {
-        // The planner decides a folder too large for memory on its own.
+        let mut slots = Vec::new();
+        let mut share = |name: &OsString, s: &Stamp, d: &Stamp| {
+            if descends(s) && d.kind == Kind::Dir && self.names.enters(path, name) {
+                let path = path.join(name);
+                let slot = Arc::new(Slot::new(&path, None, Some(d)));
+                self.shared.insert(path, slot.clone());
+                slots.push(slot);
+            }
+        };
         let (Some(left), Some(right)) = (pair.left.memory(), pair.right.memory()) else {
+            // The planner compares the files in a folder this large by itself.
+            let own: HashMap<_, _> = pair.right.folders().map(|(n, d)| (n, d)).collect();
+            for (name, s) in pair.left.folders() {
+                if let Some(d) = own.get(name) {
+                    share(name, s, d);
+                }
+            }
             return;
         };
-        let mut slots = Vec::new();
         let mut right = right.iter().peekable();
         for (name, s) in left {
             while right.next_if(|(n, _)| n < name).is_some() {}
@@ -509,12 +501,7 @@ impl<'a> Far<'a> {
             if !self.names.enters(path, name) {
                 continue;
             }
-            let child = || path.join(name);
-            if descends(s) && d.kind == Kind::Dir {
-                let slot = Arc::new(Slot::new(&child(), None, Some(d)));
-                slots.push(slot.clone());
-                self.shared.insert(child(), slot);
-            }
+            share(name, s, d);
             if !self.rules.needs_open(s, d) {
                 continue;
             }
@@ -530,9 +517,9 @@ impl<'a> Far<'a> {
                 frame: index,
                 name: name.clone(),
                 question: Question {
-                    path: child(),
+                    path: path.join(name),
                     size: s.size,
-                    // Edits usually show at either end of a large file.
+                    // Edits often show at the start of a large file.
                     rounds: match content {
                         false => DETAILS,
                         true if last > 0 => (1 << last) - 1,

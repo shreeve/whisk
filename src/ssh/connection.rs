@@ -1,26 +1,32 @@
-//! One authenticated session per review. Control, version checks, and final
-//! acknowledgment always use SSH. Only data extents can use the cable.
-use super::{bootstrap, bridge::Bridge, direct, ssh_host, wire, Login, Mode, Session};
+//! One session with the other computer. Requests and results always use SSH.
+//! Only file data can take the cable.
+use super::bridge::Bridge;
+use super::{checked_host, direct, session::Session, wire};
 use crate::job::Cancellation;
 use crate::Transport;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 
-pub(super) const PROTOCOL: &str = concat!("pairsync/", env!("CARGO_PKG_VERSION"), "/engine-15");
+/// Both ends must be the same build of the engine. Raise the number whenever
+/// either side changes what it sends or accepts.
+pub(crate) const PROTOCOL: &str = concat!("whisk/", env!("CARGO_PKG_VERSION"), "/engine-16");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Route {
     Ssh,
-    /// The exact remote address verified by the caller on the bridge.
+    /// Use a Thunderbolt cable between the two computers, if there is one.
+    Auto,
+    /// The exact remote address that the caller verified on the bridge.
     Thunderbolt(Ipv4Addr),
 }
+
+const SSH: u8 = 0;
+const CABLE: u8 = 1;
 
 enum Control {
     Client(io::BufReader<Session>),
     Server(io::Stdin, io::Stdout),
-    #[cfg(test)]
-    Fixture(Box<dyn Read + Send>),
 }
 
 pub(crate) type Input<'a> = Box<dyn Read + Send + 'a>;
@@ -29,7 +35,6 @@ pub(crate) type Output<'a> = Box<dyn Write + Send + 'a>;
 pub(crate) struct Connection {
     control: Control,
     data: Option<direct::Pipe>,
-    pub(crate) pool: crate::ring::Pool,
 }
 
 // sshd uses getnameinfo(3) on the accepted socket. An IPv6 link-local
@@ -51,109 +56,138 @@ fn endpoint(address: &str) -> Option<(IpAddr, Option<&str>)> {
     Some((IpAddr::V6(ip), Some(zone)))
 }
 
-/// The direct connection never opened, so nothing was sent on it. macOS reports
-/// a missing Local Network permission as an unreachable host.
-fn unreachable(error: &io::Error) -> bool {
-    use io::ErrorKind::*;
-    matches!(
-        error.kind(),
-        HostUnreachable | NetworkUnreachable | ConnectionRefused | TimedOut
-    )
+/// Start this version of Whisk on the other computer, and send it there first
+/// if necessary.
+fn start(session: &mut Session, helper: &Path) -> io::Result<()> {
+    // Never read ahead across the switch from shell to binary protocol.
+    fn line(session: &mut Session) -> io::Result<String> {
+        let mut s = String::new();
+        io::BufReader::with_capacity(1, session.take(128)).read_line(&mut s)?;
+        Ok(s)
+    }
+    use std::env::consts::{ARCH, OS};
+    let mut hello = line(session)?;
+    if let Some(platform) = hello.strip_prefix("INSTALL ") {
+        let (os, arch) = match platform.trim() {
+            "Darwin arm64" => ("macos", "aarch64"),
+            "Darwin x86_64" => ("macos", "x86_64"),
+            "Linux aarch64" => ("linux", "aarch64"),
+            "Linux x86_64" => ("linux", "x86_64"),
+            other => return Err(io::Error::other(format!("Whisk does not run on {other}"))),
+        };
+        let mut binary = helper.to_owned();
+        if (os, arch) != (OS, ARCH) {
+            binary.set_file_name(format!("whisk-{os}-{arch}"));
+        }
+        let file = std::fs::File::open(&binary).map_err(|e| {
+            let version = env!("CARGO_PKG_VERSION");
+            io::Error::new(
+                e.kind(),
+                format!("install whisk {version} for {os} {arch} at ~/.local/bin/whisk on the other computer"),
+            )
+        })?;
+        let size = file.metadata()?.len();
+        writeln!(session, "{size}")?;
+        if io::copy(&mut file.take(size), session)? != size {
+            return Err(io::Error::other("could not send the Whisk helper"));
+        }
+        hello = line(session)?;
+    }
+    if hello.trim_end() != PROTOCOL {
+        return Err(io::Error::other(
+            "Whisk did not start on the other computer. Check SSH access, and that its shell prints nothing at login.",
+        ));
+    }
+    Ok(())
 }
 
 impl Connection {
-    #[cfg(test)]
-    pub(crate) fn fixture(input: impl Read + Send + 'static) -> Self {
-        Self {
-            control: Control::Fixture(Box::new(input)),
-            data: None,
-            pool: Default::default(),
-        }
-    }
-
     pub(crate) fn is_client(&self) -> bool {
         matches!(self.control, Control::Client(_))
     }
 
+    /// Connect with SSH, and with the cable if the route allows it.
     pub(crate) fn open(
         host: &str,
         control: Option<&Path>,
-        artifact: &Path,
+        helper: &Path,
         route: Route,
         cancel: &Cancellation,
     ) -> io::Result<Self> {
-        let open = |route| Self::attempt(host, control, artifact, route, cancel);
-        if let Some(connection) = open(route)? {
-            return Ok(connection);
+        let host = checked_host(host)?;
+        if !helper.is_absolute() {
+            return Err(io::Error::other("expected an absolute Whisk helper path"));
         }
-        // The peer closed its side too. Start again on the same pinned login.
-        open(Route::Ssh)?.ok_or_else(|| io::Error::other("SSH connection unavailable"))
+        let (bridge, peer) = match route {
+            Route::Ssh => (None, None),
+            Route::Auto => (Bridge::discover(Some(&host)), None),
+            Route::Thunderbolt(peer) => (
+                Bridge::discover(None).filter(|b| b.reaches(peer)),
+                Some(peer),
+            ),
+        };
+        if let Some(bridge) = bridge {
+            match Self::attempt(&host, control, helper, Some((&bridge, peer)), cancel) {
+                Err(Failure::Cable) => {} // Start again on the same login.
+                Err(Failure::Session(e)) => return Err(e),
+                Ok(connection) => return Ok(connection),
+            }
+        }
+        match Self::attempt(&host, control, helper, None, cancel) {
+            Err(Failure::Session(e)) => Err(e),
+            Err(Failure::Cable) => Err(io::Error::other("SSH connection unavailable")),
+            Ok(connection) => Ok(connection),
+        }
     }
 
-    /// None means that a direct connection could not be reached.
     fn attempt(
         host: &str,
         control: Option<&Path>,
-        artifact: &Path,
-        route: Route,
+        helper: &Path,
+        cable: Option<(&Bridge, Option<Ipv4Addr>)>,
         cancel: &Cancellation,
-    ) -> io::Result<Option<Self>> {
+    ) -> Result<Self, Failure> {
         cancel.check()?;
-        let host = ssh_host(host)?;
-        if !artifact.is_absolute() {
-            return Err(io::Error::other("expected an absolute Whisk helper path"));
-        }
         // ssh -S ignores the supplied hostname when a master exists. Check
         // the IP recorded by sshd before opening either endpoint.
         let expected = if control.is_some() {
             Some(
                 endpoint(host.rsplit('@').next().unwrap())
-                    .ok_or_else(|| io::Error::other("pinned SSH requires a numeric address"))?,
+                    .ok_or_else(|| io::Error::other("a shared login needs a numeric address"))?,
             )
         } else {
             None
         };
-        let bridge = match route {
-            Route::Ssh => None,
-            Route::Thunderbolt(peer) => Some(
-                Bridge::discover(None)
-                    .filter(|b| b.reaches(peer))
-                    .ok_or_else(|| io::Error::other("no verified Thunderbolt route"))?,
-            ),
-        };
-        cancel.check()?;
-        let (_, mut ssh) = Login::start(&host, false, control, PROTOCOL)?;
+        let mut ssh = Session::open(host, control)?;
         ssh.cancellable(cancel)?;
-        bootstrap(&mut ssh, Some(artifact))?;
+        start(&mut ssh, helper)?;
         let address = wire::get_path(&mut ssh)?;
         let address = address
             .to_str()
             .and_then(endpoint)
             .ok_or_else(|| io::Error::other("missing SSH endpoint address"))?;
         if expected.is_some_and(|ip| ip != address) {
-            return Err(io::Error::other("unexpected pinned SSH endpoint"));
+            return Err(io::Error::other("the SSH login leads to another computer").into());
         }
-        let data = match route {
-            Route::Ssh => {
-                ssh.write_all(&[Mode::Ssh as u8])?;
+        let data = match cable {
+            None => {
+                ssh.write_all(&[SSH])?;
                 None
             }
-            Route::Thunderbolt(peer) => {
-                let bridge = bridge.unwrap();
-                ssh.write_all(&[Mode::Direct as u8])?;
+            Some((bridge, peer)) => {
+                ssh.write_all(&[CABLE])?;
                 ssh.write_all(&bridge.ip.octets())?;
-                match direct::pinned(&mut ssh, &bridge, peer, cancel) {
-                    Err(e) if unreachable(&e) => return Ok(None),
-                    pipe => Some(pipe?),
-                }
+                let allowed = |ip| peer.map_or(true, |p| p == ip) && bridge.reaches(ip);
+                let pipe = direct::client(&mut ssh, Some(bridge), allowed, cancel);
+                cancel.check()?;
+                pipe.map_err(|_| Failure::Cable)?
             }
         };
         wire::expect(&mut ssh, b"RDY!")?;
-        Ok(Some(Self {
+        Ok(Self {
             control: Control::Client(io::BufReader::with_capacity(64 * 1024, ssh)),
             data,
-            pool: Default::default(),
-        }))
+        })
     }
 
     pub(crate) fn accept() -> io::Result<Self> {
@@ -167,44 +201,23 @@ impl Connection {
         writeln!(out, "{PROTOCOL}")?;
         wire::path(&mut out, address.as_ref())?;
         out.flush()?;
-        let data = match Mode::parse(wire::read::<1>(&mut input)?[0])? {
-            Mode::Ssh => None,
-            Mode::Direct => {
-                let pipe = direct::server(&mut input, &mut out, Mode::Direct, true)?
-                    .ok_or_else(|| io::Error::other("missing direct TLS peer"))?;
-                if !matches!(pipe.transport()?, Transport::Thunderbolt(..)) {
-                    return Err(io::Error::other("expected a Thunderbolt connection"));
-                }
-                Some(pipe)
-            }
-            Mode::Auto => return Err(io::Error::other("engine requires an explicit route")),
+        let data = match wire::read::<1>(&mut input)? {
+            [SSH] => None,
+            [CABLE] => direct::server(&mut input, &mut out)?,
+            _ => return Err(io::Error::other("unknown route")),
         };
         out.write_all(b"RDY!")?;
         out.flush()?;
         Ok(Self {
             control: Control::Server(input, out),
             data,
-            pool: Default::default(),
         })
     }
 
-    pub(crate) fn transport(&self) -> io::Result<Transport> {
-        self.data
-            .as_ref()
-            .map_or(Ok(Transport::Ssh(1)), direct::Pipe::transport)
-    }
-
-    pub(crate) fn send(&mut self, bytes: &[u8]) -> io::Result<()> {
-        match &mut self.data {
-            Some(pipe) => pipe.write_all(bytes),
-            None => self.write_all(bytes),
-        }
-    }
-
-    pub(crate) fn receive(&mut self, bytes: &mut [u8]) -> io::Result<()> {
-        match &mut self.data {
-            Some(pipe) => pipe.read_exact(bytes),
-            None => self.read_exact(bytes),
+    pub(crate) fn transport(&self) -> Transport {
+        match self.data {
+            Some(_) => Transport::Thunderbolt,
+            None => Transport::Ssh,
         }
     }
 
@@ -228,8 +241,6 @@ impl Connection {
                 let raw = rustix::io::dup(&*out)?;
                 (Box::new(io::stdin()), Box::new(std::fs::File::from(raw)))
             }
-            #[cfg(test)]
-            Control::Fixture(input) => (Box::new(input), Box::new(io::sink())),
         };
         Ok((input, output, self.data.as_mut()))
     }
@@ -250,16 +261,6 @@ impl Connection {
         self.data.as_ref().map(direct::Pipe::socket)
     }
 
-    // Terminal read only. The SSH reader may already have the next request
-    // or part of the receiver's response buffered, even with a TLS payload.
-    pub(crate) fn failure_reader(&mut self, error: &io::Error) -> Option<impl Read + '_> {
-        let Control::Client(ssh) = &mut self.control else {
-            return None;
-        };
-        let buffered = io::Cursor::new(ssh.buffer().to_vec());
-        Some(buffered.chain(ssh.get_mut().failure_reader(error)?))
-    }
-
     pub(crate) fn finish(self) -> io::Result<()> {
         match self.control {
             Control::Client(ssh) => {
@@ -269,9 +270,20 @@ impl Connection {
                 ssh.into_inner().finish()
             }
             Control::Server(_, mut out) => out.flush(),
-            #[cfg(test)]
-            Control::Fixture(_) => Ok(()),
         }
+    }
+}
+
+/// Why an attempt ended. A cable that cannot be used is no reason to give up.
+/// macOS reports a missing Local Network permission as an unreachable host.
+enum Failure {
+    Cable,
+    Session(io::Error),
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Self {
+        Self::Session(error)
     }
 }
 
@@ -280,8 +292,6 @@ impl Read for Connection {
         match &mut self.control {
             Control::Client(ssh) => ssh.read(data),
             Control::Server(input, _) => input.read(data),
-            #[cfg(test)]
-            Control::Fixture(input) => input.read(data),
         }
     }
 }
@@ -291,16 +301,12 @@ impl Write for Connection {
         match &mut self.control {
             Control::Client(ssh) => ssh.get_mut().write(data),
             Control::Server(_, out) => out.write(data),
-            #[cfg(test)]
-            Control::Fixture(_) => io::sink().write(data),
         }
     }
     fn flush(&mut self) -> io::Result<()> {
         match &mut self.control {
             Control::Client(ssh) => ssh.get_mut().flush(),
             Control::Server(_, out) => out.flush(),
-            #[cfg(test)]
-            Control::Fixture(_) => Ok(()),
         }
     }
 }
@@ -308,22 +314,6 @@ impl Write for Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_an_unopened_direct_connection_falls_back_to_ssh() {
-        for code in [
-            libc::EHOSTUNREACH,
-            libc::ENETUNREACH,
-            libc::ECONNREFUSED,
-            libc::ETIMEDOUT,
-        ] {
-            assert!(unreachable(&io::Error::from_raw_os_error(code)));
-        }
-        assert!(!unreachable(&io::ErrorKind::Interrupted.into()));
-        assert!(!unreachable(&io::Error::other(
-            "unexpected Thunderbolt endpoints"
-        )));
-    }
 
     #[test]
     fn scoped_link_local_addresses_keep_their_pin() {

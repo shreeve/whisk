@@ -1,33 +1,19 @@
-# Fixed command, executed by the remote /bin/sh. Only the binary travels here.
+# Fixed command, run by /bin/sh on the other computer. $1 names this exact
+# version of Whisk, such as whisk/0.4.0/engine-16. Only the binary travels here.
 set -eu
 cd "$HOME"
-# The pinned PairSync connection gets a private peer. Never change a
-# standalone Whisk installation just to service an app-bundled client.
-dir="$HOME/.local/bin"
-case "$1" in pairsync/*) dir="$HOME/.local/lib/$1";; esac
-bin="$dir/whisk"
-entry=--whisk-peer
-case "$1" in pairsync/*/engine-*) entry=--whisk-engine;; esac
+lib="$HOME/.local/lib"
+dir="$lib/$1"
 compatible() {
-    case "$1" in
-        pairsync/*/engine-*) [ "$("$2" --whisk-engine-protocol </dev/null 2>/dev/null)" = "$1" ];;
-        *) [ "$("$2" --whisk-protocol </dev/null 2>/dev/null)" = WHISK-8 ];;
-    esac
+    [ -x "$2" ] && [ "$("$2" --whisk-engine-protocol </dev/null 2>/dev/null)" = "$1" ]
 }
-if [ -L "$bin" ] || [ -e "$bin" ]; then
-    if [ -x "$bin" ] && compatible "$1" "$bin"; then
-        exec "$bin" "$entry"
-    fi
-    # Never replace a symlink, a directory or an unrelated command.
-    if [ -L "$bin" ] || [ ! -f "$bin" ] || ! "$bin" --version </dev/null 2>/dev/null | grep -q "^whisk [0-9]"; then
-        echo "whisk: refusing to replace $bin" >&2
-        exit 1
-    fi
-fi
+for bin in "$dir/whisk" "$HOME/.local/bin/whisk"; do
+    if compatible "$1" "$bin"; then exec "$bin" --whisk-engine; fi
+done
 echo "INSTALL $(uname -s) $(uname -m)"
 IFS= read -r size
 case "$size" in ""|*[!0-9]*) exit 1;; esac
-original_mask=$(umask)
+mask=$(umask)
 umask 077
 mkdir -p "$dir"
 tmp=$(mktemp "$dir/.whisk-install.XXXXXXXX")
@@ -36,10 +22,12 @@ head -c "$size" > "$tmp"
 [ "$(wc -c < "$tmp")" -eq "$size" ]
 chmod 700 "$tmp"
 if ! compatible "$1" "$tmp"; then
-    echo "whisk: incompatible helper" >&2
+    echo "whisk: the helper does not run on this computer" >&2
     exit 1
 fi
-mv -f "$tmp" "$bin"
+mv -f "$tmp" "$dir/whisk"
 trap - EXIT
-umask "$original_mask"
-exec "$bin" "$entry"
+# Other versions put their helper back when they need it again.
+find "$lib/whisk" "$lib/pairsync" -type f -name whisk -mtime +30 ! -path "$dir/whisk" -exec rm -f {} + 2>/dev/null || true
+umask "$mask"
+exec "$dir/whisk" --whisk-engine

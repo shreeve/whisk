@@ -7,6 +7,7 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 
 const CONSENT: u64 = 25_000_000;
 const CHUNK: usize = 256 * 1024;
+const BATCH: usize = 128;
 
 #[derive(Debug)]
 pub struct BrowseItem {
@@ -181,16 +182,16 @@ fn save(
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let file = File::from(fs::openat(&dst.fd, req.name, flags, Mode::RUSR)?);
     let id = file.metadata()?;
-    let result = stage::with_close(file, |file| {
-        download(file)?;
+    let result = (|| {
+        download(&file)?;
         cancel.check()?;
         dst.check_identity()?;
         let live = scan::lookup(&dst.fd, req.name)?;
         if live.mode != 0o400 || live.links != 1 || live.size != req.size {
             return Err(invalid());
         }
-        scan::check_regular(&dst.fd, req.name, file, &live)
-    });
+        scan::check_regular(&dst.fd, req.name, &file, &live)
+    })();
     if result.is_err()
         && scan::lookup(&dst.fd, req.name).is_ok_and(|s| (s.dev, s.ino) == (id.dev(), id.ino()))
     {
@@ -234,9 +235,6 @@ pub(super) fn serve(
     command: &[u8; 4],
     cancel: &Cancellation,
 ) -> io::Result<()> {
-    if io.transport()? != Transport::Ssh(1) {
-        return Err(invalid());
-    }
     if command == b"BROW" && flag(io)? != cfg!(target_endian = "little") {
         return Err(invalid());
     }
@@ -244,7 +242,8 @@ pub(super) fn serve(
     directory(&dir)?;
     let root = Root::open(&dir)?;
     if command == b"BROW" {
-        let listing = root.list_sorted(Path::new(""), &root.initial, cancel, &|| root.scratch())?;
+        let top = Path::new("");
+        let listing = root.list_now(top, &root.initial, cancel, &tempfile::tempfile)?;
         let mut data = Vec::new();
         put_entry(&mut data, &dir, &root.initial)?;
         send(io, b"ROOT", &data)?;
@@ -258,7 +257,7 @@ pub(super) fn serve(
             }
             send(io, b"ROWS", &data)
         })?;
-        root.revalidate()?;
+        root.check_identity()?;
         return send(io, b"LAST", &count.to_be_bytes());
     }
     let name = wire::get_path(io)?;
@@ -293,7 +292,14 @@ fn transmit(
     root.check_identity()?;
     send(io, b"SIZE", &stamp.size.to_be_bytes())?;
     let mut buf = vec![0; CHUNK];
-    payload::extents(&file, stamp.size, |range| {
+    let holes = files::sparse(&file, stamp.size)?;
+    let mut at = 0;
+    while at < stamp.size {
+        let range = files::data_range(&file, at, stamp.size, holes);
+        at = range.end;
+        if range.is_empty() {
+            break;
+        }
         io.write_all(b"SPAN")?;
         io.write_all(&range.start.to_be_bytes())?;
         io.write_all(&range.end.to_be_bytes())?;
@@ -305,8 +311,7 @@ fn transmit(
             io.write_all(&buf[..n])?;
             pos += n as u64;
         }
-        Ok(())
-    })?;
+    }
     scan::check_regular(&root.fd, req.name, &file, &stamp)?;
     root.check_identity()?;
     cancel.check()?;

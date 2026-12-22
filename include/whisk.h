@@ -8,118 +8,79 @@
 extern "C" {
 #endif
 
-/* One job per comparison, including its optional reduced review. Blocking
- * calls run on a worker. Only cancel and progress
- * may overlap another call. Keep the job alive until all calls return.
- * Release each non-null returned UTF-8 JSON string once with whisk_free.
- * NULL or {"error":string,"cancelled":bool,"unpublished":bool} indicates failure.
- * Only unpublished=true from execute confirms that nothing was published
- * and no private job remains. Otherwise retain the ID for inspection.
- * Never retry execution. */
+/* The Whisk engine for the Mac app. All text is UTF-8, and all inputs are
+ * borrowed for the call.
+ *
+ * Use one job for each copy, sync, listing, or preview. Its calls can take
+ * long, so make them on a worker thread, one at a time. Only
+ * whisk_job_progress and whisk_job_cancel may overlap another call. Keep the
+ * job until every call has returned.
+ *
+ * Every char * result is JSON to release once with whisk_free. NULL or
+ * {"error":text,"cancelled":bool} means failure, which also ends the job. */
 typedef struct WhiskJob WhiskJob;
-WhiskJob *whisk_job_new_v1(void);
-/* Snapshot: {phase:Preparing|Streaming|Staging|Publishing|Verifying,entries,bytes,
- * processed,published,waiting}. waiting is null, or the relative folder that has
- * held up a local comparison for two seconds. Preparing entries count comparison rows, then rows
- * checked for execution. Logical staging bytes can adjust on retry or skip.
- * Streaming counts work discovered so far. Do not display a percentage.
- * A snapshot never confirms completion. */
-char *whisk_job_progress(const WhiskJob *job);
+WhiskJob *whisk_job_new(void);
 void whisk_job_cancel(const WhiskJob *job);
 void whisk_job_free(WhiskJob *job);
 void whisk_free(char *json);
 
-/* One fresh job per call. remote is the pinned pull endpoint JSON described
- * below with route "ssh". List returns [{name,directory,symlink,size,seconds,nanos,
- * version}]; version is an opaque string for regular files and null otherwise.
- * Preview requires the exact listed name, size, and version. allow_large must
- * be 0 or 1; 1 requires consent above 25,000,000 bytes. Pass a private 0700
- * local output directory. On success {bytes} confirms one 0400 data file.
- * The caller removes the temporary directory on dismissal or failure. */
+/* {phase:"Preparing"|"Syncing",items,bytes,itemsDone,bytesDone,waiting}.
+ * Preparing counts the items found so far. waiting is null, or the folder that
+ * has held up the comparison for two seconds. Only a receipt means that a job
+ * is finished. */
+char *whisk_job_progress(const WhiskJob *job);
+
+/* A request: {source,destination,mode:"copy"|"update"|"mirror",
+ * scope:"all"|[names at the top of the source],quick:bool,verify:bool,
+ * excluded:[names],remote?}. Both folders are absolute paths.
+ *
+ * remote: {host:numeric address,control:path of the checked login's socket,
+ * helper:path of whisk-engine,route:"ssh"|"thunderbolt",
+ * direction:"push"|"pull"}. The other computer has the destination of a push
+ * and the source of a pull. */
+
+/* Copy selected items to names that are free at the destination. Returns a
+ * receipt, as whisk_apply does. */
+char *whisk_copy(const WhiskJob *job, const char *request);
+
+/* Compare without changing anything. Returns {rows,counts:{action:rows},bytes,
+ * deletions,conflicts,skipped,skippedConflicts,quickMatches,
+ * emptySource,ssh}. ssh: file data goes over SSH, not a cable. */
+char *whisk_compare(const WhiskJob *job, const char *request);
+/* Leave out all conflicts. Returns the new review, like whisk_compare. */
+char *whisk_skip_conflicts(const WhiskJob *job, const char *request, size_t conflicts);
+
+/* Rows of the review: [{action,reason,path,bytes}], at most 1024 at a time.
+ * For whisk_action_page, offset counts rows with that action. "Different" means
+ * every action but Skip. */
+char *whisk_page(const WhiskJob *job, size_t offset, size_t limit);
+char *whisk_action_page(const WhiskJob *job, const char *action, size_t offset, size_t limit);
+/* {offset,rows}: up to 256 rows from the next place where a path could contain
+ * term, which is at least 3 printable ASCII characters in any case. Test every
+ * path. An empty action means all rows. */
+char *whisk_search_page(const WhiskJob *job, const char *action, const char *term, size_t offset);
+
+/* Make the destination match the review. Repeat its request, and the numbers
+ * that the person agreed to. confirm_empty is 1 only if they also agreed to
+ * delete everything because the source is empty. Returns the receipt
+ * {items,bytes,skippedCount,skippedConflicts,needsAttention,ssh,
+ * skipped:[{path,kind}]}, which lists at most the last 256 omissions. After a
+ * failure or a cancellation, compare and apply again. */
+char *whisk_apply(const WhiskJob *job, const char *request, size_t deletions,
+                  uint8_t confirm_empty, size_t skipped_conflicts);
+/* Any 1...256 of the omissions from the receipt, also after cancellation. */
+char *whisk_skipped_page(const WhiskJob *job, size_t offset, size_t limit);
+
+/* A folder on another computer: [{name,directory,symlink,size,seconds,nanos,
+ * version}]. Use a pull remote with route "ssh". version is null for anything
+ * but a plain file. */
 char *whisk_list(const WhiskJob *job, const char *remote, const char *directory);
+/* Download one file exactly as listed into output, a private folder with mode
+ * 0700. allow_large is 1 only if the person agreed to more than 25,000,000
+ * bytes. Returns {bytes}. */
 char *whisk_preview(const WhiskJob *job, const char *remote, const char *directory,
                     const char *name, const char *version, uint64_t size,
                     uint8_t allow_large, const char *output);
-
-/* request: {source,destination,mode:"copy"|"copyTree"|"update"|"mirror",
- * scope:"all"|[literal names],quick:bool,verify:bool,excluded:[names],
- * revisions:[source uint64,destination uint64], optional remote:{host:numericIP,
- * control:absoluteSocket,helper:absoluteExecutable,route:"ssh"|"thunderbolt",
- * direction:"push"|"pull"}}. Repeat the live request
- * at both approval and execution. All inputs are borrowed for the call.
- * Compare returns {rows,counts,bytes,deletions,conflicts,skipped,skippedConflicts,quickMatches,
- * quickAvailable,emptySource,streaming,ssh}. ssh means file data uses SSH, including
- * when a requested Thunderbolt connection could not be reached. copyTree requires one selected name
- * and no exclusions. With streaming=true only the absent root is reviewed.
- * Save the job ID and location before execute discovers and stages children.
- * Pages are arrays of {action,reason,path,bytes}.
- * limit must be 1...1024. Paths must be UTF-8. */
-char *whisk_compare(const WhiskJob *job, const char *request);
-/* Consume a blocked review with its exact nonzero conflict count. Recompare
- * the pinned roots and present a new review. No write is approved. */
-char *whisk_skip_conflicts(const WhiskJob *job, const char *request, size_t conflicts);
-char *whisk_page(const WhiskJob *job, size_t offset, size_t limit);
-/* Same rows and limits. "Different" covers every row except Skip. Offset counts matches of this exact action in review
- * order. Filtering affects display only; approval covers the whole plan. */
-char *whisk_action_page(const WhiskJob *job, const char *action, size_t offset, size_t limit);
-/* Display only: printable ASCII case-insensitive substring, at least 3 bytes.
- * action="" means all rows, "Different" all except Skip. Returns {offset,rows} at the next possible match,
- * up to 256 rows. The caller must still test every returned display path. */
-char *whisk_search_page(const WhiskJob *job, const char *action, const char *term, size_t offset);
-/* Approval consumes the review and returns {id}. Consent is specific to this
- * review. Confirm skippedConflicts (including withheld aliases) and deletions
- * exactly. Use 0 or 1 for booleans. Execution consumes approval on every attempt.
- * Unless the request verifies contents or uses copyTree, execution is one pass: it
- * writes no recovery files, and an interrupted job is simply compared again.
- * Recovery must be private, on the destination volume, and outside both trees.
- * Receipt: {planned,bytes,published,publishedBytes,staged,uncertain,complete,pending,
- * skippedCount,skippedConflicts,sourceChanged,skipped:[{path,kind}]}. skipped contains the last
- * 256 entries at most. skippedCount and sourceChanged (any missing or changed
- * source) cover the full list. Only complete=true confirms publication. */
-char *whisk_approve(const WhiskJob *job, const char *request, uint8_t quiescent,
-                    size_t deletions, uint8_t confirm_empty, size_t skipped_conflicts);
-/* Copies names that are free at the destination, in one pass and without a review.
- * The receipt adds {ssh}: file data travelled over SSH. */
-char *whisk_copy(const WhiskJob *job, const char *request);
-char *whisk_execute(const WhiskJob *job, const char *request, const char *recovery);
-/* After execute, check_receipt, or inspect returns a receipt, page all skipped paths and
- * types in journal order on the same handle. Limit: 1...256. Read-only.
- * History remains available after cancellation or receipt management until free. */
-char *whisk_skipped_page(const WhiskJob *job, size_t offset, size_t limit);
-/* Approved upload: pass two NULLs once to prepare private storage using the
- * approved session. Persist the returned path before execute. On a fresh job,
- * supply the pinned push peer and destination for read-only lookup. */
-char *whisk_remote_recovery(const WhiskJob *job, const char *remote, const char *destination);
-/* Reconcile a lost reply on a fresh job using the same inputs as inspect.
- * Returns the receiver's receipt and supports skipped pages. Grants no
- * recovery actions and does not request display evidence for every row. */
-char *whisk_check_receipt(const WhiskJob *job, const char *remote, const char *destination,
-                          const char *recovery, const char *id);
-/* Inspect on a fresh job. Pass the pinned remote object for SSH pushes;
- * NULL for local receivers (including pulls). Returns a receipt. Rust retains
- * the exact receiver, paths, ID, and private evidence; never rebuild from JSON.
- * After explicit review, pass the same job, ID, and confirmed=1 exactly once.
- * Only a still-pending, unchanged, non-uncertain job may be acknowledged.
- * Success {"acknowledged":true} archives the journal with every private slot.
- * It does not complete, replay, or authorize a transfer. On error inspect anew.
- * Cancel or free to abandon review without releasing the journal interlock. */
-char *whisk_inspect(const WhiskJob *job, const char *remote, const char *destination,
-                    const char *recovery, const char *id);
-/* Same inspected handle, read-only: {path,archive?,archived,disposable,journalBytes,retainedBytes,
- * retainedCount,entries}. Logical sizes, excluding directory sizes and counting
- * each retained inode once. Pages (1...256) list uncertain paths first:
- * {path,action,state,installed,expected,observed?,private?,live?,slot?,retained?}.
- * expected, observed, and private describe metadata. live and retained are
- * observed sizes. slot is relative to path from the info response. */
-char *whisk_recovery_info(const WhiskJob *job);
-char *whisk_recovery_page(const WhiskJob *job, size_t offset, size_t limit);
-/* Each attempt consumes the inspection. Archive requires a still-uncertain
- * pending job; {"archived":true} preserves all evidence and releases its lock.
- * Dispose requires an unchanged, verified complete receipt without private
- * slots; {"disposed":true} removes only that receipt's two logs and folder. */
-char *whisk_acknowledge_interrupted_copy(const WhiskJob *job, const char *id, uint8_t confirmed);
-char *whisk_archive_uncertain_copy(const WhiskJob *job, const char *id, uint8_t confirmed);
-char *whisk_dispose_completed_copy(const WhiskJob *job, const char *id, uint8_t confirmed);
 
 #ifdef __cplusplus
 }

@@ -4,21 +4,20 @@ default-run = "whisk"
 version = "0.4.0"
 edition = "2021"
 rust-version = "1.74"
-description = "Parallel tar generation and buffered streaming for fast directory transfers"
+description = "Fast copy and sync between folders and computers"
 repository = "https://github.com/shreeve/whisk"
 publish = false
 
 [lib]
 crate-type = ["rlib", "staticlib"]
 
-[features]
-# Isolated, single-job benchmarks only. No clocks or counters in normal builds.
-profile-sync = []
+[[bin]]
+name = "whisk-engine"
+path = "src/bin/whisk-engine.rs"
 
 [dependencies]
 libc = "0.2"
 aws-lc-rs = { version = "1", default-features = false }
-tar = { version = "0.4.46", default-features = false }
 filetime = "=0.2.26"
 tempfile = { version = "3.14", default-features = false }
 rustix = { version = "1", features = ["fs"] }

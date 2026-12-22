@@ -23,10 +23,11 @@ unsafe extern "C" fn whisk_list(
             let mut rows = Vec::with_capacity(items.len());
             for item in items {
                 cancel.check()?;
+                // The app asks for a file by name, so it must get the real one.
                 let name = item
                     .name
                     .to_str()
-                    .ok_or_else(|| io::Error::other("non-UTF-8 filename in listing"))?;
+                    .ok_or_else(|| io::Error::other("a name in this folder is not valid text"))?;
                 rows.push(json!({
                     "name": name, "directory": item.directory, "symlink": item.symlink, "size": item.size,
                     "seconds": item.mtime.0, "nanos": item.mtime.1, "version": item.version

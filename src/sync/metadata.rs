@@ -15,22 +15,7 @@ pub(in crate::sync) fn names(file: &File) -> io::Result<BTreeSet<CString>> {
     with_names(file, parse_names)
 }
 
-#[cfg(target_os = "macos")]
-pub(super) fn can_clone(file: &File) -> io::Result<bool> {
-    // fclonefileat clones extended attributes as a group. It cannot be
-    // instructed to leave this one to the destination's security policy.
-    with_names(file, |bytes| {
-        Ok(!bytes
-            .split(|b| *b == 0)
-            .any(|name| name == b"com.apple.provenance"))
-    })
-}
-
 fn with_names<T>(file: &File, inspect: impl FnOnce(&[u8]) -> io::Result<T>) -> io::Result<T> {
-    #[cfg(feature = "profile-sync")]
-    crate::profile::count(&crate::profile::METADATA_READS, 1);
-    #[cfg(feature = "profile-sync")]
-    let _timer = crate::profile::Timer::start(&crate::profile::METADATA_NS);
     let mut small = [0; 256];
     let mut large;
     let bytes = match fs::flistxattr(file, &mut small[..]) {
@@ -100,8 +85,6 @@ pub(in crate::sync) fn value(file: &File, name: &CStr) -> io::Result<Vec<u8>> {
 
 /// Compare portable attributes, ACLs, resource forks, and safe flags.
 pub(in crate::sync) fn equivalent(left: &File, right: &File) -> io::Result<bool> {
-    #[cfg(feature = "profile-sync")]
-    let _timer = crate::profile::Timer::start(&crate::profile::METADATA_COMPARE_NS);
     reconcile(left, right, None)
 }
 
@@ -114,8 +97,6 @@ pub(in crate::sync) fn apply(source: &File, dest: &File) -> io::Result<()> {
 /// Only the in-place writer can authorize a fully reviewed group. Private
 /// stages and symbolic links always require exactly one name.
 pub(in crate::sync) fn apply_reviewed(source: &File, dest: &File, links: u64) -> io::Result<()> {
-    #[cfg(feature = "profile-sync")]
-    let _timer = crate::profile::Timer::start(&crate::profile::METADATA_APPLY_NS);
     let stat = dest.metadata()?;
     let source_stat = source.metadata()?;
     if !(stat.is_dir() || stat.is_file() || stat.is_symlink())
@@ -186,16 +167,13 @@ fn reconcile(
 }
 
 #[cfg(target_os = "macos")]
-pub(in crate::sync) use darwin::safe_flags;
-
-#[cfg(target_os = "macos")]
 pub(in crate::sync) mod darwin {
     use super::*;
     use libc::{c_int, c_void};
     use std::os::fd::AsRawFd;
 
     pub(in crate::sync) fn check_flags(flags: u32) -> io::Result<()> {
-        let blocked = flags & !(libc::UF_NODUMP | libc::UF_HIDDEN);
+        let blocked = flags & !PORTABLE;
         if blocked != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -205,30 +183,20 @@ pub(in crate::sync) mod darwin {
         Ok(())
     }
 
-    // Local document IDs and transparent storage compression belong to the
-    // filesystem. Exclude both from comparisons and outgoing metadata.
-    const LOCAL_FLAGS: u32 = libc::UF_TRACKED | libc::UF_COMPRESSED;
+    // Everything else stays with one computer or one volume, such as storage
+    // compression, or would stop a later sync, such as the Finder's lock.
+    const PORTABLE: u32 = libc::UF_NODUMP | libc::UF_HIDDEN;
 
-    pub(in crate::sync) fn portable_flags(file: &File, raw: u32) -> io::Result<u32> {
-        let flags = raw & !LOCAL_FLAGS;
-        check_flags(flags).map_err(|error| match fs::getpath(file) {
-            Ok(path) => io::Error::new(error.kind(), format!("{path:?}: {error}")),
-            Err(_) => error,
-        })?;
-        Ok(flags)
-    }
-
-    pub(in crate::sync) fn safe_flags(file: &File) -> io::Result<u32> {
-        portable_flags(file, fs::fstat(file)?.st_flags)
+    pub(in crate::sync) fn portable_flags(raw: u32) -> u32 {
+        raw & PORTABLE
     }
 
     pub(in crate::sync) fn set_flags(file: &File, flags: u32) -> io::Result<()> {
         check_flags(flags)?;
         let raw = fs::fstat(file)?.st_flags;
-        let wanted = flags | (raw & LOCAL_FLAGS);
+        let wanted = flags | (raw & !PORTABLE);
         // SAFETY: descriptor is live; only portable flags may change.
-        if portable_flags(file, raw)? != flags
-            && unsafe { libc::fchflags(file.as_raw_fd(), wanted) } != 0
+        if portable_flags(raw) != flags && unsafe { libc::fchflags(file.as_raw_fd(), wanted) } != 0
         {
             return Err(io::Error::last_os_error());
         }
@@ -469,12 +437,10 @@ pub(in crate::sync) mod darwin {
             // The writer already checked both descriptors. Reuse those
             // snapshots; read fresh flags for comparison and verification.
             let (flags, dest_flags) = match checked {
-                Some((a, b)) => (
-                    portable_flags(source, a.st_flags())?,
-                    portable_flags(dest, b.st_flags())?,
-                ),
-                None => (safe_flags(source)?, safe_flags(dest)?),
+                Some((a, b)) => (a.st_flags(), b.st_flags()),
+                None => (source.metadata()?.st_flags(), dest.metadata()?.st_flags()),
             };
+            let (flags, dest_flags) = (portable_flags(flags), portable_flags(dest_flags));
             let flags_match = flags == dest_flags;
             let acl = Acl::read(source)?;
             let acl_matches = acl.as_ref().map(Acl::bytes).transpose()?
@@ -605,7 +571,10 @@ mod tests {
         let (source, dest) = (source.as_file(), dest.as_file());
         assert!(!equivalent(source, dest)?);
         apply(source, dest)?;
-        assert_eq!(safe_flags(dest)?, 0);
+        assert_eq!(
+            std::os::macos::fs::MetadataExt::st_flags(&dest.metadata()?),
+            0
+        );
         assert_eq!(dest.metadata()?.mode(), mode);
         assert!(equivalent(source, dest)?);
         Ok(())

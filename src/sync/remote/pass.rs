@@ -3,18 +3,17 @@
 //! The receiver asks for items in the order of its review and does not wait
 //! for one before it asks for the next. The source reads several at a time,
 //! as they are now, and answers in order. The receiver writes them on several
-//! threads. The rules are those of a local pass: every name has its complete
-//! old or new contents, anything that vanished or cannot be read is listed,
-//! and only reviewed items are deleted. After an interruption, sync again.
-use super::source::ScopeIndex;
+//! threads. The rules are those of a local pass in `direct`.
+use super::attrs::{Destination, Incoming, Outgoing};
+use super::source::Included;
+use super::stream::{short_span, transfer, Pool, ShortSpan, BLOCK};
 use super::*;
 use crate::job::{Phase, Progress};
-use crate::ring::Pool;
-use crate::ssh::engine::{Input, Output};
-use crate::sync::direct::{self, folder, parent, Parents};
-use crate::Skipped;
-use payload::{short_span, transfer, ShortSpan, BLOCK};
-use rustix::fs::{self, AtFlags, Mode as Bits, OFlags};
+use crate::ssh::{Input, Output};
+use crate::sync::approve::Approved;
+use crate::sync::direct::{self, folder, parent, Group, Landed, Linked, Parents, Rows};
+use crate::sync::files::{self, Check, Slot};
+use rustix::fs::{self, AtFlags};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Read};
 use std::os::unix::fs::FileExt;
@@ -28,8 +27,8 @@ const ITEMS: usize = 64;
 const BYTES: u64 = 4 << 20;
 /// Groups under way at each end.
 const GROUPS: usize = 32;
-/// Send a larger or sparse file as it is read, never whole from memory.
-const WHOLE: u64 = 1 << 20;
+/// Send a larger file as it is read, never whole from memory.
+const WHOLE: u64 = BLOCK as u64;
 /// Check that a folder accepts files before asking for one this large.
 const LARGE: u64 = 16 << 20;
 const REPORT: Duration = Duration::from_millis(50);
@@ -37,6 +36,7 @@ const REPORT: Duration = Duration::from_millis(50);
 // Requests.
 const GET: u8 = b'g';
 const DETAILS: u8 = b'd';
+const LINK: u8 = b'l';
 const FOLDER: u8 = b'f';
 const EXISTS: u8 = b'e';
 const END: u8 = b'.';
@@ -49,7 +49,7 @@ const ITEM: u8 = b'i';
 const LEFT: u8 = b'-';
 const YES: u8 = b'y';
 const NO: u8 = b'n';
-// What follows an item's attributes.
+// What an item brings between its stamp and its details.
 const NOTHING: u8 = 0;
 const DATA: u8 = 1;
 const SPANS: u8 = 2;
@@ -58,12 +58,16 @@ const SPAN: u8 = 1;
 const DONE: u8 = 0;
 const BROKEN: u8 = 2;
 
-fn threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8))
-}
-
 fn byte(r: &mut impl Read) -> io::Result<u8> {
     Ok(wire::read::<1>(r)?[0])
+}
+
+fn name(path: &Path) -> io::Result<&OsStr> {
+    path.file_name().ok_or_else(invalid)
+}
+
+fn stopped() -> io::Error {
+    io::Error::other("stopped")
 }
 
 fn closed(error: &io::Error) -> bool {
@@ -80,11 +84,25 @@ fn join<T>(worker: std::thread::ScopedJoinHandle<'_, io::Result<T>>) -> io::Resu
         .unwrap_or_else(|_| Err(io::Error::other("sync worker panicked")))
 }
 
-const LEAVE: [io::ErrorKind; 3] = [
-    io::ErrorKind::NotFound,
-    io::ErrorKind::PermissionDenied,
-    io::ErrorKind::AlreadyExists,
-];
+/// Why the source left an item out. Error numbers differ between systems.
+const LEAVE: [libc::c_int; 4] = [libc::ENOENT, libc::EACCES, libc::EEXIST, libc::EDEADLK];
+
+fn put_reason(out: &mut Vec<u8>, error: &io::Error) {
+    let number = match error.kind() {
+        io::ErrorKind::NotFound => libc::ENOENT,
+        io::ErrorKind::PermissionDenied => libc::EACCES,
+        _ => error.raw_os_error().unwrap_or(0),
+    };
+    let kind = LEAVE.iter().position(|&n| n == number);
+    out.extend_from_slice(&[LEFT, kind.unwrap_or(LEAVE.len()) as u8]);
+}
+
+fn get_reason(r: &mut impl Read) -> io::Result<io::Error> {
+    Ok(match LEAVE.get(byte(r)? as usize) {
+        Some(&number) => io::Error::from_raw_os_error(number),
+        None => io::Error::other("could not read"),
+    })
+}
 
 // The source.
 
@@ -92,6 +110,8 @@ enum Ask {
     Get,
     /// The contents matched at this size and date.
     Details(u64, (i64, i64)),
+    /// The receiver already has the file with this number.
+    Link(u64),
     Folder,
     Exists,
 }
@@ -102,7 +122,7 @@ enum Order {
     Last,
 }
 
-/// Bytes that are ready to send, then possibly the spans of one file.
+/// Bytes that are ready to send, then possibly one file to send as it is read.
 #[derive(Default)]
 struct Part {
     data: Vec<u8>,
@@ -115,7 +135,7 @@ type Answer = io::Result<Vec<Part>>;
 
 struct Sender<'a> {
     root: &'a Root,
-    scope: ScopeIndex<'a>,
+    included: Included<'a>,
     cancel: &'a Cancellation,
     planned: (usize, u64),
     sent: AtomicU64,
@@ -135,7 +155,7 @@ pub(super) fn send(
 ) -> io::Result<()> {
     let sender = Sender {
         root,
-        scope: ScopeIndex::new(req),
+        included: Included::new(req),
         cancel,
         planned,
         sent: AtomicU64::new(0),
@@ -150,9 +170,8 @@ pub(super) fn send(
         let sender = &sender;
         let (orders, waiting) = mpsc::sync_channel::<mpsc::Receiver<Answer>>(GROUPS);
         let (work, jobs) = mpsc::sync_channel::<(Order, mpsc::SyncSender<Answer>)>(GROUPS);
-        let jobs = Mutex::new(jobs);
+        let jobs = Arc::new(Mutex::new(jobs));
         let reader = scope.spawn(move || sender.requests(requests, &orders, &work));
-        let jobs = std::sync::Arc::new(jobs);
         for _ in 0..threads() {
             let jobs = jobs.clone();
             scope.spawn(move || loop {
@@ -188,10 +207,10 @@ impl Sender<'_> {
         let done = self.served.load(Relaxed).max(self.finished.load(Relaxed));
         self.cancel.report(Progress {
             phase: Phase::Syncing,
-            entries: self.planned.0,
+            items: self.planned.0,
             bytes: self.planned.1,
-            processed: self.sent.load(Relaxed).min(self.planned.1),
-            published: done.min(self.planned.0),
+            items_done: done.min(self.planned.0),
+            bytes_done: self.sent.load(Relaxed).min(self.planned.1),
         });
     }
 
@@ -212,6 +231,7 @@ impl Sender<'_> {
                     let seconds = i64::from_be_bytes(wire::read(&mut input)?);
                     Ask::Details(size, (seconds, i64::from_be_bytes(wire::read(&mut input)?)))
                 }
+                LINK => Ask::Link(number(&mut input)?),
                 FOLDER => Ask::Folder,
                 EXISTS => Ask::Exists,
                 COUNT => {
@@ -274,10 +294,10 @@ impl Sender<'_> {
         let mut part = Part::default();
         for (ask, path) in asks {
             self.cancel.check()?;
-            self.scope.check(&path)?;
+            self.included.check(&path)?;
             let (start, bytes) = (part.data.len(), part.bytes);
             let result = if self.stop.load(Relaxed) {
-                Err(io::Error::other("stopped"))
+                Err(stopped())
             } else {
                 self.item(&ask, &path, &mut parents, &mut part)
             };
@@ -287,9 +307,7 @@ impl Sender<'_> {
                 }
                 part.data.truncate(start);
                 part.bytes = bytes;
-                let kind = LEAVE.iter().position(|&k| k == e.kind());
-                part.data
-                    .extend_from_slice(&[LEFT, kind.unwrap_or(LEAVE.len()) as u8]);
+                put_reason(&mut part.data, &e);
             }
             part.items += 1;
             if part.file.is_some() {
@@ -307,25 +325,20 @@ impl Sender<'_> {
         parents: &mut Parents<'_>,
         part: &mut Part,
     ) -> io::Result<()> {
-        let name = path.file_name().ok_or_else(invalid)?;
+        let name = name(path)?;
         let out = &mut part.data;
         let dir = match ask {
             Ask::Exists => {
-                let found = parents
-                    .open(path)
-                    .and_then(|dir| scan::lookup(dir, name))
-                    .is_ok();
-                out.push(if found { YES } else { NO });
+                let found = parents.open(path).and_then(|dir| scan::exists(dir, name));
+                out.push(if direct::missing(found)? { YES } else { NO });
                 return Ok(());
             }
             Ask::Folder => {
                 let file = folder(&self.root.fd, path)?;
-                let stamp = scan::metadata(fs::fstat(&file)?)?;
-                head(out, ITEM, &stamp, Some(&file))?;
-                out.push(NOTHING);
-                return Ok(());
+                put_item(out, ITEM, &scan::metadata(fs::fstat(&file)?)?, NOTHING)?;
+                return put_details(out, Some(&file));
             }
-            Ask::Get | Ask::Details(..) => parents.open(path)?,
+            _ => parents.open(path)?,
         };
         let file = match scan::open_file(dir, name) {
             // Only links refuse to open this way.
@@ -334,49 +347,53 @@ impl Sender<'_> {
                 if stamp.kind != Kind::Link {
                     return Err(io::Error::other("changed while reading"));
                 }
-                let file = payload::metadata_file(dir, name, &stamp)?;
-                head(out, ITEM, &stamp, file.as_ref())?;
-                out.push(NOTHING);
-                return Ok(());
+                put_item(out, ITEM, &stamp, NOTHING)?;
+                return put_details(out, files::metadata_file(dir, name, &stamp)?.as_ref());
             }
             file => file?,
         };
         let stamp = scan::metadata(fs::fstat(&file)?)?;
-        if stamp.links == 0 {
-            return Err(io::ErrorKind::NotFound.into());
-        }
-        if stamp.kind != Kind::File || stamp.privileged_mode() {
-            return Err(io::Error::other("unsupported item"));
-        }
-        if matches!(ask, Ask::Details(size, mtime) if (*size, *mtime) == (stamp.size, stamp.mtime))
-        {
-            head(out, DETAILS, &stamp, Some(&file))?;
-            out.push(NOTHING);
-            return Ok(());
-        }
-        head(out, ITEM, &stamp, Some(&file))?;
-        if stamp.size > WHOLE || direct::sparse(&file, stamp.size)? {
-            out.push(SPANS);
-            part.file = Some((file, stamp.size));
-            return Ok(());
+        direct::check_regular(&stamp)?;
+        match ask {
+            Ask::Link(number) if *number == stamp.ino => {
+                out.push(YES);
+                return Ok(());
+            }
+            Ask::Details(size, mtime) if (*size, *mtime) == (stamp.size, stamp.mtime) => {
+                put_item(out, DETAILS, &stamp, NOTHING)?;
+                return put_details(out, Some(&file));
+            }
+            _ => {}
         }
         // A file may still be growing. Take what it holds now with the date
-        // read above, so the next sync sees whatever came later.
-        out.push(DATA);
-        let start = out.len() + 4;
-        out.resize(start + stamp.size as usize, 0);
-        let mut end = start;
-        while end < out.len() {
-            match file.read_at(&mut out[end..], (end - start) as u64) {
-                Ok(0) => break,
-                Ok(n) => end += n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
+        // read above, so the next sync sees whatever came later. Its details
+        // follow the data, for the same reason.
+        if stamp.size <= WHOLE {
+            let before = out.len();
+            put_item(out, ITEM, &stamp, DATA)?;
+            let start = out.len() + 4;
+            out.resize(start + stamp.size as usize, 0);
+            let mut end = start;
+            while end < out.len() {
+                match file.read_at(&mut out[end..], (end - start) as u64) {
+                    Ok(0) => break,
+                    Ok(n) => end += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
             }
+            out.truncate(end);
+            out[start - 4..start].copy_from_slice(&((end - start) as u32).to_be_bytes());
+            let details = Outgoing::new(&file)?;
+            if !details.large() {
+                part.bytes += (end - start) as u64;
+                out.push(1);
+                return details.write(out);
+            }
+            out.truncate(before);
         }
-        out.truncate(end);
-        out[start - 4..start].copy_from_slice(&((end - start) as u32).to_be_bytes());
-        part.bytes += (end - start) as u64;
+        put_item(out, ITEM, &stamp, SPANS)?;
+        part.file = Some((file, stamp.size));
         Ok(())
     }
 
@@ -386,7 +403,6 @@ impl Sender<'_> {
         out: &mut Output<'_>,
     ) -> io::Result<()> {
         let mut pool = Pool::default();
-        let mut buffer = Vec::new();
         let mut reported = Instant::now();
         // The reader's own error explains an early end.
         while let Ok(answer) = waiting.recv() {
@@ -398,8 +414,7 @@ impl Sender<'_> {
                 out.write_all(&part.data)?;
                 self.sent.fetch_add(part.bytes, Relaxed);
                 if let Some((file, size)) = part.file {
-                    buffer.resize(BLOCK, 0);
-                    self.spans(out, &file, size, &mut pool, &mut buffer)?;
+                    self.spans(out, &file, size, &mut pool)?;
                 }
                 self.served.fetch_add(part.items, Relaxed);
                 if reported.elapsed() >= REPORT {
@@ -420,27 +435,12 @@ impl Sender<'_> {
         file: &File,
         size: u64,
         pool: &mut Pool,
-        buffer: &mut [u8],
     ) -> io::Result<()> {
-        let holes = direct::sparse(file, size).unwrap_or(false);
-        let failed = Mutex::new(None);
+        let holes = files::sparse(file, size).unwrap_or(false);
+        let failed = AtomicBool::new(false);
         let mut at = 0;
         while at < size {
-            let range = if holes {
-                match fs::seek(file, fs::SeekFrom::Data(at)) {
-                    Err(rustix::io::Errno::NXIO) => size..size,
-                    Err(_) => at..size,
-                    Ok(start) => {
-                        let start = start.clamp(at, size);
-                        match fs::seek(file, fs::SeekFrom::Hole(start)) {
-                            Ok(end) if end > start => start..end.min(size),
-                            _ => start..size,
-                        }
-                    }
-                }
-            } else {
-                at..size
-            };
+            let range = files::data_range(file, at, size, holes);
             self.sent.fetch_add(range.start - at, Relaxed);
             at = range.start;
             if range.is_empty() {
@@ -454,16 +454,14 @@ impl Sender<'_> {
                 range,
                 8,
                 pool,
-                buffer,
                 self.cancel,
                 |pos, data| {
                     if self.stop.load(Relaxed) {
                         return Err(io::Error::other(ShortSpan));
                     }
                     file.read_exact_at(data, pos).map_err(|e| {
-                        if e.kind() != io::ErrorKind::UnexpectedEof {
-                            *failed.lock().unwrap() = Some(e);
-                        }
+                        // A shorter file still has a complete beginning.
+                        failed.fetch_or(e.kind() != io::ErrorKind::UnexpectedEof, Relaxed);
                         io::Error::other(ShortSpan)
                     })
                 },
@@ -471,8 +469,7 @@ impl Sender<'_> {
                     out.write_all(if pos == start { &header } else { &[SPAN] })?;
                     out.write_all(data)?;
                     at = pos + data.len() as u64;
-                    let sent = data.len() as u64;
-                    self.sent.fetch_add(sent, Relaxed);
+                    self.sent.fetch_add(data.len() as u64, Relaxed);
                     self.report();
                     Ok(())
                 },
@@ -487,20 +484,36 @@ impl Sender<'_> {
                 result => result?,
             }
         }
-        if failed.into_inner().unwrap().is_some() {
+        let details = Outgoing::new(file);
+        let (Ok(details), false) = (details, failed.into_inner()) else {
             return out.write_all(&[BROKEN]);
-        }
+        };
         let mut end = [DONE; 9];
         end[1..].copy_from_slice(&at.to_be_bytes());
-        out.write_all(&end)
+        out.write_all(&end)?;
+        out.write_all(&[1])?;
+        details.write(out)
     }
 }
 
-fn head(out: &mut Vec<u8>, tag: u8, stamp: &Stamp, file: Option<&File>) -> io::Result<()> {
+fn put_item(out: &mut Vec<u8>, tag: u8, stamp: &Stamp, body: u8) -> io::Result<()> {
     out.push(tag);
     put_stamp(out, stamp)?;
+    out.push(body);
+    Ok(())
+}
+
+fn put_details(out: &mut Vec<u8>, file: Option<&File>) -> io::Result<()> {
     out.push(file.is_some().into());
-    file.map_or(Ok(()), |file| attrs::send(out, file))
+    file.map_or(Ok(()), |file| Outgoing::new(file)?.write(out))
+}
+
+fn get_details(input: &mut impl Read, kind: Kind) -> io::Result<Option<Incoming>> {
+    Ok(match (flag(input)?, kind) {
+        (false, _) => None,
+        (true, Kind::File) => Some(Incoming::regular(input)?),
+        (true, kind) => Some(Incoming::non_regular(input, kind)?),
+    })
 }
 
 // The receiver.
@@ -509,6 +522,7 @@ fn head(out: &mut Vec<u8>, tag: u8, stamp: &Stamp, file: Option<&File>) -> io::R
 enum What {
     Get,
     Details,
+    Link(u64),
     Folder,
     Extra,
 }
@@ -522,6 +536,12 @@ impl Item {
     fn path(&self) -> &Path {
         &self.record.row.path
     }
+
+    /// The source file that this name shared with others in the review.
+    fn group(&self) -> Option<Group> {
+        let source = self.record.source.as_ref().filter(|s| s.links > 1);
+        source.map(|s| (s.dev, s.ino))
+    }
 }
 
 enum Want {
@@ -532,9 +552,9 @@ enum Want {
 
 struct Reply {
     stamp: Stamp,
-    attrs: Option<attrs::Incoming>,
-    details: bool,
-    data: Vec<u8>,
+    details: Option<Incoming>,
+    /// None if the contents already match.
+    data: Option<Vec<u8>>,
 }
 
 struct Receiver<'a> {
@@ -546,32 +566,23 @@ struct Receiver<'a> {
     error: Mutex<Option<io::Error>>,
     /// No more replies can arrive.
     lost: AtomicBool,
-    /// Matched files that changed since, and now need their contents.
+    /// Names that this volume could not link, and now need the contents.
     again: Mutex<Vec<Record>>,
-    /// Files with several names at the source, under the first that landed.
-    landed: Mutex<HashMap<(u64, u64), PathBuf>>,
+    /// Files with several names at the source, by their group in the review.
+    landed: Mutex<HashMap<Group, Landed>>,
     /// Folders that could close their contents to the rest of the pass.
     late: Mutex<Vec<(Item, Reply)>>,
 }
 
-pub(super) fn receive(
-    review: &Review,
-    count: usize,
-    io: &mut Connection,
-) -> io::Result<CopyOutcome> {
+pub(super) fn receive(approved: &Approved, io: &mut Connection) -> io::Result<Outcome> {
     #[cfg(target_os = "macos")]
     let _policy = scan::inhibit_hydration()?;
+    let review = &approved.review;
     let cancel = &review.cancel;
-    review.destination.check_identity()?;
-    let planned = (count, review.summary.bytes_to_copy);
+    review.destination.still_there()?;
+    let plan = direct::Plan::of(review, approved.count);
     let receiver = Receiver {
-        job: direct::Job::new(
-            None,
-            &review.destination.fd,
-            cancel,
-            planned,
-            review.unread.clone(),
-        ),
+        job: direct::Job::new(None, &review.destination.fd, cancel, plan),
         device: review.source.initial().dev,
         pending: Mutex::new(0),
         idle: Condvar::new(),
@@ -581,7 +592,6 @@ pub(super) fn receive(
         landed: Mutex::default(),
         late: Mutex::default(),
     };
-    cancel.report(Progress::default());
     receiver.job.report();
     let tell = !io.is_client();
     let (requests, replies) = io.asking()?;
@@ -589,7 +599,7 @@ pub(super) fn receive(
         let receiver = &receiver;
         let (wants, wanted) = mpsc::sync_channel(GROUPS * 2);
         let (work, jobs) = mpsc::sync_channel::<Vec<(Item, Reply)>>(GROUPS);
-        let jobs = std::sync::Arc::new(Mutex::new(jobs));
+        let jobs = Arc::new(Mutex::new(jobs));
         for _ in 0..threads() {
             let jobs = jobs.clone();
             scope.spawn(move || {
@@ -623,13 +633,13 @@ pub(super) fn receive(
             told: Instant::now(),
         };
         let asked = asker.run(review);
-        let stopped = asker.finish(asked.is_err());
+        let ended = asker.finish(asked.is_err());
         drop(asker);
         let read = join(reader);
         // The other computer's own explanation comes first, then the first
         // failure here. A closed connection only follows from either.
         let first = receiver.error.lock().unwrap().take();
-        match (read, first, asked.and(stopped)) {
+        match (read, first, asked.and(ended)) {
             (Err(e), _, _) if !closed(&e) => Err(e),
             (_, Some(e), _) => Err(e),
             (_, _, Err(e)) if !closed(&e) => Err(e),
@@ -642,8 +652,7 @@ pub(super) fn receive(
     });
     cancel.check()?;
     result?;
-    receiver.job.report();
-    Ok(receiver.job.outcome())
+    direct::finish(receiver.job, &review.destination)
 }
 
 /// Sends requests from the review and tells the reader what to expect.
@@ -698,20 +707,25 @@ impl Asker<'_, '_> {
         if self.group.len() == ITEMS || (!self.group.is_empty() && self.bytes + size > BYTES) {
             self.close()?;
         }
-        let tag = match what {
-            What::Get => GET,
-            What::Details => DETAILS,
-            What::Folder => FOLDER,
-            What::Extra => EXISTS,
-        };
-        self.out.write_all(&[tag])?;
-        if what == What::Details {
-            let s = record.source.as_ref().ok_or_else(invalid)?;
-            self.out.write_all(&s.size.to_be_bytes())?;
-            self.out.write_all(&s.mtime.0.to_be_bytes())?;
-            self.out.write_all(&s.mtime.1.to_be_bytes())?;
+        let mut data = Vec::with_capacity(64);
+        match what {
+            What::Get => data.push(GET),
+            What::Details => {
+                let s = record.source.as_ref().ok_or_else(invalid)?;
+                data.push(DETAILS);
+                data.extend_from_slice(&s.size.to_be_bytes());
+                data.extend_from_slice(&s.mtime.0.to_be_bytes());
+                data.extend_from_slice(&s.mtime.1.to_be_bytes());
+            }
+            What::Link(number) => {
+                data.push(LINK);
+                data.extend_from_slice(&number.to_be_bytes());
+            }
+            What::Folder => data.push(FOLDER),
+            What::Extra => data.push(EXISTS),
         }
-        put_path(&mut self.out, &record.row.path)?;
+        put_path(&mut data, &record.row.path)?;
+        self.out.write_all(&data)?;
         self.group.push(Item { what, record });
         self.bytes += size;
         Ok(())
@@ -775,65 +789,31 @@ impl Asker<'_, '_> {
         let receiver = self.receiver;
         let job = &receiver.job;
         self.roots(review)?;
-        let mut linked = Vec::new();
-        let mut failed = HashSet::new();
-        let mut parents = Parents::new(job.destination);
+        let mut rows = Rows::new(job);
         for item in records(&review.records) {
-            let item = item?;
-            let path = &item.row.path;
-            if let Some(kind) = direct::left_out(&item) {
-                let path = path.clone();
-                job.skipped.lock().unwrap().push(Skipped { path, kind });
+            let Some(item) = rows.next(item?)? else {
                 continue;
-            }
-            if !matches!(
-                item.row.action,
-                Action::Add | Action::Replace | Action::Metadata
-            ) || (!failed.is_empty() && path.ancestors().any(|p| failed.contains(p)))
-            {
-                continue;
-            }
+            };
             let stamp = item.source.as_ref().ok_or_else(invalid)?;
-            if stamp.kind == Kind::Dir {
-                if item.row.action == Action::Add {
-                    let name = path.file_name().ok_or_else(invalid)?;
-                    let made = parents
-                        .open(path)
-                        .and_then(|dir| job.make_folder(path, dir, name));
-                    if let Err(e) = made {
-                        if direct::fatal(&e) {
-                            return Err(e);
-                        }
-                        job.skip(path, &e);
-                        failed.insert(path.clone());
-                    }
-                }
+            if item.row.action == Action::Metadata && stamp.kind == Kind::File {
+                self.ask(What::Details, item)?;
                 continue;
             }
-            if stamp.size >= LARGE && item.row.action != Action::Metadata {
+            if stamp.size >= LARGE {
                 let access = fs::Access::WRITE_OK | fs::Access::EXEC_OK;
-                let open = parents
-                    .open(path)
+                let open = rows
+                    .parents
+                    .open(&item.row.path)
                     .and_then(|dir| Ok(fs::accessat(dir, ".", access, AtFlags::empty())?));
                 if let Err(e) = open {
-                    job.settle(path, Err(e))?;
+                    job.settle(&item.row.path, Err(e))?;
                     continue;
                 }
             }
-            if item.row.action == Action::Metadata && stamp.kind == Kind::File {
-                self.ask(What::Details, item)?;
-            } else if stamp.kind == Kind::File && stamp.links > 1 {
-                linked.push(item);
-            } else {
-                self.ask(What::Get, item)?;
-            }
-        }
-        self.settle()?;
-        let again = std::mem::take(&mut *receiver.again.lock().unwrap());
-        for item in again {
             self.ask(What::Get, item)?;
         }
-        self.linked(linked)?;
+        self.settle()?;
+        self.linked(rows.linked())?;
         // Deletions follow every copy, children before their folders. Require
         // the source to still be there, or a lost drive would look empty.
         if review.summary.deletions > 0 {
@@ -849,10 +829,7 @@ impl Asker<'_, '_> {
         // Folder dates come last, because every change inside one updates it.
         for item in direct::reverse(&review.records) {
             let item = item?;
-            if matches!(item.row.action, Action::Add | Action::Metadata)
-                && item.source.as_ref().is_some_and(|s| s.kind == Kind::Dir)
-                && !item.row.path.ancestors().any(|p| failed.contains(p))
-            {
+            if rows.unfinished(&item) {
                 self.ask(What::Folder, item)?;
             }
         }
@@ -861,7 +838,7 @@ impl Asker<'_, '_> {
         late.sort_by(|a, b| b.0.path().cmp(a.0.path()));
         for (item, reply) in late {
             let result = receiver.finish_folder(&item, reply);
-            receiver.settle(&item, result);
+            job.settle(item.path(), result)?;
         }
         self.roots(review)?;
         self.check()
@@ -869,34 +846,43 @@ impl Asker<'_, '_> {
 
     /// Names that share one file at the source also share one in the copy.
     /// Fetch each file under its first name, or the next if that one fails.
-    fn linked(&mut self, mut items: Vec<Record>) -> io::Result<()> {
+    fn linked(&mut self, (mut items, landed): Linked) -> io::Result<()> {
         let receiver = self.receiver;
+        *receiver.landed.lock().unwrap() = landed;
         while !items.is_empty() {
             let mut asked = HashSet::new();
             let mut rest = Vec::new();
             for item in items {
                 let stamp = item.source.as_ref().ok_or_else(invalid)?;
-                let id = (stamp.dev, stamp.ino);
-                let first = receiver.landed.lock().unwrap().get(&id).cloned();
-                if let Some(first) = first {
-                    self.check()?;
-                    let path = &item.row.path;
-                    let replace = item.row.action == Action::Replace;
-                    let result = folder(receiver.job.destination, parent(path)).and_then(|dir| {
-                        let name = path.file_name().ok_or_else(invalid)?;
-                        receiver.job.link(&first, &dir, name, replace)
-                    });
-                    receiver.job.settle(path, result)?;
-                } else if asked.insert(id) {
-                    self.ask(What::Get, item)?;
-                } else {
-                    rest.push(item);
-                }
+                let group = (stamp.dev, stamp.ino);
+                let landed = receiver.landed.lock().unwrap().get(&group).cloned();
+                let first = landed.as_ref().filter(|l| l.lends_to(&item));
+                let what = match first.filter(|_| receiver.job.links.load(Relaxed)) {
+                    Some(first) => What::Link(first.number),
+                    // Two names of one file must not change it at once.
+                    None if landed.is_none() && !asked.insert(group) => {
+                        rest.push(item);
+                        continue;
+                    }
+                    None => self.contents(&item),
+                };
+                self.ask(what, item)?;
+            }
+            self.settle()?;
+            for item in std::mem::take(&mut *receiver.again.lock().unwrap()) {
+                self.ask(self.contents(&item), item)?;
             }
             self.settle()?;
             items = rest;
         }
-        self.settle()
+        Ok(())
+    }
+
+    fn contents(&self, item: &Record) -> What {
+        match item.row.action {
+            Action::Metadata => What::Details,
+            _ => What::Get,
+        }
     }
 }
 
@@ -905,6 +891,13 @@ impl Receiver<'_> {
         self.job.stop.store(true, Relaxed);
         self.error.lock().unwrap().get_or_insert(error);
         self.idle.notify_all();
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.job.stop.load(Relaxed) {
+            return Err(stopped());
+        }
+        self.job.cancel.check()
     }
 
     fn finished(&self) {
@@ -949,17 +942,27 @@ impl Receiver<'_> {
             };
             let mut ready = Vec::with_capacity(items.len());
             for item in items {
+                let tags: &[u8] = match item.what {
+                    What::Extra => &[LEFT, YES, NO],
+                    What::Link(_) => &[LEFT, ITEM, YES],
+                    What::Details => &[LEFT, ITEM, DETAILS],
+                    What::Get | What::Folder => &[LEFT, ITEM],
+                };
+                let tag = self.reply(&mut input, tags)?;
                 if item.what == What::Extra {
-                    let found = self.reply(&mut input, &[YES, NO])? == YES;
-                    let result = parents
-                        .open(item.path())
-                        .and_then(|dir| self.job.delete_unless(&item.record, dir, |_| found));
+                    let found = match tag {
+                        LEFT => Err(get_reason(&mut input)?),
+                        tag => Ok(tag == YES),
+                    };
+                    let result = self.check().and_then(|()| {
+                        let dir = parents.open(item.path())?;
+                        self.job.delete_unless(&item.record, dir, |_| found)
+                    });
                     self.settle(&item, result);
                     continue;
                 }
-                let tag = self.reply(&mut input, &[ITEM, DETAILS, LEFT])?;
                 if tag == LEFT {
-                    let kind = LEAVE.get(byte(&mut input)? as usize).copied();
+                    let why = get_reason(&mut input)?;
                     if item.what == What::Folder && item.record.row.action == Action::Add {
                         // It vanished before anything inside could arrive.
                         if let Some(name) = item.path().file_name() {
@@ -968,7 +971,11 @@ impl Receiver<'_> {
                                 .map(|dir| fs::unlinkat(dir, name, AtFlags::REMOVEDIR));
                         }
                     }
-                    self.settle(&item, Err(kind.unwrap_or(io::ErrorKind::Other).into()));
+                    self.settle(&item, Err(why));
+                    continue;
+                }
+                if tag == YES {
+                    self.link(item, &mut parents);
                     continue;
                 }
                 let stamp = get_stamp(&mut input, self.device)?;
@@ -976,40 +983,38 @@ impl Receiver<'_> {
                 if (stamp.kind == Kind::Dir) != folder
                     || !matches!(stamp.kind, Kind::Dir | Kind::File | Kind::Link)
                     || (!folder && stamp.privileged_mode())
-                    || (tag == DETAILS && item.what != What::Details)
                 {
                     return Err(invalid());
                 }
-                let attrs = match (flag(&mut input)?, stamp.kind) {
-                    (false, _) => None,
-                    (true, Kind::File) => Some(attrs::Incoming::regular(&mut input)?),
-                    (true, kind) => Some(attrs::Incoming::non_regular(&mut input, kind)?),
-                };
-                let mut reply = Reply {
-                    stamp,
-                    attrs,
-                    details: tag == DETAILS,
-                    data: Vec::new(),
-                };
-                match byte(&mut input)? {
-                    NOTHING if reply.details || reply.stamp.kind != Kind::File => {}
-                    DATA if reply.stamp.kind == Kind::File && !reply.details => {
+                let whole = stamp.kind == Kind::File && tag == ITEM;
+                let data = match byte(&mut input)? {
+                    NOTHING if !whole => None,
+                    DATA if whole => {
                         let size = u32::from_be_bytes(wire::read(&mut input)?);
-                        if u64::from(size) > WHOLE.min(reply.stamp.size) {
+                        if u64::from(size) > WHOLE.min(stamp.size) {
                             return Err(invalid());
                         }
-                        reply.data = vec![0; size as usize];
-                        input.read_exact(&mut reply.data)?;
+                        let mut data = vec![0; size as usize];
+                        input.read_exact(&mut data)?;
+                        Some(data)
                     }
-                    SPANS if reply.stamp.kind == Kind::File && !reply.details => {
+                    SPANS if whole => {
                         hand(&mut ready);
-                        let result = self.spans(&item, reply, &mut input, &mut pool)?;
+                        let result = self.spans(&item, &stamp, &mut input, &mut pool)?;
                         self.settle(&item, result);
                         continue;
                     }
                     _ => return Err(invalid()),
-                }
-                ready.push((item, reply));
+                };
+                let details = get_details(&mut input, stamp.kind)?;
+                ready.push((
+                    item,
+                    Reply {
+                        stamp,
+                        details,
+                        data,
+                    },
+                ));
             }
             hand(&mut ready);
         }
@@ -1024,97 +1029,114 @@ impl Receiver<'_> {
         }
     }
 
+    /// Give the file that already landed one more name.
+    fn link(&self, item: Item, parents: &mut Parents<'_>) {
+        let group = item.group();
+        let first = group.and_then(|g| self.landed.lock().unwrap().get(&g).cloned());
+        let result = self.check().and_then(|()| {
+            let first = first.ok_or_else(invalid)?.path;
+            let dir = parents.open(item.path())?;
+            let old = item.record.destination.as_ref();
+            self.job.link(&first, dir, name(item.path())?, old)
+        });
+        match result {
+            Err(e) if self.job.unlinkable(&e) => {
+                self.again.lock().unwrap().push(item.record);
+                self.finished();
+            }
+            result => self.settle(&item, result),
+        }
+    }
+
     /// Write a file while it arrives. The outer error means that the stream
     /// itself failed. Otherwise read all of it, even if it cannot be kept.
     fn spans(
         &self,
         item: &Item,
-        reply: Reply,
+        stamp: &Stamp,
         input: &mut (impl Read + Send),
         pool: &mut Pool,
     ) -> io::Result<io::Result<u64>> {
-        let size = reply.stamp.size;
-        let mut buffer = vec![0; BLOCK];
-        let mut holes = stage::Holes::default();
+        let size = stamp.size;
+        let mut holes = files::Holes::default();
         let mut slot = self.create(item.path());
+        let mut check = slot
+            .as_ref()
+            .ok()
+            .map(|slot| Check::new(self.job.verify, &slot.file));
         let mut end = 0;
-        let mut receive = || -> io::Result<u64> {
-            loop {
-                match byte(input)? {
-                    SPAN => {}
-                    DONE => return number(input),
-                    BROKEN => {
-                        slot = Err(io::Error::other("could not read"));
-                        return Ok(end);
+        let total = loop {
+            match byte(input)? {
+                SPAN => {}
+                DONE => break number(input)?,
+                BROKEN => return Ok(Err(io::Error::other("could not read"))),
+                _ => return Err(invalid()),
+            }
+            let range = number(input)?..number(input)?;
+            if range.start < end || range.end <= range.start || range.end > size {
+                return Err(invalid());
+            }
+            holes.record(end, range.start)?;
+            self.job.moved.fetch_add(range.start - end, Relaxed);
+            let start = range.start;
+            let result = transfer(
+                range,
+                64,
+                pool,
+                self.job.cancel,
+                |pos, data| {
+                    if pos != start {
+                        match byte(input)? {
+                            SPAN => {}
+                            DONE => return Err(io::Error::other(ShortSpan)),
+                            _ => return Err(invalid()),
+                        }
                     }
-                    _ => return Err(invalid()),
-                }
-                let range = number(input)?..number(input)?;
-                if range.start < end || range.end <= range.start || range.end > size {
-                    return Err(invalid());
-                }
-                holes.record(end, range.start)?;
-                self.job.moved.fetch_add(range.start - end, Relaxed);
-                let start = range.start;
-                let result = transfer(
-                    range,
-                    64,
-                    pool,
-                    &mut buffer,
-                    self.job.cancel,
-                    |pos, data| {
-                        if pos != start {
-                            match byte(input)? {
-                                SPAN => {}
-                                DONE => return Err(io::Error::other(ShortSpan)),
-                                _ => return Err(invalid()),
-                            }
-                        }
-                        input.read_exact(data)
-                    },
-                    |pos, data| {
-                        let written = match &slot {
-                            Ok(slot) if !self.job.stop.load(Relaxed) => {
-                                slot.file.write_all_at(data, pos)
-                            }
-                            _ => Ok(()),
-                        };
+                    input.read_exact(data)
+                },
+                |pos, data| {
+                    if let (Ok(out), Some(check)) = (&slot, &mut check) {
+                        let written = self.check().and_then(|()| {
+                            check.data(pos, data);
+                            out.file.write_all_at(data, pos)
+                        });
                         if let Err(e) = written {
-                            if direct::fatal(&e) {
+                            slot = Err(if direct::fatal(&e) {
                                 self.fail(e);
-                                slot = Err(io::Error::other("stopped"));
+                                stopped()
                             } else {
-                                slot = Err(e);
-                            }
+                                e
+                            });
                         }
-                        end = pos + data.len() as u64;
-                        self.job.moved.fetch_add(data.len() as u64, Relaxed);
-                        self.job.report();
-                        Ok(())
-                    },
-                );
-                match result {
-                    Err(e) if short_span(&e) => {}
-                    result => result?,
-                }
+                    }
+                    end = pos + data.len() as u64;
+                    self.job.moved.fetch_add(data.len() as u64, Relaxed);
+                    self.job.report();
+                    Ok(())
+                },
+            );
+            match result {
+                Err(e) if short_span(&e) => {}
+                result => result?,
             }
         };
-        let total = receive()?;
         if total < end || total > size {
             return Err(invalid());
         }
-        holes.record(end, total)?;
+        let details = get_details(input, Kind::File)?;
         Ok(slot.and_then(|slot| {
-            if self.job.stop.load(Relaxed) {
-                return Err(io::Error::other("stopped"));
-            }
+            self.check()?;
             if total != end {
+                holes.record(end, total)?;
                 slot.file.set_len(total)?;
             }
             // A volume without empty ranges still has every byte.
             let _ = holes.finish(&slot.file, self.job.cancel);
-            self.job.cancel.check()?;
-            self.land(item, slot, &reply.stamp, reply.attrs)?;
+            self.check()?;
+            if let Some(check) = check {
+                check.confirm(&slot.file, self.job.cancel)?;
+            }
+            self.land(item, slot, stamp, details)?;
             Ok(total)
         }))
     }
@@ -1127,30 +1149,20 @@ impl Receiver<'_> {
     fn install(&self, items: Vec<(Item, Reply)>) {
         let mut parents = Parents::new(self.job.destination);
         for (item, reply) in items {
-            if self.job.stop.load(Relaxed) || self.job.cancel.check().is_err() {
+            if self.check().is_err() {
                 self.finished();
                 continue;
             }
             let result = match item.what {
                 What::Folder => {
                     let own = reply.stamp.mode & 0o700 == 0o700;
-                    if !own || reply.attrs.as_ref().is_some_and(attrs::Incoming::guarded) {
+                    if !own || reply.details.as_ref().is_some_and(Incoming::guarded) {
                         self.late.lock().unwrap().push((item, reply));
                         self.finished();
                         continue;
                     }
                     self.finish_folder(&item, reply)
                 }
-                _ if reply.details => match self.details(&item, reply, &mut parents) {
-                    Ok(false) => {
-                        let mut record = item.record;
-                        record.row.action = Action::Replace;
-                        self.again.lock().unwrap().push(record);
-                        self.finished();
-                        continue;
-                    }
-                    result => result.map(|_| 0),
-                },
                 _ => self.write(&item, reply, &mut parents),
             };
             self.settle(&item, result);
@@ -1159,24 +1171,30 @@ impl Receiver<'_> {
 
     fn write(&self, item: &Item, reply: Reply, parents: &mut Parents<'_>) -> io::Result<u64> {
         let dir = parents.open(item.path())?;
-        let name = item.path().file_name().ok_or_else(invalid)?;
+        let old = item.record.destination.as_ref();
         if reply.stamp.kind == Kind::Link {
             let temp = self.job.temporary();
-            let cancel = self.job.cancel;
-            payload::install_non_regular(reply.attrs, &reply.stamp, dir, &temp, cancel).map_err(
-                |e| {
-                    let _ = fs::unlinkat(dir, &temp, AtFlags::empty());
-                    e
-                },
-            )?;
-            self.job
-                .land(dir, &temp, name, item.record.row.action != Action::Add)?;
+            files::make_link(dir, &temp, &reply.stamp, |file| {
+                match (reply.details, file) {
+                    (Some(details), Some(file)) => {
+                        details.apply(Destination::new(file)?, self.job.cancel)
+                    }
+                    _ => Ok(()),
+                }
+            })?;
+            self.job.land(dir, &temp, name(item.path())?, old)?;
             return Ok(0);
         }
+        let Some(data) = &reply.data else {
+            return self.details(item, reply, dir);
+        };
         let slot = Slot::new(dir.try_clone()?, self.job.temporary())?;
-        slot.file.write_all_at(&reply.data, 0)?;
-        self.land(item, slot, &reply.stamp, reply.attrs)?;
-        let size = reply.data.len() as u64;
+        let mut check = Check::new(self.job.verify, &slot.file);
+        slot.file.write_all_at(data, 0)?;
+        check.data(0, data);
+        check.confirm(&slot.file, self.job.cancel)?;
+        let size = data.len() as u64;
+        self.land(item, slot, &reply.stamp, reply.details)?;
         self.job.moved.fetch_add(size, Relaxed);
         Ok(size)
     }
@@ -1187,80 +1205,52 @@ impl Receiver<'_> {
         item: &Item,
         mut slot: Slot,
         stamp: &Stamp,
-        attrs: Option<attrs::Incoming>,
+        details: Option<Incoming>,
     ) -> io::Result<()> {
-        if let Some(attrs) = attrs {
-            attrs.apply(attrs::Destination::new(&slot.file)?, self.job.cancel)?;
+        if let Some(details) = details {
+            details.apply(Destination::new(&slot.file)?, self.job.cancel)?;
         }
-        stage::set_mode_time(&slot.file, stamp)?;
-        let name = item.path().file_name().ok_or_else(invalid)?;
-        let replace = item.record.row.action != Action::Add;
+        files::set_mode_time(&slot.file, stamp)?;
         slot.kept = true;
-        self.job.land(&slot.dir, &slot.name, name, replace)?;
-        if let Some(s) = item.record.source.as_ref().filter(|s| s.links > 1) {
-            let mut landed = self.landed.lock().unwrap();
-            landed
-                .entry((s.dev, s.ino))
-                .or_insert_with(|| item.path().to_owned());
-        }
+        let old = item.record.destination.as_ref();
+        self.job
+            .land(&slot.dir, &slot.name, name(item.path())?, old)?;
+        self.landed(item, stamp, true);
         Ok(())
     }
 
+    fn landed(&self, item: &Item, stamp: &Stamp, new: bool) {
+        if let Some(group) = item.group() {
+            let mut all = self.landed.lock().unwrap();
+            Landed::note(&mut all, group, stamp.ino, item.path(), new);
+        }
+    }
+
     /// The contents already match. Bring over the date, permissions, and tags.
-    /// False means that the copy changed, so it needs the contents after all.
-    fn details(&self, item: &Item, reply: Reply, parents: &mut Parents<'_>) -> io::Result<bool> {
-        let dir = parents.open(item.path())?;
-        let name = item.path().file_name().ok_or_else(invalid)?;
-        let output = scan::open_file(dir, name)?;
+    fn details(&self, item: &Item, reply: Reply, dir: &File) -> io::Result<u64> {
+        let output = scan::open_file(dir, name(item.path())?)?;
         let old = scan::metadata(fs::fstat(&output)?)?;
         let compared = item.record.destination.as_ref().ok_or_else(invalid)?;
-        if (old.size, old.mtime) != (compared.size, compared.mtime) {
-            return Ok(false);
+        if !direct::matches(&old, compared, &reply.stamp) {
+            return Err(direct::taken());
         }
-        if let Some(attrs) = reply.attrs {
-            let pinned = attrs::Destination::reviewed(&output, old.links)?;
-            attrs.apply(pinned, self.job.cancel)?;
-        }
-        stage::set_mode_time(&output, &reply.stamp)?;
-        Ok(true)
+        files::update(&output, || {
+            if let Some(details) = reply.details {
+                let output = Destination::reviewed(&output, old.links)?;
+                details.apply(output, self.job.cancel)?;
+            }
+            files::set_mode_time(&output, &reply.stamp)
+        })?;
+        self.landed(item, &reply.stamp, false);
+        Ok(0)
     }
 
     fn finish_folder(&self, item: &Item, reply: Reply) -> io::Result<u64> {
         let output = folder(self.job.destination, item.path())?;
-        if let Some(attrs) = reply.attrs {
-            attrs.apply(attrs::Destination::new(&output)?, self.job.cancel)?;
+        if let Some(details) = reply.details {
+            details.apply(Destination::new(&output)?, self.job.cancel)?;
         }
-        stage::set_mode_time(&output, &reply.stamp)?;
+        files::set_mode_time(&output, &reply.stamp)?;
         Ok(0)
-    }
-}
-
-/// A private file beside its final name, removed unless it lands.
-struct Slot {
-    dir: File,
-    name: OsString,
-    file: File,
-    kept: bool,
-}
-
-impl Slot {
-    fn new(dir: File, name: OsString) -> io::Result<Self> {
-        let flags =
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let file = fs::openat(&dir, &name, flags, Bits::from_raw_mode(0o600))?.into();
-        Ok(Self {
-            dir,
-            name,
-            file,
-            kept: false,
-        })
-    }
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        if !self.kept {
-            let _ = fs::unlinkat(&self.dir, &self.name, AtFlags::empty());
-        }
     }
 }

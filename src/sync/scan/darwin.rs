@@ -41,15 +41,14 @@ impl Drop for NoHydration {
     }
 }
 
-pub(super) fn check_flags(flags: u32) -> io::Result<()> {
+/// Whether an item's contents are only in iCloud.
+pub(super) fn is_evicted(flags: u32) -> io::Result<bool> {
     const SF_DATALESS: u32 = 0x40000000;
     const SF_FIRMLINK: u32 = 0x00800000;
-    if flags & (SF_DATALESS | SF_FIRMLINK) != 0 {
-        return Err(io::Error::other(
-            "dataless placeholder or firmlink in sync tree",
-        ));
+    if flags & SF_FIRMLINK != 0 {
+        return Err(io::Error::other("system folder link in the selection"));
     }
-    Ok(())
+    Ok(flags & SF_DATALESS != 0)
 }
 
 const ERROR: u32 = 0x20000000; // ATTR_CMN_ERROR in sys/attr.h
@@ -66,6 +65,9 @@ const FILE: u32 = libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_DATALENGTH;
 const ACL: u32 = 0x0040_0000; // ATTR_CMN_EXTENDED_SECURITY, between flags and file ID
 const EXT_FLAGS: u32 = 0x200; // ATTR_CMNEXT_EXT_FLAGS, sys/attr.h
 const NO_XATTRS: u64 = 2; // EF_NO_XATTRS, sys/stat.h
+
+/// Flags that a copy keeps, or that the disk manages by itself.
+const CLONED: u32 = libc::UF_NODUMP | libc::UF_HIDDEN | libc::UF_TRACKED | libc::UF_COMPRESSED;
 
 fn malformed() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid getattrlistbulk record")
@@ -127,8 +129,25 @@ fn parse(row: &[u8], acls: bool) -> io::Result<(&OsStr, Option<Stamp>)> {
     // Bulk attributes describe the firmlink or mount point itself. A later
     // statat can instead see the directory on the other side.
     let flags = word(fields, 52)?;
-    check_flags(flags)?;
+    let evicted = is_evicted(flags)?;
     let object_type = word(fields, 12)?;
+    let wide = |i: usize| u64::from_ne_bytes(fields[i..i + 8].try_into().unwrap());
+    if evicted && fields.len() >= 64 {
+        // Never look any closer, which could start a download.
+        let item = Stamp {
+            kind: Kind::Evicted,
+            dev: word(fields, 8)? as i32 as u64,
+            ino: wide(56),
+            links: 1,
+            size: 0,
+            mode: word(fields, 48)? & 0o7777,
+            mtime: timestamp(wide(16) as i64, wide(24))?,
+            ctime: timestamp(wide(32) as i64, wide(40))?,
+            target: None,
+            plain: false,
+        };
+        return Ok((name, Some(item)));
+    }
     if word(row, 12)? != 0 {
         // Both mounted directories and automount triggers forbid lookup.
         if word(fields, 64)? != 0 {
@@ -149,7 +168,6 @@ fn parse(row: &[u8], acls: bool) -> io::Result<(&OsStr, Option<Stamp>)> {
     if fields.len() < if extended { 84 } else { 76 } {
         return Err(malformed());
     }
-    let wide = |i: usize| u64::from_ne_bytes(fields[i..i + 8].try_into().unwrap());
     let mode = word(fields, 48)?;
     if object_type != 1 || mode & 0o170000 != 0o100000 {
         return Ok((name, None));
@@ -169,7 +187,7 @@ fn parse(row: &[u8], acls: bool) -> io::Result<(&OsStr, Option<Stamp>)> {
         ctime: timestamp(wide(32) as i64, wide(40))?,
         target: None,
         plain: if acls {
-            !acl
+            !acl && flags & !CLONED == 0
         } else {
             extended && flags & !libc::UF_TRACKED == 0 && wide(76) & NO_XATTRS != 0
         },
@@ -268,15 +286,15 @@ extern "C" {
     fn CFRelease(s: *const c_void);
 }
 
-// Rejection only: the original names remain the keys used for all lookups.
-pub(super) fn key(name: &OsStr) -> io::Result<Vec<u16>> {
+/// The form in which a disk compares names, with or without case.
+pub(super) fn key(name: &OsStr, fold: bool) -> io::Result<Vec<u16>> {
     let text = name
         .to_str()
         .ok_or_else(|| io::Error::other("ambiguous non-UTF-8 Mac name"))?;
     if text.is_ascii() {
         return Ok(text
             .bytes()
-            .map(|b| b.to_ascii_lowercase().into())
+            .map(|b| if fold { b.to_ascii_lowercase() } else { b }.into())
             .collect());
     }
     let mut chars: Vec<_> = text.encode_utf16().collect();
@@ -289,7 +307,9 @@ pub(super) fn key(name: &OsStr) -> io::Result<Vec<u16>> {
         }
         CFStringAppendCharacters(s, chars.as_ptr(), chars.len() as isize);
         CFStringNormalize(s, 0); // canonical decomposition
-        CFStringFold(s, 1, ptr::null()); // case insensitive, locale independent
+        if fold {
+            CFStringFold(s, 1, ptr::null()); // case insensitive, locale independent
+        }
         CFStringNormalize(s, 0);
         let length = CFStringGetLength(s);
         chars.resize(length as usize, 0);
@@ -431,7 +451,8 @@ mod tests {
             assert!(parse(&row[..n], false).is_err());
         }
         row[76..80].copy_from_slice(&0x40000000u32.to_ne_bytes());
-        assert!(parse(&row, false).is_err());
+        let evicted = parse(&row, false).unwrap().1.unwrap();
+        assert_eq!((evicted.kind, evicted.links), (Kind::Evicted, 1));
         row[16..20].fill(0);
         row[12..16].copy_from_slice(&libc::ATTR_DIR_MOUNTSTATUS.to_ne_bytes());
         row[76..80].copy_from_slice(&0x00800000u32.to_ne_bytes());

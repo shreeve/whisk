@@ -1,16 +1,19 @@
-//! PairSync's bundled SSH peer. No standalone copy or channel entry points.
-fn main() -> std::process::ExitCode {
+//! The program that SSH starts on the other computer.
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
-    if let (Some(mode), None) = (args.next(), args.next()) {
-        if mode == "--version" {
-            println!("whisk {}", env!("CARGO_PKG_VERSION"));
-            return std::process::ExitCode::SUCCESS;
-        }
-        if let Err(error) = whisk::engine_helper(&mode) {
-            eprintln!("whisk: {error}");
-        } else {
-            return std::process::ExitCode::SUCCESS;
+    let result = match (args.next(), args.next()) {
+        (Some(mode), None) => whisk::helper(&mode),
+        _ => Err(std::io::Error::other(
+            "whisk-engine is started by Whisk itself",
+        )),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("whisk: {e}");
+            ExitCode::FAILURE
         }
     }
-    std::process::ExitCode::FAILURE
 }

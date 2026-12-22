@@ -1,7 +1,7 @@
 use super::ahead::{self, Ahead, Pair, Slot};
 use super::compare::{Comparator, Comparison};
 use super::remote::{Far, Source};
-use super::scan::{self, Entries, Kind, Listing, Root, Siblings, Stamp};
+use super::scan::{self, Entries, Keeps, Kind, Names, Root, Siblings, Stamp};
 use super::{
     store::Store, Action, Cancellation, Mode, Reason, Record, Request, Review, Row, Scope,
 };
@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 use std::thread;
 
 struct Directory {
@@ -21,108 +21,6 @@ struct Directory {
     source: Option<Stamp>,
     destination: Option<Stamp>,
     slot: Option<Arc<Slot>>,
-}
-
-struct Reader {
-    jobs: mpsc::SyncSender<(PathBuf, Stamp)>,
-    results: mpsc::Receiver<io::Result<Listing>>,
-}
-
-struct Readers<'scope, 'env> {
-    scope: &'scope thread::Scope<'scope, 'env>,
-    workers: super::Workers<'scope>,
-}
-
-// The planner owns the request and reply channels. Drop both ends on its
-// side before joining, including when a later reader cannot start.
-fn with_readers<'env>(
-    plan: impl for<'scope> FnOnce(&mut Readers<'scope, 'env>) -> io::Result<()>,
-) -> io::Result<()> {
-    thread::scope(|scope| {
-        let mut readers = Readers {
-            scope,
-            workers: super::Workers::new("directory reader panicked"),
-        };
-        plan(&mut readers).and(readers.workers.join())
-    })
-}
-
-impl<'scope, 'env> Readers<'scope, 'env> {
-    fn start(
-        &mut self,
-        root: &'scope Root,
-        cancel: &'scope Cancellation,
-        scratch: &'scope (dyn Fn() -> io::Result<File> + Sync),
-    ) -> io::Result<Reader> {
-        self.spawn(move |input, output| {
-            #[cfg(target_os = "macos")]
-            let _policy = match scan::inhibit_hydration() {
-                Ok(policy) => policy,
-                Err(e) => {
-                    let _ = output.send(Err(e));
-                    return;
-                }
-            };
-            for (path, expected) in input {
-                if output
-                    .send(root.list_sorted(&path, &expected, cancel, scratch))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-    }
-
-    fn spawn(
-        &mut self,
-        run: impl FnOnce(mpsc::Receiver<(PathBuf, Stamp)>, mpsc::SyncSender<io::Result<Listing>>)
-            + Send
-            + 'scope,
-    ) -> io::Result<Reader> {
-        let (jobs, input) = mpsc::sync_channel::<(PathBuf, Stamp)>(1);
-        let (output, results) = mpsc::sync_channel(1);
-        let worker = thread::Builder::new().spawn_scoped(self.scope, move || {
-            run(input, output);
-            Ok(())
-        })?;
-        self.workers.handles.push(worker);
-        Ok(Reader { jobs, results })
-    }
-}
-
-#[test]
-fn directory_reader_failure_cannot_escape_review() {
-    for caller_failed in [false, true] {
-        let error = with_readers(|readers| {
-            let _waiting = readers.spawn(|input, _| assert!(input.recv().is_err()))?;
-            let _failed = readers.spawn(|_, _| panic!("listing failed"))?;
-            if caller_failed {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            Ok(())
-        })
-        .unwrap_err();
-        if caller_failed {
-            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        } else {
-            assert_eq!(error.to_string(), "directory reader panicked");
-        }
-    }
-}
-
-impl Reader {
-    fn submit(&self, path: &Path, stamp: &Stamp) -> io::Result<()> {
-        self.jobs
-            .send((path.to_owned(), stamp.clone()))
-            .map_err(|_| io::Error::other("directory reader unavailable"))
-    }
-
-    fn receive(&self) -> io::Result<Listing> {
-        self.results
-            .recv()
-            .map_err(|_| io::Error::other("directory reader stopped"))?
-    }
 }
 
 struct Planner<'a> {
@@ -134,24 +32,27 @@ struct Planner<'a> {
     /// The source streams its listings from another computer.
     far: bool,
     clock: Clock,
+    names: Names,
+    keeps: Keeps,
     comparator: Comparator,
     comparisons: HashMap<OsString, Comparison>,
     pending: Vec<Directory>,
     // Only destination-only directories in Mirror can need protection
     // propagated back from a descendant discovered in a later listing.
     removable: HashMap<PathBuf, usize>,
-    // An existing group must map one-to-one. Every alias must authorize
-    // the same operation before an exchange or an inode-wide metadata edit.
-    source_groups: HashMap<(u64, u64), Option<(u64, u64)>>,
-    destination_groups: HashMap<(u64, u64), (u64, u64)>,
+    /// Files with several names in the copy that only need new details.
     link_changes: HashMap<(u64, u64), LinkChanges>,
     review: Review,
 }
 
+/// Details belong to a file, not to one of its names. They change in place only
+/// if every name of the file is in the review and has the same source.
 struct LinkChanges {
     links: u64,
-    action: Action,
-    rows: Vec<(usize, u64)>,
+    source: (u64, u64),
+    mixed: bool,
+    /// Row, size, and the row of a folder whose date must then be restored.
+    rows: Vec<(usize, u64, Option<usize>)>,
 }
 
 fn literal(name: &OsStr) -> io::Result<&OsStr> {
@@ -162,27 +63,6 @@ fn literal(name: &OsStr) -> io::Result<&OsStr> {
         ));
     }
     Ok(name)
-}
-
-pub(super) fn precise_times(dir: &File) -> bool {
-    // Unknown volumes still get full comparisons, including network mounts
-    // and filesystems which round mtimes to whole seconds.
-    let Ok(fs) = rustix::fs::fstatfs(dir) else {
-        return false;
-    };
-    #[cfg(target_os = "macos")]
-    {
-        fs.f_fstypename
-            .iter()
-            .take(5)
-            .map(|&c| c as u8)
-            .eq(*b"apfs\0")
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // ext2/3/4 share a magic number; precision varies by inode format.
-        matches!(fs.f_type as u32, 0x9123_683e | 0x5846_5342 | 0x0102_1994) // Btrfs, XFS, tmpfs
-    }
 }
 
 pub(super) fn build(request: &Request, cancel: &Cancellation) -> io::Result<Review> {
@@ -200,10 +80,8 @@ pub(super) fn build_from(
     cancel.check()?;
     let destination = Root::open(&request.destination)?;
     source.check_pair(&destination)?;
-    let stream = request.stream_name()?;
+    super::raise_file_limit();
     let mut planner = Planner::new(request, cancel, &source, &destination)?;
-    planner.review.summary.quick_mode_available =
-        source.precise() && precise_times(&destination.fd);
     planner.pending.push(Directory {
         path: PathBuf::new(),
         matched_row: None,
@@ -212,74 +90,39 @@ pub(super) fn build_from(
         slot: None,
     });
 
-    let scratch = || source.scratch(&destination);
     if let Ok(local) = source.local() {
-        let rules = planner.rules();
-        let ahead = Ahead::new(local, &destination, cancel, rules, &scratch);
-        ahead.run(|| planner.walk(&ahead, None, &source, stream))?;
-    } else if !request.verify_content && stream.is_none() {
+        let ahead = Ahead::new(local, &destination, cancel, planner.rules());
+        ahead.run(|| planner.walk(&ahead, None, &source))?;
+    } else {
         planner.far = true;
         planner.clock = Far::open(&source)?;
         let rules = planner.rules();
         let mut far = Far::start(&source, &destination, request, rules)?;
-        let ahead = Ahead::new(&destination, &destination, cancel, rules, &scratch);
+        let ahead = Ahead::new(&destination, &destination, cancel, rules);
         ahead.run(|| {
-            planner.walk(&ahead, Some(&mut far), &source, stream)?;
+            planner.walk(&ahead, Some(&mut far), &source)?;
             far.drain(&ahead)
         })?;
         far.finish()?;
-    } else {
-        // Keep the peer connection on this thread. While the source lists
-        // remotely, a local worker can already list the destination.
-        with_readers(|readers| {
-            let worker = readers.start(&destination, cancel, &scratch)?;
-            while let Some(directory) = planner.next(stream)? {
-                let path = &directory.path;
-                if let Some(d) = &directory.destination {
-                    worker.submit(path, d)?;
-                }
-                let left = directory
-                    .source
-                    .as_ref()
-                    .map(|s| source.list(path, s, cancel, &destination))
-                    .transpose()?
-                    .unwrap_or_default();
-                let right = directory
-                    .destination
-                    .as_ref()
-                    .map(|_| worker.receive())
-                    .transpose()?;
-                let listed = directory.source.is_some();
-                planner.join(directory, left, split(right), &source, &destination)?;
-                if listed {
-                    source.end_list()?;
-                }
-            }
-            Ok(())
-        })?;
     }
     planner.report(&source)?;
     for group in planner.link_changes.into_values() {
-        if group.rows.len() as u64 != group.links {
-            for (row, bytes) in group.rows {
-                planner.review.records.block_link_change(row);
-                planner.review.summary.conflicts += 1;
-                planner.review.summary.bytes_to_copy -= bytes;
+        if !group.mixed && group.rows.len() as u64 == group.links {
+            continue;
+        }
+        for (row, bytes, parent) in group.rows {
+            let review = &mut planner.review;
+            review.records.replace_instead(row);
+            review.summary.bytes_to_copy = checked_sum(review.summary.bytes_to_copy, bytes)?;
+            if let Some(parent) = parent {
+                review.records.restore_directory(parent);
             }
         }
     }
     planner.review.records.finish()?;
-    // Local folders may change meanwhile. Only the roots must be the same ones.
-    match source.local() {
-        Err(_) if !planner.far => {
-            source.revalidate()?;
-            destination.revalidate()?;
-        }
-        _ => {
-            source.check_identity()?;
-            destination.check_identity()?;
-        }
-    }
+    // Folders may change meanwhile. Only the two at the top must stay.
+    source.check_identity()?;
+    destination.check_identity()?;
     cancel.check()?;
     Ok(planner.review)
 }
@@ -289,137 +132,48 @@ fn changes_parent(action: Action, source: Option<&Stamp>) -> bool {
         || (action == Action::Metadata && source.is_some_and(|s| s.kind == Kind::Link))
 }
 
-struct SelectedLinks {
-    destination: Option<(u64, u64)>,
-    action: Action,
-    count: u64,
-    split: bool,
-}
-
-// Both the receiver and a push controller derive the same omissions from
-// the original rows. An unseen hard link could be inside a blocked subtree.
-pub(super) struct Reduction {
-    groups: HashMap<(u64, u64), SelectedLinks>,
-    hidden_subtree: bool,
-    pub(super) summary: super::Summary,
-}
-
-impl Reduction {
-    pub(super) fn new(original: &super::Summary) -> Self {
-        Self {
-            groups: HashMap::new(),
-            hidden_subtree: false,
-            summary: super::Summary {
-                empty_source: true,
-                quick_mode_available: original.quick_mode_available,
-                ..Default::default()
-            },
-        }
-    }
-
-    pub(super) fn observe(&mut self, item: &Record) {
-        let Some(s) = &item.source else { return };
-        let action = item.row.action;
-        if s.kind == Kind::Dir && matches!(action, Action::Conflict | Action::Protect) {
-            self.hidden_subtree = true;
-        }
-        if s.kind == Kind::File && s.links > 1 {
-            let destination = item.destination.as_ref().map(|d| (d.dev, d.ino));
-            let group = self.groups.entry((s.dev, s.ino)).or_insert(SelectedLinks {
-                destination,
-                action,
-                count: 0,
-                split: false,
-            });
-            group.count += 1;
-            group.split |= group.destination != destination || group.action != action;
-        }
-    }
-
-    pub(super) fn reduce(&mut self, item: &mut Record) -> io::Result<()> {
-        let alias = item
-            .source
-            .as_ref()
-            .filter(|s| s.kind == Kind::File && s.links > 1)
-            .is_some_and(|s| {
-                let group = &self.groups[&(s.dev, s.ino)];
-                // Unselected source names grant no authority. If the walk
-                // stopped at a protected directory, a missing alias might
-                // belong to that subtree. Never split a selected group.
-                group.split
-                    || group.count > s.links
-                    || (self.hidden_subtree && group.count != s.links)
-                    || item
-                        .destination
-                        .as_ref()
-                        .is_some_and(|d| d.links != group.count)
-            });
-        let row = &mut item.row;
-        let totals = &mut self.summary;
-        if row.action == Action::Conflict || (alias && row.action != Action::Protect) {
-            row.reason = if row.action == Action::Conflict {
-                Reason::SkippedConflict
-            } else {
-                Reason::ConflictAlias
-            };
-            row.action = Action::Protect;
-            row.bytes_to_copy = 0;
-            totals.skipped += 1;
-            totals.skipped_conflicts += 1;
-        }
-        if row.path.parent() == Some(Path::new("")) && row.action.source_witness() {
-            totals.empty_source = false;
-        }
-        totals.bytes_to_copy = checked_sum(totals.bytes_to_copy, row.bytes_to_copy)?;
-        totals.bytes_read_per_side =
-            checked_sum(totals.bytes_read_per_side, row.bytes_read_per_side)?;
-        totals.deletions += usize::from(row.action == Action::Delete);
-        totals.quick_matches += usize::from(row.reason == Reason::QuickMatch);
-        totals.skipped += usize::from(row.reason == Reason::Special && item.source.is_some());
+impl super::Summary {
+    fn add(&mut self, row: &Row, source: bool) -> io::Result<()> {
+        self.bytes_read_per_side = checked_sum(self.bytes_read_per_side, row.bytes_read_per_side)?;
+        self.bytes_to_copy = checked_sum(self.bytes_to_copy, row.bytes_to_copy)?;
+        self.deletions += usize::from(row.action == Action::Delete);
+        self.conflicts += usize::from(row.action == Action::Conflict);
+        self.quick_matches += usize::from(row.reason == Reason::QuickMatch);
+        self.skipped += usize::from(row.reason == Reason::Special && source);
         Ok(())
     }
 }
 
 impl Review {
-    /// Consume a blocked review and return a fresh preview only. The receiver
-    /// must reproduce every decision and identity before reducing authority.
-    pub fn skip_conflicts(self, current: &Request, conflicts: usize) -> io::Result<Self> {
+    /// The same review without its conflicts. Those items stay as they are.
+    pub fn skip_conflicts(mut self, current: &Request, conflicts: usize) -> io::Result<Self> {
         self.current(current)?;
         if conflicts == 0 || conflicts != self.summary.conflicts {
             return Err(io::Error::other("conflict count does not match the review"));
         }
-        #[cfg(target_os = "macos")]
-        let _policy = scan::inhibit_hydration()?;
-        self.source.revalidate()?;
-        self.destination.revalidate()?;
-        let mut fresh = build_from(current, &self.cancel, self.source.pin()?)?;
-        let stale = || io::Error::other("folders changed; preview again");
-        if fresh.destination.initial != self.destination.initial
-            || fresh.len() != self.len()
-            || fresh.summary.conflicts != conflicts
-        {
-            return Err(stale());
-        }
-        let mut reduction = Reduction::new(&fresh.summary);
-        for (old, live) in super::records(&self.records).zip(super::records(&fresh.records)) {
-            self.cancel.check()?;
-            let item = live?;
-            if old? != item {
-                return Err(stale());
-            }
-            reduction.observe(&item);
-        }
-        drop(self);
+        let mut summary = super::Summary {
+            empty_source: true,
+            skipped: self.unread.len(),
+            ..Default::default()
+        };
         let mut reduced = Store::new();
         let mut restore = HashMap::new();
-        for item in super::records(&fresh.records) {
-            fresh.cancel.check()?;
+        for item in super::records(&self.records) {
+            self.cancel.check()?;
             let mut item = item?;
-            reduction.reduce(&mut item)?;
             let row = &mut item.row;
+            if row.action == Action::Conflict {
+                (row.action, row.reason) = (Action::Protect, Reason::SkippedConflict);
+                summary.skipped += 1;
+                summary.skipped_conflicts += 1;
+            }
+            summary.add(row, item.source.is_some())?;
+            if row.path.parent() == Some(Path::new("")) && row.action.source_witness() {
+                summary.empty_source = false;
+            }
             // Restore a matched parent's timestamp only if a surviving child
             // still changes its directory entry. Keep real metadata changes.
-            if fresh.records.restores_directory(reduced.len(), row) {
+            if self.records.restores_directory(reduced.len(), row) {
                 row.action = Action::Skip;
                 restore.insert(row.path.clone(), reduced.len());
             } else if changes_parent(row.action, item.source.as_ref()) {
@@ -427,15 +181,12 @@ impl Review {
                     reduced.restore_directory(index);
                 }
             }
-            reduced.push(item, || fresh.source.scratch(&fresh.destination))?;
+            reduced.push(item, tempfile::tempfile)?;
         }
         reduced.finish()?;
-        fresh.summary = reduction.summary;
-        fresh.records = reduced;
-        fresh.source.revalidate()?;
-        fresh.destination.revalidate()?;
-        fresh.cancel.check()?;
-        Ok(fresh)
+        self.summary = summary;
+        self.records = reduced;
+        Ok(self)
     }
 }
 
@@ -445,12 +196,15 @@ pub(super) struct Rules {
     quick: bool,
     copy: bool,
     clock: Clock,
+    pub(super) names: Names,
+    keeps: Keeps,
 }
 
 /// How change times at the source relate to those at the destination.
 #[derive(Clone, Copy)]
 pub(super) enum Clock {
-    /// Nanoseconds to take from the source's time, with any uncertainty.
+    /// Nanoseconds to take from the source's time. Any uncertainty makes it
+    /// less, so that a copy is trusted only if it is certainly newer.
     Offset(i64),
     Unrelated,
 }
@@ -459,7 +213,6 @@ impl Clock {
     fn earlier(self, source: (i64, i64), destination: (i64, i64)) -> bool {
         let nanos = |t: (i64, i64)| i128::from(t.0) * 1_000_000_000 + i128::from(t.1);
         match self {
-            // The margin of an offset always counts against trusting a copy.
             Self::Offset(0) => source < destination,
             Self::Offset(offset) => nanos(source) - i128::from(offset) < nanos(destination),
             Self::Unrelated => false,
@@ -474,16 +227,25 @@ impl Rules {
             quick: false,
             copy: true,
             clock: Clock::Unrelated,
+            names: Names::Unchecked,
+            keeps: Keeps {
+                tick: 1,
+                modes: true,
+            },
         }
     }
 
     /// Whether tags, permissions, or flags could still differ.
     pub(super) fn needs_details(self, s: &Stamp, d: &Stamp) -> bool {
-        s.mode == d.mode && s.mtime == d.mtime && !self.details_match(s, d)
+        self.same_listing(s, d) && !self.details_match(s, d)
+    }
+
+    fn same_listing(self, s: &Stamp, d: &Stamp) -> bool {
+        self.keeps.same_mode(s, d) && self.keeps.same_date(s, d)
     }
 
     fn quick_match(self, s: &Stamp, d: &Stamp) -> bool {
-        self.quick && s.mtime == d.mtime
+        self.quick && self.keeps.same_date(s, d)
     }
 
     pub(super) fn data_match(self, s: &Stamp, d: &Stamp) -> bool {
@@ -504,40 +266,19 @@ impl Rules {
         if s.kind != Kind::File {
             return details;
         }
-        s.can_pair_file(d)
-            && s.size == d.size
-            && (s.mode | d.mode) & 0o6000 == 0
-            && (details || !self.data_match(s, d))
+        s.size == d.size && (s.mode | d.mode) & 0o6000 == 0 && (details || !self.data_match(s, d))
     }
 }
 
 impl<'a> Planner<'a> {
     fn rules(&self) -> Rules {
         Rules {
-            quick: self.request.quick_mode && self.review.summary.quick_mode_available,
+            quick: self.request.quick_mode,
             copy: self.request.mode == Mode::Copy,
             clock: self.clock,
+            names: self.names,
+            keeps: self.keeps,
         }
-    }
-
-    fn next(&mut self, stream: Option<&OsStr>) -> io::Result<Option<Directory>> {
-        self.cancel.check()?;
-        let Some(directory) = self.pending.pop() else {
-            return Ok(None);
-        };
-        if stream == Some(directory.path.as_os_str())
-            && directory.destination.is_none()
-            && directory
-                .source
-                .as_ref()
-                .is_some_and(|s| s.mode & 0o200 != 0)
-            && self.review.len() == 1
-            && self.pending.is_empty()
-        {
-            self.review.summary.streaming = true;
-            return Ok(None);
-        }
-        Ok(Some(directory))
     }
 
     /// Join local folders in order while workers read the ones that follow.
@@ -546,15 +287,15 @@ impl<'a> Planner<'a> {
         ahead: &Ahead<'_>,
         mut far: Option<&mut Far<'_>>,
         source: &Source,
-        stream: Option<&OsStr>,
     ) -> io::Result<()> {
-        // Anything that needs an exact snapshot still stops at the first error.
-        let exact = self.request.verify_content || (self.request.mode == Mode::Copy && !self.far);
         let mut comparator = Comparator::default();
-        while let Some(mut directory) = self.next(stream)? {
+        while let Some(mut directory) = self.pending.pop() {
+            self.cancel.check()?;
             self.cancel.reading(Some(&directory.path));
             let taken = match &mut far {
-                Some(far) if directory.source.is_some() => far.take(&directory.path, ahead),
+                Some(far) if directory.source.is_some() => {
+                    far.take(&directory.path, directory.destination.is_some(), ahead)
+                }
                 _ => {
                     let slot = directory
                         .slot
@@ -564,28 +305,21 @@ impl<'a> Planner<'a> {
                 }
             };
             let pair = match taken {
-                Err(e)
-                    if !exact
-                        && !directory.path.as_os_str().is_empty()
-                        && e.kind() == io::ErrorKind::NotFound =>
-                {
-                    continue
-                }
-                Err(e)
-                    if !exact
-                        && !directory.path.as_os_str().is_empty()
-                        && e.kind() == io::ErrorKind::PermissionDenied =>
-                {
+                Err(e) if directory.path.as_os_str().is_empty() => return Err(e),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    let Some(kind) = unreadable(&e) else {
+                        let message = format!("{}: {e}", directory.path.display());
+                        return Err(io::Error::new(e.kind(), message));
+                    };
+                    // Nothing in there is copied, so nothing is deleted.
+                    self.protect_ancestors(&directory.path.join("_"))?;
                     self.review.summary.skipped += 1;
-                    self.review.unread.push(crate::Skipped {
-                        path: directory.path,
-                        kind: crate::Skipped::DENIED,
-                    });
+                    let path = directory.path;
+                    self.review.unread.push(crate::Skipped { path, kind });
                     continue;
                 }
-                result => result.map_err(|e| {
-                    io::Error::new(e.kind(), format!("{}: {e}", directory.path.display()))
-                })?,
+                Ok(pair) => pair,
             };
             let Pair {
                 left,
@@ -611,7 +345,7 @@ impl<'a> Planner<'a> {
             };
             let right = (reopen(ahead.destination, &directory.destination)?, right);
             self.comparisons = evidence;
-            self.join(directory, left, right, source, ahead.destination)?;
+            self.join(directory, left, right, source)?;
             self.comparisons.clear();
             let roomy = ahead.roomy();
             let mut slots: Vec<_> = self
@@ -635,7 +369,7 @@ impl<'a> Planner<'a> {
 
     fn report(&self, source: &Source) -> io::Result<()> {
         let snapshot = Progress {
-            entries: self.review.len(),
+            items: self.review.len(),
             ..Progress::default()
         };
         self.cancel.report(snapshot);
@@ -680,12 +414,12 @@ impl<'a> Planner<'a> {
             excluded,
             far: false,
             clock: Clock::Offset(0),
+            names: destination.names(),
+            keeps: source.keeps().and(destination.keeps()),
             comparator: Comparator::default(),
             comparisons: HashMap::new(),
             pending: Vec::new(),
             removable: HashMap::new(),
-            source_groups: HashMap::new(),
-            destination_groups: HashMap::new(),
             link_changes: HashMap::new(),
             review: Review {
                 records: Store::new(),
@@ -705,13 +439,15 @@ impl<'a> Planner<'a> {
         left: (Option<File>, Siblings),
         right: (Option<File>, Siblings),
         source: &Source,
-        destination: &Root,
     ) -> io::Result<()> {
         let top = parent.path.as_os_str().is_empty();
         let (src, a) = left;
         let (dst, b) = right;
         let start = self.pending.len();
-        let mut found = 0;
+        let mut missing = match (&self.selected, top) {
+            (Some(names), true) => names.clone(),
+            _ => Default::default(),
+        };
         if top {
             self.review.summary.empty_source = true;
         }
@@ -722,8 +458,8 @@ impl<'a> Planner<'a> {
         } else {
             HashSet::new()
         };
-        let scratch = || source.scratch(destination);
-        a.windows(b, self.cancel, &scratch, |mut a, mut b| {
+        let scratch = tempfile::tempfile;
+        a.windows(b, self.names, self.cancel, &scratch, |mut a, mut b| {
             if !unmatched.is_empty() {
                 for (name, _) in &b {
                     unmatched.remove(name.as_os_str());
@@ -733,16 +469,12 @@ impl<'a> Planner<'a> {
                 if let Some(names) = &self.selected {
                     a.retain(|(n, _)| names.contains(n.as_os_str()));
                     b.retain(|(n, _)| names.contains(n.as_os_str()));
-                    found += a.len();
+                    for (name, _) in &a {
+                        missing.remove(name.as_os_str());
+                    }
                 }
             }
-            self.join_window(
-                &parent,
-                (src.as_ref(), a),
-                (dst.as_ref(), b),
-                source,
-                &scratch,
-            )
+            self.join_window(&parent, (src.as_ref(), a), (dst.as_ref(), b), source)
         })?;
         if let Some(dir) = &dst {
             for name in unmatched {
@@ -750,23 +482,21 @@ impl<'a> Planner<'a> {
                 scan::check_unmatched_name(dir, name)?;
             }
         }
-        if top
-            && self
-                .selected
-                .as_ref()
-                .is_some_and(|names| found != names.len())
-        {
+        if !missing.is_empty() && self.request.mode != Mode::Copy {
             return Err(io::Error::other(
-                "missing selected source; refresh the folder",
+                "a selected item is no longer there. Refresh the folder.",
             ));
+        }
+        // A copy brings what is there, and lists the rest.
+        for name in missing {
+            self.review.summary.skipped += 1;
+            self.review.unread.push(crate::Skipped {
+                path: name.into(),
+                kind: crate::Skipped::GONE,
+            });
         }
         // Reverse once across all windows to keep the global traversal order.
         self.pending[start..].reverse();
-        if source.is_remote() && !self.far {
-            if let (Some(dir), Some(stamp)) = (dst, parent.destination) {
-                scan::check_dir(&dir, &stamp)?;
-            }
-        }
         Ok(())
     }
 
@@ -776,14 +506,10 @@ impl<'a> Planner<'a> {
         (src, a): (Option<&File>, Entries),
         (dst, b): (Option<&File>, Entries),
         source: &Source,
-        scratch: &dyn Fn() -> io::Result<File>,
     ) -> io::Result<()> {
-        let remote =
-            dst.filter(|_| source.is_remote() && !self.far && self.request.mode != Mode::Copy);
         let parallel = match (src, dst) {
             (Some(left), Some(right))
                 if cfg!(target_os = "macos")
-                    && self.review.summary.quick_mode_available
                     && self.request.mode != Mode::Copy
                     && a.len().min(b.len()) >= 64 =>
             {
@@ -799,12 +525,7 @@ impl<'a> Planner<'a> {
             if a.len() == next_window && next_window != 0 {
                 let width = a.len().min(1024);
                 let left = &a.as_slice()[..width];
-                if let Some(dir) = remote {
-                    if !self.comparisons.is_empty() {
-                        return Err(io::Error::other("incomplete comparison window"));
-                    }
-                    self.remote_window(source, dir, left, b.as_slice())?;
-                } else if let Some(dirs) = parallel {
+                if let Some(dirs) = parallel {
                     self.local_window(dirs, left, b.as_slice())?;
                 }
                 next_window -= width;
@@ -834,44 +555,24 @@ impl<'a> Planner<'a> {
             if let Some(dir) = dst.filter(|_| self.request.mode == Mode::Mirror && d.is_none()) {
                 scan::check_unmatched_name(dir, &name)?;
             }
-            let (mut action, mut reason, read) = self
+            let (action, reason, read) = self
                 .decide(&name, s.as_ref(), d.as_ref(), src, dst)
                 .map_err(|e| io::Error::new(e.kind(), format!("comparison of {path:?}: {e}")))?;
-            if !matches!(action, Action::Conflict | Action::Protect | Action::Keep) {
-                if let Some(src) = s.as_ref().filter(|s| s.kind == Kind::File && s.links > 1) {
-                    let key = (src.dev, src.ino);
-                    let dest = d.as_ref().map(|d| (d.dev, d.ino));
-                    let split = self
-                        .source_groups
-                        .insert(key, dest)
-                        .is_some_and(|old| old != dest);
-                    let joined = dest.is_some_and(|id| {
-                        self.destination_groups
-                            .insert(id, key)
-                            .is_some_and(|old| old != key)
-                    });
-                    if split || joined {
-                        (action, reason) = (Action::Conflict, Reason::HardLink);
-                    } else if matches!(action, Action::Replace | Action::Metadata) {
-                        let group =
-                            self.link_changes
-                                .entry(dest.unwrap())
-                                .or_insert_with(|| LinkChanges {
-                                    links: d.as_ref().unwrap().links,
-                                    action,
-                                    rows: Vec::new(),
-                                });
-                        if action != group.action {
-                            (action, reason) = (Action::Conflict, Reason::HardLink);
-                        } else {
-                            let bytes = if action == Action::Replace {
-                                src.size
-                            } else {
-                                0
-                            };
-                            group.rows.push((self.review.len(), bytes));
-                        }
-                    }
+            if let (Action::Metadata, Some(s), Some(d)) = (action, &s, &d) {
+                if d.kind == Kind::File && d.links > 1 {
+                    let source = (s.dev, s.ino);
+                    let group =
+                        self.link_changes
+                            .entry((d.dev, d.ino))
+                            .or_insert_with(|| LinkChanges {
+                                links: d.links,
+                                source,
+                                mixed: false,
+                                rows: Vec::new(),
+                            });
+                    group.mixed |= group.source != source;
+                    let row = (self.review.len(), s.size, parent.matched_row);
+                    group.rows.push(row);
                 }
             }
             if let Some(index) = parent.matched_row {
@@ -904,12 +605,6 @@ impl<'a> Planner<'a> {
             if parent.path.as_os_str().is_empty() && action.source_witness() {
                 totals.empty_source = false;
             }
-            totals.bytes_read_per_side = checked_sum(totals.bytes_read_per_side, read)?;
-            totals.bytes_to_copy = checked_sum(totals.bytes_to_copy, copy)?;
-            totals.deletions += usize::from(action == Action::Delete);
-            totals.conflicts += usize::from(action == Action::Conflict);
-            totals.quick_matches += usize::from(reason == Reason::QuickMatch);
-            totals.skipped += usize::from(reason == Reason::Special && s.is_some());
             let row = Row {
                 path,
                 action,
@@ -917,22 +612,19 @@ impl<'a> Planner<'a> {
                 bytes_to_copy: copy,
                 bytes_read_per_side: read,
             };
+            totals.add(&row, s.is_some())?;
             self.review.records.push(
                 Record {
                     row,
-                    digest: None,
                     source: s,
                     destination: d,
                 },
-                scratch,
+                tempfile::tempfile,
             )?;
             if self.review.len() % 128 == 0 && self.last_report.elapsed().as_millis() >= 100 {
                 self.report(source)?;
                 self.last_report = std::time::Instant::now();
             }
-        }
-        if remote.is_some() && !self.comparisons.is_empty() {
-            return Err(io::Error::other("unconsumed comparisons"));
         }
         Ok(())
     }
@@ -945,49 +637,6 @@ impl<'a> Planner<'a> {
             self.review.records.protect(index)?;
             self.review.summary.deletions -= 1;
         }
-        Ok(())
-    }
-
-    fn quick_match(&self, s: &Stamp, d: &Stamp) -> bool {
-        self.rules().quick_match(s, d)
-    }
-
-    // Bound both the evidence map and the candidate lists independently of
-    // sibling count. Only the current window survives while the join runs.
-    fn remote_window(
-        &mut self,
-        source: &Source,
-        dir: &File,
-        left: &[(OsString, Stamp)],
-        right: &[(OsString, Stamp)],
-    ) -> io::Result<()> {
-        let mut candidates = Vec::new();
-        let mut attributes = Vec::new();
-        let mut right = right.iter().peekable();
-        for (name, s) in left {
-            self.cancel.check()?;
-            while right.next_if(|(other, _)| other < name).is_some() {}
-            let Some((_, d)) = right.next_if(|(other, _)| other == name) else {
-                continue;
-            };
-            if self.needs_digest(name, s, d) {
-                candidates.push((name.as_os_str(), s, d));
-            }
-            if !self.excluded.contains(name.as_os_str())
-                && s.kind == d.kind
-                && s.kind.skipped().is_none()
-                && !(s.plain && d.plain)
-                && (s.kind == Kind::Dir || s.can_pair_file(d) || (s.links == 1 && d.links == 1))
-                && !s.privileged_mode()
-                && s.mode == d.mode
-                && s.mtime == d.mtime
-                && s.target == d.target
-                && (s.kind != Kind::File || s.size == d.size)
-            {
-                attributes.push((name.as_os_str(), s, d));
-            }
-        }
-        self.comparisons = source.comparisons(&candidates, &attributes, dir, self.cancel)?;
         Ok(())
     }
 
@@ -1047,6 +696,7 @@ impl<'a> Planner<'a> {
                                         comparator
                                             .get_or_insert_with(|| Comparator::worker(&serial))
                                     }),
+                                    rules,
                                     cancel,
                                 )
                                 .map_err(|e| {
@@ -1068,16 +718,6 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
-    fn needs_digest(&self, name: &OsStr, s: &Stamp, d: &Stamp) -> bool {
-        self.request.mode != Mode::Copy
-            && !self.excluded.contains(name)
-            && s.can_pair_file(d)
-            && (s.mode | d.mode) & 0o6000 == 0
-            && s.size == d.size
-            && s.size != 0
-            && !self.quick_match(s, d)
-    }
-
     fn decide(
         &mut self,
         name: &OsStr,
@@ -1097,7 +737,8 @@ impl<'a> Planner<'a> {
             return Ok((Protect, Special, 0));
         }
         if destination.is_some_and(|d| d.kind.skipped().is_some()) {
-            return Ok(if source.is_some() {
+            let evicted = destination.is_some_and(|d| d.kind == Kind::Evicted);
+            return Ok(if source.is_some() && (!evicted || mode == Mode::Copy) {
                 (Conflict, TypeMismatch, 0)
             } else {
                 (Protect, Special, 0)
@@ -1113,18 +754,6 @@ impl<'a> Planner<'a> {
             if item.privileged_mode() {
                 return Ok((Conflict, PrivilegedMode, 0));
             }
-            if item.kind != Kind::Dir && item.links > 1 {
-                if let (Some(a), Some(b)) = (source, destination) {
-                    if a.can_pair_file(b) {
-                        continue;
-                    }
-                }
-                return Ok(if item.kind == Kind::File && destination.is_none() {
-                    (Add, HardLink, 0)
-                } else {
-                    (Conflict, HardLink, 0)
-                });
-            }
         }
         let Some(s) = source else {
             return Ok((Delete, DestinationOnly, 0));
@@ -1139,22 +768,21 @@ impl<'a> Planner<'a> {
                 (Replace, TypeMismatch, 0)
             });
         }
+        let rules = self.rules();
         let evidence = self.comparisons.remove(name);
-        let matched = if s.mode != d.mode
-            || s.mtime != d.mtime
-            || evidence.as_ref().is_some_and(|r| r.metadata_changed)
-        {
-            Metadata
-        } else {
-            Skip
-        };
+        let matched =
+            if !rules.same_listing(s, d) || evidence.as_ref().is_some_and(|r| r.metadata_changed) {
+                Metadata
+            } else {
+                Skip
+            };
         let reason = match s.kind {
             Kind::Dir => Directory,
             Kind::Link if s.target != d.target => return Ok((Replace, LinkMismatch, 0)),
             Kind::Link => LinkEqual,
             Kind::File if s.size != d.size => return Ok((Replace, Size, 0)),
             Kind::File if s.size == 0 => Empty,
-            Kind::File if self.quick_match(s, d) => QuickMatch,
+            Kind::File if rules.quick_match(s, d) => QuickMatch,
             Kind::File => {
                 let result = match evidence {
                     Some(evidence) => evidence,
@@ -1162,13 +790,14 @@ impl<'a> Planner<'a> {
                     None if self.far => return Ok((Replace, ContentMismatch, 0)),
                     None => compare_pair(
                         (
-                            src.ok_or_else(|| io::Error::other("missing remote comparison"))?,
+                            src.ok_or_else(|| io::Error::other("missing folder"))?,
                             dst.unwrap(),
                         ),
                         name,
                         s,
                         d,
                         Some(&mut self.comparator),
+                        rules,
                         self.cancel,
                     )?,
                 };
@@ -1183,7 +812,7 @@ impl<'a> Planner<'a> {
             }
             _ => unreachable!("special files are protected before content comparison"),
         };
-        if matched == Skip && evidence.is_none() && !self.rules().details_match(s, d) {
+        if matched == Skip && evidence.is_none() && !rules.details_match(s, d) {
             if self.far {
                 return Ok((Metadata, reason, 0));
             }
@@ -1205,6 +834,7 @@ pub(super) fn compare_pair(
     s: &Stamp,
     d: &Stamp,
     comparator: Option<&mut Comparator>,
+    rules: Rules,
     cancel: &Cancellation,
 ) -> io::Result<Comparison> {
     let different = |decision| Comparison {
@@ -1246,11 +876,10 @@ pub(super) fn compare_pair(
     if matches!(
         result.decision,
         Reason::ContentEqual | Reason::QuickMatch | Reason::Empty
-    ) && s.mode == d.mode
-        && s.mtime == d.mtime
+    ) && rules.same_listing(s, d)
         && !(s.plain && d.plain)
     {
-        result.metadata_changed = !super::stage::metadata::equivalent(&a, &b).unwrap_or(false);
+        result.metadata_changed = !super::files::metadata::equivalent(&a, &b).unwrap_or(false);
     }
     Ok(result)
 }
@@ -1262,11 +891,21 @@ pub(super) fn details_differ(
     s: &Stamp,
     d: &Stamp,
 ) -> bool {
-    let open = super::remote::payload::metadata_file;
+    let open = super::files::metadata_file;
     match (open(src, name, s), open(dst, name, d)) {
-        (Ok(Some(a)), Ok(Some(b))) => !super::stage::metadata::equivalent(&a, &b).unwrap_or(false),
+        (Ok(Some(a)), Ok(Some(b))) => !super::files::metadata::equivalent(&a, &b).unwrap_or(false),
         (Ok(None), Ok(None)) => false,
         _ => true,
+    }
+}
+
+/// Why a folder's contents are left alone, unless the whole job must stop.
+fn unreadable(error: &io::Error) -> Option<&'static str> {
+    match error.kind() {
+        _ if error.raw_os_error() == Some(libc::EDEADLK) => Some(crate::Skipped::EVICTED),
+        io::ErrorKind::PermissionDenied => Some(crate::Skipped::DENIED),
+        io::ErrorKind::AlreadyExists => Some(crate::Skipped::CLASH),
+        _ => None,
     }
 }
 
@@ -1276,13 +915,6 @@ fn request_slot(directory: &Directory) -> Slot {
         directory.source.as_ref(),
         directory.destination.as_ref(),
     )
-}
-
-fn split(listing: Option<Listing>) -> (Option<File>, Siblings) {
-    match listing {
-        Some(listing) => (Some(listing.dir), listing.entries),
-        None => (None, Default::default()),
-    }
 }
 
 fn checked_sum(total: u64, bytes: u64) -> io::Result<u64> {

@@ -1,28 +1,14 @@
-//! The private peer is version matched. Review blocks use the same codec as
-//! the spill file, with the byte order checked during job setup.
+//! Messages between two copies of this version. Review rows look the same as
+//! in the spill file, so both computers must agree on the byte order.
 use super::*;
-use crate::ssh::wire;
-use std::io::{Read, Write};
+use crate::Skipped;
+use std::io::Read;
 
 pub(super) fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid engine message")
 }
 
 pub(super) fn send(w: &mut impl Write, tag: &[u8; 4], data: &[u8]) -> io::Result<()> {
-    #[cfg(feature = "profile-sync")]
-    {
-        use crate::profile as p;
-        match tag {
-            b"STAT" => p::count(&p::STAT, 1),
-            b"MISS" => p::count(&p::MISS, 1),
-            b"NEXT" => p::count(&p::NEXT, 1),
-            b"HASH" => p::count(&p::HASH, 1),
-            b"DATA" => p::count(&p::DATA, 1),
-            b"LIST" | b"PAIR" => p::count(&p::LIST, 1),
-            b"META" => p::count(&p::META, 1),
-            _ => (),
-        }
-    }
     // A per-name version check should wake the SSH process only once.
     if data.is_empty() {
         w.write_all(tag)?;
@@ -45,8 +31,8 @@ pub(super) fn tag(r: &mut impl Read) -> io::Result<[u8; 4]> {
     }
 }
 
-// Dropping an unapproved review closes the command stream. EOF is only a
-// dismissal at this boundary. Even a single byte requires a complete tag.
+/// Leaving a review closes the connection, which is no error at this point.
+/// Even a single byte must be followed by the rest of a tag.
 pub(super) fn review_command(r: &mut impl Read) -> io::Result<Option<[u8; 4]>> {
     let mut cmd = [0; 4];
     if r.read(&mut cmd[..1])? == 0 {
@@ -63,9 +49,9 @@ pub(super) fn review_command(r: &mut impl Read) -> io::Result<Option<[u8; 4]>> {
 fn only_clean_eof_dismisses_a_review() {
     assert_eq!(review_command(&mut &b""[..]).unwrap(), None);
     for n in 1..4 {
-        assert!(review_command(&mut &b"EXEC"[..n]).is_err());
+        assert!(review_command(&mut &b"PASS"[..n]).is_err());
     }
-    assert_eq!(review_command(&mut &b"EXEC"[..]).unwrap(), Some(*b"EXEC"));
+    assert_eq!(review_command(&mut &b"PASS"[..]).unwrap(), Some(*b"PASS"));
 }
 
 pub(super) fn expect(r: &mut impl Read, expected: &[u8; 4]) -> io::Result<()> {
@@ -107,9 +93,6 @@ pub(super) fn get_record(r: &mut impl Read) -> io::Result<Record> {
     let mut data = vec![0; len];
     r.read_exact(&mut data)?;
     let record = store::decode(&data)?;
-    if record.digest.is_some() {
-        return Err(invalid());
-    }
     for stamp in [&record.source, &record.destination].into_iter().flatten() {
         if stamp.links == 0
             || stamp.mode & !0o7777 != 0
@@ -128,7 +111,6 @@ pub(super) fn put_entry(data: &mut Vec<u8>, path: &Path, stamp: &Stamp) -> io::R
     store::encode(
         data,
         &Record {
-            digest: None,
             row: Row {
                 path: path.to_owned(),
                 action: Action::Add,
@@ -163,19 +145,10 @@ pub(super) fn get_stamp(r: &mut impl Read, dev: u64) -> io::Result<Stamp> {
     let fixed = wire::read::<53>(r)?;
     let mut data = &fixed[..];
     let code = wire::read::<1>(&mut data)?[0];
-    let kind = [
-        Kind::Dir,
-        Kind::File,
-        Kind::Link,
-        Kind::Pipe,
-        Kind::Socket,
-        Kind::Character,
-        Kind::Block,
-        Kind::Special,
-    ]
-    .into_iter()
-    .find(|&k| k as u8 == code & 0x7f)
-    .ok_or_else(invalid)?;
+    let kind = Kind::ALL
+        .into_iter()
+        .find(|&k| k as u8 == code & 0x7f)
+        .ok_or_else(invalid)?;
     let mode = u32::from_be_bytes(wire::read(&mut data)?);
     let (ino, links, size) = (number(&mut data)?, number(&mut data)?, number(&mut data)?);
     let mut time = || -> io::Result<(i64, i64)> {
@@ -230,11 +203,7 @@ pub(super) fn put_request(
         req.mode as u8,
         req.quick_mode.into(),
         req.verify_content.into(),
-        req.stream_copy.into(),
     ];
-    for revision in req.pane_revisions {
-        data.extend_from_slice(&revision.to_be_bytes());
-    }
     put_path(&mut data, &req.source)?;
     put_path(&mut data, &req.destination)?;
     let selected = match &req.scope {
@@ -271,8 +240,6 @@ pub(super) fn request(r: &mut impl Read) -> io::Result<(Direction, Request)> {
         .ok_or_else(invalid)?;
     let quick_mode = flag(r)?;
     let verify_content = flag(r)?;
-    let stream_copy = flag(r)?;
-    let pane_revisions = [number(r)?, number(r)?];
     let source = path(r)?;
     let destination = path(r)?;
     let mut remaining = 16usize * 1024 * 1024;
@@ -305,8 +272,6 @@ pub(super) fn request(r: &mut impl Read) -> io::Result<(Direction, Request)> {
             mode,
             quick_mode,
             verify_content,
-            stream_copy,
-            pane_revisions,
         },
     ))
 }
@@ -323,11 +288,7 @@ pub(super) fn put_summary(data: &mut Vec<u8>, s: &Summary) {
     ] {
         data.extend_from_slice(&n.to_be_bytes());
     }
-    data.extend_from_slice(&[
-        s.quick_mode_available.into(),
-        s.empty_source.into(),
-        s.streaming.into(),
-    ]);
+    data.extend_from_slice(&[s.empty_source.into()]);
 }
 
 pub(super) fn summary(r: &mut impl Read) -> io::Result<Summary> {
@@ -339,83 +300,95 @@ pub(super) fn summary(r: &mut impl Read) -> io::Result<Summary> {
         quick_matches: number(r)? as usize,
         skipped: number(r)? as usize,
         skipped_conflicts: number(r)? as usize,
-        quick_mode_available: flag(r)?,
         empty_source: flag(r)?,
-        streaming: flag(r)?,
     })
 }
 
-const SKIPS: [&str; 14] = [
-    crate::Skipped::PIPE,
-    crate::Skipped::SOCKET,
-    crate::Skipped::CHARACTER,
-    crate::Skipped::BLOCK,
-    crate::Skipped::OTHER,
-    "missing source",
-    "changed source",
-    crate::Skipped::CONFLICT,
-    crate::Skipped::CONFLICT_ALIAS,
-    crate::Skipped::DENIED,
-    crate::Skipped::GONE,
-    crate::Skipped::EXISTS,
-    direct::TAKEN,
-    direct::FAILED,
-];
+/// What the person agreed to. The number of omissions shows that both ends
+/// mean the same review.
+pub(super) fn put_approval(
+    w: &mut impl Write,
+    approval: Approval,
+    summary: &Summary,
+) -> io::Result<()> {
+    let (new, consent) = match approval {
+        Approval::New => (true, Consent::default()),
+        Approval::Sync(consent) => (false, consent),
+    };
+    let mut data = vec![new.into(), consent.confirm_empty.into()];
+    data.extend_from_slice(&(consent.deletions as u64).to_be_bytes());
+    data.extend_from_slice(&(summary.skipped_conflicts as u64).to_be_bytes());
+    send(w, b"PASS", &data)
+}
 
-pub(super) fn put_outcome(w: &mut impl Write, value: &CopyOutcome) -> io::Result<()> {
-    let (a, b, c, d) = value.evidence;
-    let mut data = vec![value.committed.into(), value.pending.into()];
-    for n in [
-        value.planned as u64,
-        value.bytes_to_copy,
-        value.published as u64,
-        value.published_bytes,
-        value.staged as u64,
-        value.uncertain as u64,
-        a,
-        b,
-        c,
-        d,
-        value.skipped.len() as u64,
-    ] {
+pub(super) fn get_approval(r: &mut impl Read, summary: &Summary) -> io::Result<Approval> {
+    let new = flag(r)?;
+    let consent = Consent {
+        confirm_empty: flag(r)?,
+        deletions: number(r)? as usize,
+    };
+    if number(r)? != summary.skipped_conflicts as u64 {
+        return Err(invalid());
+    }
+    Ok(if new {
+        Approval::New
+    } else {
+        Approval::Sync(consent)
+    })
+}
+
+pub(super) fn put_outcome(w: &mut impl Write, value: &Outcome) -> io::Result<()> {
+    let mut data = Vec::new();
+    for n in [value.items as u64, value.bytes, value.skipped.len() as u64] {
         data.extend_from_slice(&n.to_be_bytes());
     }
     send(w, b"DONE", &data)?;
+    data.clear();
     for item in &value.skipped {
-        let kind = SKIPS
-            .iter()
-            .position(|&s| s == item.kind)
-            .ok_or_else(invalid)?;
-        w.write_all(&[kind as u8])?;
-        put_path(w, &item.path)?;
+        let mut kinds = Skipped::KINDS.iter();
+        let kind = kinds.position(|&k| k == item.kind).ok_or_else(invalid)?;
+        data.push(kind as u8);
+        put_path(&mut data, &item.path)?;
     }
+    w.write_all(&data)?;
     send(w, b"SEAL", &[])
 }
 
-pub(super) fn outcome(r: &mut impl Read) -> io::Result<CopyOutcome> {
-    let mut out = CopyOutcome {
-        committed: flag(r)?,
-        pending: flag(r)?,
-        planned: number(r)? as usize,
-        bytes_to_copy: number(r)?,
-        published: number(r)? as usize,
-        published_bytes: number(r)?,
-        staged: number(r)? as usize,
-        uncertain: number(r)? as usize,
-        evidence: (number(r)?, number(r)?, number(r)?, number(r)?),
+pub(super) fn outcome(r: &mut impl Read) -> io::Result<Outcome> {
+    let mut out = Outcome {
+        items: number(r)? as usize,
+        bytes: number(r)?,
         skipped: Vec::new(),
     };
-    if out.pending && out.committed {
-        return Err(invalid());
-    }
     for _ in 0..number(r)? {
-        let kind = *SKIPS
-            .get(wire::read::<1>(r)?[0] as usize)
-            .ok_or_else(invalid)?;
+        let kind = wire::read::<1>(r)?[0] as usize;
+        let kind = *Skipped::KINDS.get(kind).ok_or_else(invalid)?;
         let path = path(r)?;
-        tree::validate(&path)?;
-        out.skipped.push(crate::Skipped { path, kind });
+        scan::check_path(&path)?;
+        out.skipped.push(Skipped { path, kind });
     }
     expect(r, b"SEAL")?;
     Ok(out)
+}
+
+#[test]
+fn an_outcome_arrives_whole_or_not_at_all() -> io::Result<()> {
+    let skipped = |(i, kind): (usize, &&'static str)| Skipped {
+        path: format!("folder/{i}").into(),
+        kind,
+    };
+    let sent = Outcome {
+        items: 7,
+        bytes: u64::MAX,
+        skipped: Skipped::KINDS.iter().enumerate().map(skipped).collect(),
+    };
+    let mut data = Vec::new();
+    put_outcome(&mut data, &sent)?;
+    let mut input = &data[..];
+    expect(&mut input, b"DONE")?;
+    for n in 0..input.len() {
+        assert!(outcome(&mut &input[..n]).is_err(), "{n}");
+    }
+    assert_eq!(outcome(&mut input)?, sent);
+    Ok(())
 }

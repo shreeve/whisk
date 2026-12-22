@@ -69,7 +69,6 @@ pub(super) struct Ahead<'a> {
     pub(super) destination: &'a Root,
     pub(super) cancel: &'a Cancellation,
     pub(super) rules: Rules,
-    pub(super) scratch: &'a (dyn Fn() -> io::Result<File> + Sync),
     queue: Mutex<Queue>,
     work: Condvar,
     held: AtomicUsize,
@@ -94,14 +93,12 @@ impl<'a> Ahead<'a> {
         destination: &'a Root,
         cancel: &'a Cancellation,
         rules: Rules,
-        scratch: &'a (dyn Fn() -> io::Result<File> + Sync),
     ) -> Self {
         Self {
             source,
             destination,
             cancel,
             rules,
-            scratch,
             queue: Mutex::default(),
             work: Condvar::new(),
             held: AtomicUsize::new(0),
@@ -112,9 +109,10 @@ impl<'a> Ahead<'a> {
     /// Run the planner beside the workers, and always join them.
     pub(super) fn run<T>(&self, plan: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         std::thread::scope(|scope| {
-            let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
             // The planner reads a folder itself when no worker has started it.
-            let workers: Vec<_> = (1..threads).map_while(|_| self.spawn(scope).ok()).collect();
+            let workers: Vec<_> = (1..super::threads())
+                .map_while(|_| self.spawn(scope).ok())
+                .collect();
             let result = {
                 let _close = Close(self);
                 plan()
@@ -209,7 +207,7 @@ impl<'a> Ahead<'a> {
 
     fn list(&self, root: &Root, path: &Path, stamp: Option<&Stamp>) -> io::Result<Listing> {
         let stamp = stamp.ok_or(io::ErrorKind::InvalidInput)?;
-        root.list_now(path, stamp, self.cancel, self.scratch)
+        root.list_now(path, stamp, self.cancel, &tempfile::tempfile)
     }
 
     fn read(&self, slot: &Slot, comparator: &mut Comparator) -> io::Result<Pair> {
@@ -217,7 +215,7 @@ impl<'a> Ahead<'a> {
         let path = &slot.path;
         let left = || self.list(self.source, path, slot.source.as_ref());
         let right = || self.list(self.destination, path, slot.destination.as_ref());
-        let (left, right) = match (&slot.source, &slot.destination) {
+        let (left, mut right) = match (&slot.source, &slot.destination) {
             (Some(_), None) => (Some(left()?), None),
             (None, _) => (None, Some(right()?)),
             // A wide folder is worth another thread. APFS reports 32 bytes per entry.
@@ -236,6 +234,11 @@ impl<'a> Ahead<'a> {
             _ => (Some(left()?), Some(right()?)),
         };
         let mut pair = Pair::default();
+        // A folder at the destination alone has nothing to pair with yet.
+        if let Some(a) = &left {
+            let other = right.as_mut().map_or(&mut pair.right, |r| &mut r.entries);
+            a.entries.pair_names(other, self.rules.names, self.cancel)?;
+        }
         if let (Some(a), Some(b)) = (&left, &right) {
             // At the top, unselected neighbors must not be opened.
             match (a.entries.memory(), b.entries.memory()) {
@@ -246,8 +249,10 @@ impl<'a> Ahead<'a> {
             }
         }
         let entries = |side: Option<Listing>| side.map(|l| l.entries).unwrap_or_default();
-        (pair.left, pair.right) = (entries(left), entries(right));
-        pair.left.check_aliases(&mut pair.right, self.cancel)?;
+        pair.left = entries(left);
+        if right.is_some() {
+            pair.right = entries(right);
+        }
         Ok(pair)
     }
 
@@ -287,6 +292,7 @@ impl<'a> Ahead<'a> {
                     s,
                     d,
                     read.then_some(&mut *comparator),
+                    self.rules,
                     self.cancel,
                 )?
             } else {

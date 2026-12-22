@@ -4,14 +4,13 @@
 //! copy with every core. On one APFS volume, whole folders are cloned at once
 //! wherever a clone keeps everything. There is no review: nothing at the
 //! destination is replaced or removed, and anything skipped is listed.
-use super::direct::{folder, parent, retry_unfit, Job};
-use super::journal::CopyOutcome;
+use super::direct::{fatal, folder, parent, retry_unfit, Job, Plan};
 use super::scan::{self, Kind, Root, Stamp};
-use super::{Action, Reason, Record, Request, Row, Scope};
+use super::{threads, Action, Outcome, Reason, Record, Request, Row, Scope};
 use crate::job::Cancellation;
 use crate::Skipped;
-use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -88,10 +87,9 @@ fn share<T: Send>(
             }
         }
     };
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
     std::thread::scope(|scope| {
         // This thread works too, so a failed start only costs speed.
-        let others: Vec<_> = (1..threads)
+        let others: Vec<_> = (1..threads())
             .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, worker).ok())
             .collect();
         others.into_iter().map(|w| w.join()).fold(worker(), |r, w| {
@@ -112,6 +110,7 @@ fn is_whole(stamp: &Stamp) -> bool {
 fn count(
     source: &Root,
     top: Vec<(PathBuf, Stamp)>,
+    excluded: &HashSet<&OsStr>,
     cancel: &Cancellation,
 ) -> io::Result<Vec<Folder>> {
     let new = |path, stamp, parent| Folder {
@@ -134,7 +133,9 @@ fn count(
         };
         let (mut items, mut bytes, mut whole, mut inner) = (0, 0, true, Vec::new());
         let listed = source.each(&path, &stamp, cancel, &mut |name, item| {
-            if item.kind == Kind::Dir {
+            if excluded.contains(name) {
+                whole = false;
+            } else if item.kind == Kind::Dir {
                 inner.push((path.join(name), item));
             } else {
                 items += 1;
@@ -193,6 +194,9 @@ struct Tree<'a> {
     left: Vec<AtomicUsize>,
     clone: AtomicBool,
     linked: Mutex<Vec<Record>>,
+    /// Folders that must stay open until their linked files have arrived.
+    held: Mutex<BTreeSet<PathBuf>>,
+    excluded: HashSet<&'a OsStr>,
 }
 
 impl Tree<'_> {
@@ -202,7 +206,9 @@ impl Tree<'_> {
                 break;
             }
             let path = &self.folders[i].path;
-            self.job.settle(path, self.job.finish_folder(path))?;
+            if !self.held.lock().unwrap().contains(path) {
+                self.job.settle(path, self.job.finish_folder(path))?;
+            }
             index = self.folders[i].parent;
         }
         Ok(())
@@ -225,7 +231,7 @@ impl Tree<'_> {
             Err(rustix::io::Errno::EXIST) => return Err(io::ErrorKind::AlreadyExists.into()),
             Err(e) => {
                 let e = e.into();
-                if super::direct::fatal(&e) {
+                if fatal(&e) {
                     return Err(e);
                 }
                 self.clone.fetch_and(!retry_unfit(&e), Relaxed);
@@ -275,7 +281,7 @@ impl Tree<'_> {
         match made {
             Ok(false) => {}
             Ok(true) => return self.finished(*above),
-            Err(e) if super::direct::fatal(&e) => return Err(e),
+            Err(e) if fatal(&e) => return Err(e),
             Err(e) => {
                 self.job.skip(path, &e);
                 return self.finished(*above);
@@ -285,7 +291,7 @@ impl Tree<'_> {
         let listed = self
             .source
             .each(path, stamp, self.job.cancel, &mut |name, item| {
-                if item.kind != Kind::Dir {
+                if item.kind != Kind::Dir && !self.excluded.contains(name) {
                     size += item.size;
                     files.push((name.to_owned(), item));
                     if files.len() == BATCH || size > BATCH_BYTES {
@@ -296,7 +302,7 @@ impl Tree<'_> {
                 Ok(())
             });
         if let Err(e) = listed {
-            if super::direct::fatal(&e) {
+            if fatal(&e) {
                 return Err(e);
             }
             self.job.skip(path, &e);
@@ -323,32 +329,28 @@ impl Tree<'_> {
             self.job.cancel.check()?;
             let path = path.join(&name);
             if let Some(kind) = stamp.kind.skipped() {
-                self.job
-                    .skipped
-                    .lock()
-                    .unwrap()
-                    .push(Skipped { path, kind });
+                self.job.leave(&path, kind);
             } else if stamp.kind == Kind::File && stamp.links > 1 {
+                self.held.lock().unwrap().insert(parent(&path).to_owned());
                 let row = Row {
                     path,
                     action: Action::Add,
-                    reason: Reason::HardLink,
+                    reason: Reason::SourceOnly,
                     bytes_to_copy: stamp.size,
                     bytes_read_per_side: 0,
                 };
                 self.linked.lock().unwrap().push(Record {
                     row,
-                    digest: None,
                     source: Some(stamp),
                     destination: None,
                 });
             } else {
                 match &dirs {
                     Ok((src, dst)) => {
-                        let result = self.job.copy((src, dst), &name, false, buffer);
+                        let result = self.job.copy((src, dst), &name, None, buffer);
                         self.job.settle(&path, result)?;
                     }
-                    Err(e) if super::direct::fatal(e) => return Err(io::Error::new(e.kind(), "")),
+                    Err(e) if fatal(e) => return Err(io::Error::new(e.kind(), e.to_string())),
                     Err(e) => self.job.skip(&path, e),
                 }
             }
@@ -359,16 +361,15 @@ impl Tree<'_> {
 
 impl Request {
     /// Copy the selection now. A name that already exists is left alone and listed.
-    pub fn copy(&self, cancel: &Cancellation) -> io::Result<CopyOutcome> {
+    pub fn copy(&self, cancel: &Cancellation) -> io::Result<Outcome> {
         cancel.check()?;
         #[cfg(target_os = "macos")]
         let _policy = scan::inhibit_hydration()?;
         let Scope::Selected(names) = &self.scope else {
             return Err(io::Error::other("Copy needs a selection"));
         };
-        if !self.excluded.is_empty() {
-            return Err(io::Error::other("Copy does not support exclusions"));
-        }
+        super::raise_file_limit();
+        let excluded: HashSet<_> = self.excluded.iter().map(OsString::as_os_str).collect();
         let source = Root::open(&self.source)?;
         let destination = Root::open(&self.destination)?;
         source.check_pair(&destination)?;
@@ -376,6 +377,9 @@ impl Request {
         let (mut top, mut files) = (Vec::new(), Vec::new());
         for name in names.iter().collect::<BTreeSet<_>>() {
             scan::check_name(name)?;
+            if excluded.contains(name.as_os_str()) {
+                continue;
+            }
             let path = PathBuf::from(name);
             let mut skip = |kind| {
                 let path = path.clone();
@@ -385,7 +389,7 @@ impl Request {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => skip(Skipped::GONE),
                 result => {
                     let stamp = result?;
-                    if scan::lookup(&destination.fd, name).is_ok() {
+                    if scan::exists(&destination.fd, name)? {
                         skip(Skipped::EXISTS);
                     } else if stamp.kind == Kind::Dir {
                         top.push((path, stamp));
@@ -395,13 +399,17 @@ impl Request {
                 }
             }
         }
-        let folders = count(&source, top, cancel)?;
+        let folders = count(&source, top, &excluded, cancel)?;
         let roots = || folders.iter().filter(|f| f.parent.is_none());
-        let planned = (
-            files.len() + roots().map(|f| f.items).sum::<usize>(),
-            files.iter().map(|(_, s)| s.size).sum::<u64>() + roots().map(|f| f.bytes).sum::<u64>(),
-        );
-        let job = Job::new(Some(&source.fd), &destination.fd, cancel, planned, skipped);
+        let plan = Plan {
+            items: files.len() + roots().map(|f| f.items).sum::<usize>(),
+            bytes: files.iter().map(|(_, s)| s.size).sum::<u64>()
+                + roots().map(|f| f.bytes).sum::<u64>(),
+            skipped,
+            new: true,
+            verify: self.verify_content,
+        };
+        let job = Job::new(Some(&source.fd), &destination.fd, cancel, plan);
         job.report();
         let tree = Tree {
             job: &job,
@@ -410,6 +418,8 @@ impl Request {
             clone: AtomicBool::new(source.initial.dev == destination.initial.dev),
             folders,
             linked: Mutex::default(),
+            held: Mutex::default(),
+            excluded,
         };
         let mut tasks: Vec<_> = (0..tree.folders.len())
             .filter(|&i| tree.folders[i].parent.is_none())
@@ -431,18 +441,17 @@ impl Request {
         let mut linked = tree.linked.into_inner().unwrap();
         if !linked.is_empty() {
             linked.sort_by(|a, b| a.row.path.cmp(&b.row.path));
-            job.linked(&linked, &mut vec![0; super::direct::BUFFER])?;
-            let changed: BTreeSet<_> = linked.iter().map(|r| parent(&r.row.path)).collect();
-            for path in changed.into_iter().filter(|p| !p.as_os_str().is_empty()) {
-                match job.finish_folder(path) {
-                    Err(e) if super::direct::fatal(&e) => return Err(e),
-                    _ => {} // A real problem was already listed with its file.
-                }
+            job.linked(
+                (linked, Default::default()),
+                &mut vec![0; super::direct::BUFFER],
+            )?;
+            // The deepest folders come first.
+            let held = tree.held.into_inner().unwrap();
+            for path in held.iter().rev().filter(|p| !p.as_os_str().is_empty()) {
+                job.settle(path, job.finish_folder(path))?;
             }
         }
         source.still_there()?;
-        destination.still_there()?;
-        job.report();
-        Ok(job.outcome())
+        super::direct::finish(job, &destination)
     }
 }

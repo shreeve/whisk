@@ -1,7 +1,7 @@
 //! Keep ordinary listings in one sorted vector. For a wide directory, sort
 //! runs into one anonymous review store and merge one page per run. The
 //! store checks every block before a name or stamp can enter the join.
-use super::{Entries, Stamp};
+use super::{Entries, Kind, Names, Stamp};
 use crate::job::Cancellation;
 use crate::sync::{store::Store, Action, Reason, Record, Row};
 use std::collections::BTreeMap;
@@ -20,13 +20,15 @@ pub(in crate::sync) struct Siblings {
     bytes: usize,
     runs: Vec<Range<usize>>,
     store: Store,
-    checked: bool,
+    /// Folders among the spilled entries.
+    folders: Entries,
+    paired: bool,
     #[cfg(target_os = "macos")]
     fold: bool,
 }
 
 fn duplicate(name: &OsString) -> io::Error {
-    io::Error::other(format!("sync name collision: {name:?}"))
+    super::collision(name, name)
 }
 
 impl Siblings {
@@ -39,15 +41,25 @@ impl Siblings {
         self.runs.is_empty().then_some(&self.rows)
     }
 
-    /// Check a listing that fits in memory now, instead of during the join.
-    pub(in crate::sync) fn check_aliases(
-        &mut self,
+    /// Every folder, however large the listing. In no particular order.
+    pub(in crate::sync) fn folders(&self) -> impl Iterator<Item = &Entry> {
+        let rows = self.rows.iter().filter(|(_, s)| s.kind == Kind::Dir);
+        self.folders.iter().chain(rows)
+    }
+
+    /// Pair other spellings in listings that fit in memory. The join checks
+    /// larger ones.
+    pub(in crate::sync) fn pair_names(
+        &self,
         other: &mut Self,
+        names: Names,
         cancel: &Cancellation,
     ) -> io::Result<()> {
-        if self.runs.is_empty() && other.runs.is_empty() {
-            super::check_aliases(&self.rows, &other.rows, cancel)?;
-            self.checked = true;
+        if self.runs.is_empty() && other.runs.is_empty() && !other.paired {
+            if super::pair_names(&self.rows, &mut other.rows, names, cancel)? {
+                other.sort()?;
+            }
+            other.paired = true;
         }
         Ok(())
     }
@@ -106,6 +118,9 @@ impl Siblings {
         let start = self.store.len();
         for (name, stamp) in self.rows.drain(..) {
             cancel.check()?;
+            if stamp.kind == Kind::Dir {
+                self.folders.push((name.clone(), stamp.clone()));
+            }
             let row = Row {
                 path: name.into(),
                 action: Action::Add,
@@ -116,7 +131,6 @@ impl Siblings {
             self.store.push(
                 Record {
                     row,
-                    digest: None,
                     source: Some(stamp),
                     destination: None,
                 },
@@ -185,19 +199,20 @@ impl Siblings {
     // aliases across the full union, even outside an explicit selection.
     pub(in crate::sync) fn windows(
         self,
-        other: Self,
+        mut other: Self,
+        names: Names,
         cancel: &Cancellation,
         _scratch: &dyn Fn() -> io::Result<File>,
         mut visit: impl FnMut(Entries, Entries) -> io::Result<()>,
     ) -> io::Result<()> {
         if self.runs.is_empty() && other.runs.is_empty() {
-            if !self.checked {
-                super::check_aliases(&self.rows, &other.rows, cancel)?;
-            }
+            self.pair_names(&mut other, names, cancel)?;
             return visit(self.rows, other.rows);
         }
         #[cfg(target_os = "macos")]
         let mut keys = (self.needs_fold() || other.needs_fold()).then(Self::default);
+        #[cfg(target_os = "macos")]
+        let fold = names == Names::Caseless;
         let (mut left, mut right) = (self.sorted()?, other.sorted()?);
         let (mut a, mut b) = (left.next()?, right.next()?);
         while a.is_some() || b.is_some() {
@@ -217,8 +232,8 @@ impl Siblings {
                         a.as_ref()
                     }
                     .unwrap();
-                    let key =
-                        String::from_utf16(&super::darwin::key(name)?).map_err(io::Error::other)?;
+                    let key = String::from_utf16(&super::darwin::key(name, fold)?)
+                        .map_err(io::Error::other)?;
                     keys.push(key.into(), stamp.clone(), _scratch, cancel)?;
                 }
                 if !order.is_gt() {
@@ -315,7 +330,7 @@ mod tests {
                 Ok(())
             });
             if repeated {
-                assert!(result.unwrap_err().to_string().contains("collision"));
+                assert!(result.unwrap_err().to_string().contains("same name"));
             } else {
                 result?;
                 assert_eq!(count, RUN + 3);
@@ -339,8 +354,8 @@ mod tests {
         right.push("K032768".into(), stamp, &scratch, &cancel)?;
         left.finish(&scratch, &cancel)?;
         right.finish(&scratch, &cancel)?;
-        let result = left.windows(right, &cancel, &scratch, |_, _| Ok(()));
-        assert!(result.unwrap_err().to_string().contains("collision"));
+        let result = left.windows(right, Names::Caseless, &cancel, &scratch, |_, _| Ok(()));
+        assert!(result.unwrap_err().to_string().contains("same name"));
         Ok(())
     }
 }

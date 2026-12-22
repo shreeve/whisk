@@ -13,14 +13,10 @@ const MIB: u64 = 1024 * 1024;
 const PROBE: u64 = 16 * 1024;
 const BUFFER_SIZE: usize = 256 * 1024;
 
-/// Each range is an independent digest. Only survivors advance to the next
-/// round, and the final round always covers the probes again.
+/// A small check at the start, then the whole file once if that matches.
 pub(super) fn rounds(size: u64) -> impl Iterator<Item = (Range<u64>, Reason)> {
     let head = (size >= MIB).then_some((0..PROBE, Reason::HeadMismatch));
-    let tail = (size >= 16 * MIB).then(|| (size - PROBE..size, Reason::TailMismatch));
-    head.into_iter()
-        .chain(tail)
-        .chain([(0..size, Reason::ContentMismatch)])
+    head.into_iter().chain([(0..size, Reason::ContentMismatch)])
 }
 
 #[derive(Debug)]
@@ -164,7 +160,7 @@ pub(super) fn digest_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Reason::{ContentEqual, ContentMismatch, HeadMismatch, TailMismatch};
+    use Reason::{ContentEqual, ContentMismatch, HeadMismatch};
 
     #[test]
     fn only_large_whole_file_reads_hold_the_window_lock() -> io::Result<()> {
@@ -221,7 +217,6 @@ mod tests {
     #[test]
     fn exact_reads_and_decisions_on_both_sides() {
         const ONE: u64 = 1 << 20;
-        const SIXTEEN: u64 = 16 << 20;
         const SAMPLE: u64 = 16 << 10;
         let mut comparator = Comparator::default();
         let mut check = |size, edit, decision, ranges: &[(u64, u64)]| {
@@ -260,18 +255,10 @@ mod tests {
             check(n, Some(0), ContentMismatch, &[(0, n)]);
         }
         let head = (0, SAMPLE);
-        for n in [ONE, ONE + 1, SIXTEEN - 1] {
+        for n in [ONE, ONE + 1, 16 * ONE] {
             check(n, Some(0), HeadMismatch, &[head]);
             check(n, Some(n - 1), ContentMismatch, &[head, (0, n)]);
             check(n, None, ContentEqual, &[head, (0, n)]);
-        }
-        for n in [SIXTEEN, SIXTEEN + 1] {
-            let tail = (n - SAMPLE, SAMPLE);
-            check(n, Some(0), HeadMismatch, &[head]);
-            check(n, Some(n - 1), TailMismatch, &[head, tail]);
-            let all = [head, tail, (0, n)];
-            check(n, Some(n / 2), ContentMismatch, &all);
-            check(n, None, ContentEqual, &all);
         }
     }
 

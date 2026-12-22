@@ -106,7 +106,9 @@ impl Store {
             && self.deletions[index / 64] & (1 << (index % 64)) != 0
     }
 
-    pub(super) fn block_link_change(&mut self, index: usize) {
+    /// Give this name its own new file, instead of changing one that other
+    /// names in the copy share.
+    pub(super) fn replace_instead(&mut self, index: usize) {
         self.deletions[index / 64] |= 1 << (index % 64);
     }
 
@@ -175,11 +177,13 @@ impl Store {
                         return Err(invalid());
                     }
                     record.row.action = Action::Metadata;
-                } else if matches!(record.row.action, Action::Replace | Action::Metadata) && marked
+                } else if record.row.action == Action::Metadata
+                    && record.row.reason != Reason::Directory
+                    && marked
                 {
-                    record.row.action = Action::Conflict;
+                    record.row.action = Action::Replace;
                     record.row.reason = Reason::HardLink;
-                    record.row.bytes_to_copy = 0;
+                    record.row.bytes_to_copy = record.source.as_ref().map_or(0, |s| s.size);
                 }
                 page.push(record);
             }
@@ -203,13 +207,7 @@ pub(super) fn encode(out: &mut Vec<u8>, record: &Record) -> io::Result<()> {
     let start = out.len();
     out.extend_from_slice(&[0; 4]);
     let row = &record.row;
-    out.extend_from_slice(&[
-        row.action as u8 | (u8::from(record.digest.is_some()) << 7),
-        row.reason as u8,
-    ]);
-    if let Some(digest) = record.digest {
-        out.extend_from_slice(&digest.to_ne_bytes());
-    }
+    out.extend_from_slice(&[row.action as u8, row.reason as u8]);
     out.extend_from_slice(&row.bytes_to_copy.to_ne_bytes());
     out.extend_from_slice(&row.bytes_read_per_side.to_ne_bytes());
     for stamp in [&record.source, &record.destination] {
@@ -276,19 +274,10 @@ fn stamp(data: &mut &[u8]) -> io::Result<Option<Stamp>> {
         return Ok(None);
     }
     let plain = tag & 0x80 != 0;
-    let kind = [
-        Kind::Dir,
-        Kind::File,
-        Kind::Link,
-        Kind::Pipe,
-        Kind::Socket,
-        Kind::Character,
-        Kind::Block,
-        Kind::Special,
-    ]
-    .into_iter()
-    .find(|&kind| kind as u8 + 1 == tag & 0x7f)
-    .ok_or_else(invalid)?;
+    let kind = Kind::ALL
+        .into_iter()
+        .find(|&kind| kind as u8 + 1 == tag & 0x7f)
+        .ok_or_else(invalid)?;
     if plain && kind != Kind::File {
         return Err(invalid());
     }
@@ -314,12 +303,6 @@ pub(super) fn decode(mut data: &[u8]) -> io::Result<Record> {
     use Action::*;
     use Reason::*;
     let [action, reason] = take(&mut data)?;
-    let digest = if action & 0x80 != 0 {
-        Some(u128::from_ne_bytes(take(&mut data)?))
-    } else {
-        None
-    };
-    let action = action & 0x7f;
     let action = [
         Add, Replace, Metadata, Skip, Keep, Delete, Protect, Conflict,
     ]
@@ -343,11 +326,9 @@ pub(super) fn decode(mut data: &[u8]) -> io::Result<Record> {
         Empty,
         QuickMatch,
         HeadMismatch,
-        TailMismatch,
         ContentMismatch,
         ContentEqual,
         SkippedConflict,
-        ConflictAlias,
     ]
     .into_iter()
     .find(|&r| r as u8 == reason)
@@ -360,7 +341,6 @@ pub(super) fn decode(mut data: &[u8]) -> io::Result<Record> {
         return Err(invalid());
     }
     Ok(Record {
-        digest,
         row: Row {
             path: OsString::from_vec(data.to_vec()).into(),
             action,
@@ -379,7 +359,6 @@ mod tests {
 
     fn deletion(index: usize) -> Record {
         Record {
-            digest: None,
             row: Row {
                 path: format!("dir/{index}").into(),
                 action: Action::Delete,

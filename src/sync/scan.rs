@@ -1,6 +1,5 @@
-//! Read one directory at a time. All lookups below a pinned root use a
-//! single literal component, and an incomplete listing is never returned.
-use super::Scope;
+//! Read one directory at a time, below a root that stays the same folder.
+//! No path is ever followed through a link.
 use crate::job::Cancellation;
 use rustix::fs::{self, Mode, OFlags};
 use std::ffi::{OsStr, OsString};
@@ -11,10 +10,6 @@ use std::path::{Component, Path, PathBuf};
 
 #[cfg(target_os = "macos")]
 mod darwin;
-#[cfg(target_os = "macos")]
-mod manifest;
-#[cfg(target_os = "macos")]
-pub(super) use manifest::Manifest;
 mod siblings;
 pub(super) use siblings::Siblings;
 
@@ -33,9 +28,24 @@ pub(super) enum Kind {
     Character,
     Block,
     Special,
+    /// Only the name is on this Mac. The contents are in iCloud.
+    Evicted,
 }
 
 impl Kind {
+    /// In the order that names them between two computers.
+    pub(super) const ALL: [Self; 9] = [
+        Self::Dir,
+        Self::File,
+        Self::Link,
+        Self::Pipe,
+        Self::Socket,
+        Self::Character,
+        Self::Block,
+        Self::Special,
+        Self::Evicted,
+    ];
+
     fn from_mode(mode: u32) -> Self {
         match mode & 0o170000 {
             0o040000 => Self::Dir,
@@ -58,6 +68,7 @@ impl Kind {
             Self::Character => Some(Skipped::CHARACTER),
             Self::Block => Some(Skipped::BLOCK),
             Self::Special => Some(Skipped::OTHER),
+            Self::Evicted => Some(Skipped::EVICTED),
         }
     }
 }
@@ -78,12 +89,6 @@ pub(super) struct Stamp {
 }
 
 impl Stamp {
-    // Source aliases outside the selection are never copied. The planner
-    // separately checks the mapping and covers every changed destination name.
-    pub(super) fn can_pair_file(&self, destination: &Self) -> bool {
-        self.kind == Kind::File && destination.kind == Kind::File && self.links >= destination.links
-    }
-
     // Directory setgid controls group inheritance. Never grant setuid or
     // install setgid on a file, even when it currently lacks execute bits.
     pub(super) fn privileged_mode(&self) -> bool {
@@ -123,11 +128,9 @@ impl PartialEq for Stamp {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Evidence {
-    /// Any change while listing is an error.
-    Exact,
-    /// Take a changing folder as it is.
-    Moving,
-    /// As above, and find what a folder clone would lose.
+    /// Find whether a file has any details to compare.
+    Details,
+    /// Find what a folder clone would lose.
     Clone,
 }
 
@@ -147,37 +150,6 @@ pub(super) struct Root {
 
 fn changed(name: &OsStr) -> io::Error {
     io::Error::other(format!("item changed during sync scan: {name:?}"))
-}
-
-// Only data or timestamp drift on the same single-link regular file can
-// qualify for a staging retry. Keep identity and permission changes fatal.
-#[derive(Debug)]
-struct Edited(Stamp);
-
-impl std::fmt::Display for Edited {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("regular file edited during copy")
-    }
-}
-
-impl std::error::Error for Edited {}
-
-fn drift(name: &OsStr, expected: &Stamp, live: Stamp) -> io::Error {
-    if expected.kind == Kind::File
-        && expected.links == 1
-        && live.kind == Kind::File
-        && (expected.dev, expected.ino, expected.mode, expected.links)
-            == (live.dev, live.ino, live.mode, live.links)
-    {
-        io::Error::other(Edited(live))
-    } else {
-        changed(name)
-    }
-}
-
-pub(super) fn edit<'a>(error: &'a io::Error, expected: &Stamp) -> Option<&'a Stamp> {
-    let live = &error.get_ref()?.downcast_ref::<Edited>()?.0;
-    ((expected.dev, expected.ino) == (live.dev, live.ino)).then_some(live)
 }
 
 // A transaction left by an interrupted folder job may contain the only
@@ -203,6 +175,14 @@ fn is_storage(name: &OsStr) -> bool {
         })
 }
 
+/// Every part of a relative path is one plain name.
+pub(super) fn check_path(path: &Path) -> io::Result<()> {
+    path.as_os_str()
+        .as_bytes()
+        .split(|&b| b == b'/')
+        .try_for_each(|part| check_name(OsStr::from_bytes(part)))
+}
+
 pub(super) fn check_name(name: &OsStr) -> io::Result<()> {
     if name.as_bytes().contains(&0) || Path::new(name).file_name() != Some(name) {
         return Err(io::Error::other("expected a single sync path component"));
@@ -213,8 +193,6 @@ pub(super) fn check_name(name: &OsStr) -> io::Result<()> {
 /// Open only the reviewed directory itself. Its children can change its
 /// timestamps, size, and link count while the job is in flight.
 pub(super) fn open_directory(parent: &File, name: &OsStr, id: (u64, u64)) -> io::Result<File> {
-    #[cfg(feature = "profile-sync")]
-    crate::profile::count(&crate::profile::OPENS, 1);
     check_name(name)?;
     let dir = open_child(parent, name, OFlags::RDONLY | OFlags::DIRECTORY)?;
     let stamp = metadata(fs::fstat(&dir)?)?;
@@ -243,7 +221,9 @@ fn timestamp(seconds: i64, nanos: impl TryInto<i64>) -> io::Result<(i64, i64)> {
 
 pub(super) fn metadata(s: fs::Stat) -> io::Result<Stamp> {
     #[cfg(target_os = "macos")]
-    darwin::check_flags(s.st_flags)?;
+    let evicted = darwin::is_evicted(s.st_flags)?;
+    #[cfg(target_os = "linux")]
+    let evicted = false;
     // Field widths differ between Darwin and Linux architectures.
     fn links(count: impl Into<u64>) -> u64 {
         count.into()
@@ -253,7 +233,11 @@ pub(super) fn metadata(s: fs::Stat) -> io::Result<Stamp> {
     #[cfg(target_os = "linux")]
     let mode = s.st_mode;
     Ok(Stamp {
-        kind: Kind::from_mode(mode),
+        kind: if evicted {
+            Kind::Evicted
+        } else {
+            Kind::from_mode(mode)
+        },
         dev: device(&s),
         ino: s.st_ino,
         links: links(s.st_nlink),
@@ -312,8 +296,6 @@ fn lookup_metadata(dir: &File, name: &OsStr) -> io::Result<Stamp> {
 }
 
 pub(super) fn lookup(dir: &File, name: &OsStr) -> io::Result<Stamp> {
-    #[cfg(feature = "profile-sync")]
-    crate::profile::count(&crate::profile::LOOKUPS, 1);
     let mut item = lookup_metadata(dir, name)?;
     if item.kind == Kind::Link {
         let bytes = fs::readlinkat(dir, name, Vec::new())?.into_bytes();
@@ -325,30 +307,124 @@ pub(super) fn lookup(dir: &File, name: &OsStr) -> io::Result<Stamp> {
     Ok(item)
 }
 
-/// Only absence of the reviewed entry is a skip. Errors reading a link,
-/// an inaccessible volume, and a replacement at the same name are distinct.
-pub(super) fn source_present(dir: &File, name: &OsStr, expected: &Stamp) -> io::Result<bool> {
-    match lookup(dir, name) {
-        Ok(live) if live == *expected => Ok(true),
-        Ok(live)
-            if expected.kind == Kind::Dir
-                && live.kind == Kind::Dir
-                && (live.dev, live.ino, live.mode)
-                    == (expected.dev, expected.ino, expected.mode) =>
-        {
-            Ok(true)
+/// Whether a name exists, whatever it is. Any doubt is an error.
+pub(super) fn exists(dir: &File, name: &OsStr) -> io::Result<bool> {
+    match fs::statat(dir, name, fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(true),
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// What a volume keeps of a file's date and permissions.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Keeps {
+    /// Nanoseconds between two dates that it can tell apart.
+    pub(super) tick: i64,
+    pub(super) modes: bool,
+}
+
+impl Keeps {
+    /// The part that both volumes keep.
+    pub(super) fn and(self, other: Self) -> Self {
+        Self {
+            tick: self.tick.max(other.tick),
+            modes: self.modes && other.modes,
         }
-        Ok(live) => Err(drift(name, expected, live)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => match lookup_metadata(dir, name) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
-            Ok(_) => Err(changed(name)),
-        },
-        Err(e) => Err(e),
+    }
+
+    pub(super) fn same_mode(self, a: &Stamp, b: &Stamp) -> bool {
+        !self.modes || a.mode == b.mode
+    }
+
+    /// The same date, once cut to what both sides can hold.
+    pub(super) fn same_date(self, a: &Stamp, b: &Stamp) -> bool {
+        const SECOND: i64 = 1_000_000_000;
+        let cut = |(s, n): (i64, i64)| match self.tick {
+            tick if tick < SECOND => (s, n - n % tick.max(1)),
+            tick => (s.div_euclid(tick / SECOND), 0),
+        };
+        cut(a.mtime) == cut(b.mtime)
     }
 }
 
 impl Root {
+    pub(super) fn keeps(&self) -> Keeps {
+        // Whole seconds are safe to compare on every other kind of volume,
+        // such as Mac OS Extended or a network drive.
+        let mut keeps = Keeps {
+            tick: 1_000_000_000,
+            modes: true,
+        };
+        let Ok(volume) = fs::fstatfs(&self.fd) else {
+            return keeps;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            let name = volume.f_fstypename.map(|c| c as u8);
+            match name.split(|&c| c == 0).next() {
+                Some(b"apfs") => keeps.tick = 1,
+                Some(b"exfat") => (keeps.tick, keeps.modes) = (10_000_000, false),
+                Some(b"msdos") => (keeps.tick, keeps.modes) = (2_000_000_000, false),
+                _ => {}
+            }
+        }
+        #[cfg(target_os = "linux")]
+        match volume.f_type as u32 {
+            // ext4, Btrfs, XFS, F2FS, ZFS, tmpfs
+            0xef53 | 0x9123_683e | 0x5846_5342 | 0xf2f5_2010 | 0x2fc1_2fc1 | 0x0102_1994 => {
+                keeps.tick = 1;
+            }
+            0x2011_bab0 => (keeps.tick, keeps.modes) = (10_000_000, false), // exFAT
+            0x4d44 => (keeps.tick, keeps.modes) = (2_000_000_000, false),   // FAT
+            _ => {}
+        }
+        keeps
+    }
+}
+
+/// How a volume tells names apart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Names {
+    /// A listing for another computer, which compares the names itself.
+    Unchecked,
+    /// Accents have several spellings, but case counts.
+    Cased,
+    Caseless,
+}
+
+impl Root {
+    pub(super) fn names(&self) -> Names {
+        #[cfg(target_os = "macos")]
+        {
+            const CASE_SENSITIVE: libc::c_int = 11; // _PC_CASE_SENSITIVE
+            use std::os::fd::AsRawFd;
+            // SAFETY: a query on a live descriptor.
+            if unsafe { libc::fpathconf(self.fd.as_raw_fd(), CASE_SENSITIVE) } == 1 {
+                return Names::Cased;
+            }
+        }
+        Names::Caseless
+    }
+
+    /// Wait until everything written to this volume is on the disk.
+    pub(super) fn flush(&self) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            const FULLSYNC_AND_WAIT: libc::c_int = 1 | 2; // sys/fsctl.h
+            extern "C" {
+                fn fsync_volume_np(fd: libc::c_int, flags: libc::c_int) -> libc::c_int;
+            }
+            use std::os::fd::AsRawFd;
+            // SAFETY: a scalar call on a live descriptor. Volumes without it
+            // keep their own schedule.
+            unsafe { fsync_volume_np(self.fd.as_raw_fd(), FULLSYNC_AND_WAIT) };
+        }
+        #[cfg(target_os = "linux")]
+        fs::syncfs(&self.fd)?;
+        Ok(())
+    }
+
     pub(super) fn pin(&self) -> io::Result<Self> {
         Ok(Self {
             path: self.path.clone(),
@@ -388,58 +464,6 @@ impl Root {
         self.check_mount(other)?;
         self.require_outside(other)?;
         other.require_outside(self)
-    }
-
-    /// Whisk's storage can be inside this folder, such as in a home folder,
-    /// if nothing in the sync can reach it. The reverse is never allowed.
-    pub(super) fn check_storage(&self, storage: &Self, scope: &Scope) -> io::Result<()> {
-        self.check_mount(storage)?;
-        self.require_outside(storage)?;
-        let Some((top, direct)) = storage.top_below(self)? else {
-            return Ok(());
-        };
-        let ignored = storage.path.file_name().is_some_and(is_storage);
-        let reached = match scope {
-            Scope::All => !ignored,
-            // Listings omit the folder, but a selection can name it.
-            Scope::Selected(_) if ignored && !direct => false,
-            Scope::Selected(names) => {
-                let mut found = false;
-                for name in names {
-                    match lookup_metadata(&self.fd, name) {
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                        item => found |= item.map(|i| (i.dev, i.ino))? == top,
-                    }
-                }
-                found
-            }
-        };
-        if reached {
-            return Err(io::Error::other(
-                "This sync would include Whisk’s recovery folder. Choose a narrower selection.",
-            ));
-        }
-        Ok(())
-    }
-
-    /// The child of `root` that leads here, and whether that is this folder.
-    fn top_below(&self, root: &Self) -> io::Result<Option<((u64, u64), bool)>> {
-        let mut dir = self.fd.try_clone()?;
-        let start = (self.initial.dev, self.initial.ino);
-        let mut id = start;
-        loop {
-            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-            dir = fs::openat(&dir, "..", flags, Mode::empty())?.into();
-            let parent = fs::fstat(&dir)?;
-            let next = (device(&parent), parent.st_ino);
-            if next == id {
-                return Ok(None);
-            }
-            if next == (root.initial.dev, root.initial.ino) {
-                return Ok(Some((id, id == start)));
-            }
-            id = next;
-        }
     }
 
     fn check_mount(&self, other: &Self) -> io::Result<()> {
@@ -483,13 +507,6 @@ impl Root {
                 break;
             }
             id = next;
-        }
-        Ok(())
-    }
-
-    pub(super) fn revalidate(&self) -> io::Result<()> {
-        if Self::open(&self.path)?.initial != self.initial {
-            return Err(changed(self.path.as_os_str()));
         }
         Ok(())
     }
@@ -543,7 +560,7 @@ impl Root {
         expected: &Stamp,
         cancel: &Cancellation,
     ) -> io::Result<Listing<Entries>> {
-        let listing = self.list_sorted(rel, expected, cancel, &tempfile::tempfile)?;
+        let listing = self.list_now(rel, expected, cancel, &tempfile::tempfile)?;
         let mut entries = Vec::new();
         listing.entries.chunks(256, |page| {
             entries.extend_from_slice(page);
@@ -553,45 +570,6 @@ impl Root {
             dir: listing.dir,
             entries,
         })
-    }
-
-    pub(super) fn scratch(&self) -> io::Result<File> {
-        let path = std::env::temp_dir().canonicalize()?;
-        Self::open(&path)?.require_outside(self)?;
-        tempfile::tempfile_in(path)
-    }
-
-    pub(super) fn list_sorted(
-        &self,
-        rel: &Path,
-        expected: &Stamp,
-        cancel: &Cancellation,
-        scratch: &dyn Fn() -> io::Result<File>,
-    ) -> io::Result<Listing> {
-        #[cfg(feature = "profile-sync")]
-        crate::profile::count(&crate::profile::LISTINGS, 1);
-        #[cfg(feature = "profile-sync")]
-        let _timer = crate::profile::Timer::start(&crate::profile::LIST_NS);
-        cancel.check()?;
-        // A dup would share the root's enumeration offset with other listings.
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY;
-        let (dir, actual) = if rel.as_os_str().is_empty() {
-            let dir = open_child(&self.fd, OsStr::new("."), flags)?;
-            let actual = metadata(fs::fstat(&dir)?)?;
-            (dir, actual)
-        } else {
-            for part in rel.as_os_str().as_bytes().split(|&b| b == b'/') {
-                check_name(OsStr::from_bytes(part))?;
-            }
-            let dir = open_below(&self.fd, rel)?;
-            let actual = metadata(fs::fstat(&dir)?)?;
-            self.check_device(&actual, rel.as_os_str())?;
-            (dir, actual)
-        };
-        if actual != *expected {
-            return Err(changed(rel.as_os_str()));
-        }
-        self.read_sorted(dir, expected, cancel, scratch)
     }
 
     pub(super) fn reopen(&self, rel: &Path) -> io::Result<File> {
@@ -627,10 +605,6 @@ impl Root {
         cancel: &Cancellation,
         scratch: &dyn Fn() -> io::Result<File>,
     ) -> io::Result<Listing> {
-        #[cfg(feature = "profile-sync")]
-        crate::profile::count(&crate::profile::LISTINGS, 1);
-        #[cfg(feature = "profile-sync")]
-        let _timer = crate::profile::Timer::start(&crate::profile::LIST_NS);
         let dir = if rel.as_os_str().is_empty() {
             open_child(
                 &self.fd,
@@ -638,6 +612,7 @@ impl Root {
                 OFlags::RDONLY | OFlags::DIRECTORY,
             )?
         } else {
+            check_path(rel)?;
             open_below(&self.fd, rel)?
         };
         let live = metadata(fs::fstat(&dir)?)?;
@@ -646,64 +621,9 @@ impl Root {
             return Err(io::ErrorKind::NotFound.into());
         }
         let mut entries = Siblings::default();
-        self.entries(&dir, cancel, Evidence::Moving, &mut |name, item| {
+        self.entries(&dir, cancel, Evidence::Details, &mut |name, item| {
             entries.push(name.to_owned(), item, scratch, cancel)
         })?;
-        entries.finish(scratch, cancel)?;
-        Ok(Listing { dir, entries })
-    }
-
-    // An approved folder pins identity and mode. Its first inventory pins
-    // the listing version when enumeration starts, including after a wait
-    // for the receiver. Use the already checked parent for the open.
-    pub(super) fn list_live(
-        &self,
-        parent: &File,
-        name: &OsStr,
-        expected: &Stamp,
-        cancel: &Cancellation,
-        scratch: &dyn Fn() -> io::Result<File>,
-    ) -> io::Result<Option<Listing>> {
-        #[cfg(feature = "profile-sync")]
-        crate::profile::count(&crate::profile::LISTINGS, 1);
-        #[cfg(feature = "profile-sync")]
-        let _timer = crate::profile::Timer::start(&crate::profile::LIST_NS);
-        cancel.check()?;
-        check_name(name)?;
-        let dir = match open_child(parent, name, OFlags::RDONLY | OFlags::DIRECTORY) {
-            Err(e)
-                if e.kind() == io::ErrorKind::NotFound
-                    && !source_present(parent, name, expected)? =>
-            {
-                return Ok(None)
-            }
-            result => result?,
-        };
-        let live = metadata(fs::fstat(&dir)?)?;
-        if expected.kind != Kind::Dir
-            || live.links == 0
-            || (live.dev, live.ino, live.mode) != (expected.dev, expected.ino, expected.mode)
-        {
-            return Err(changed(name));
-        }
-        let listing = self.read_sorted(dir, &live, cancel, scratch)?;
-        check_dir(&listing.dir, &live)?;
-        Ok(Some(listing))
-    }
-
-    fn read_sorted(
-        &self,
-        dir: File,
-        expected: &Stamp,
-        cancel: &Cancellation,
-        scratch: &dyn Fn() -> io::Result<File>,
-    ) -> io::Result<Listing> {
-        let mut entries = Siblings::default();
-        self.entries(&dir, cancel, Evidence::Exact, &mut |name, item| {
-            entries.push(name.to_owned(), item, scratch, cancel)
-        })?;
-        cancel.check()?;
-        check_dir(&dir, expected)?;
         entries.finish(scratch, cancel)?;
         Ok(Listing { dir, entries })
     }
@@ -715,7 +635,6 @@ impl Root {
         evidence: Evidence,
         visit: &mut dyn FnMut(&OsStr, Stamp) -> io::Result<()>,
     ) -> io::Result<()> {
-        let moving = evidence != Evidence::Exact;
         let mut add = |name: &OsStr, packed: Option<Stamp>| -> io::Result<()> {
             cancel.check()?;
             if is_storage(name) {
@@ -725,13 +644,13 @@ impl Root {
             let item = match packed {
                 Some(item) => item,
                 None => match lookup(dir, name) {
-                    Err(e) if moving && e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
                     item => item?,
                 },
             };
             self.check_device(&item, name)?;
             if item.links == 0 {
-                return if moving { Ok(()) } else { Err(changed(name)) };
+                return Ok(());
             }
             visit(name, item)
         };
@@ -752,34 +671,6 @@ impl Root {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct ListingChanged;
-
-impl std::fmt::Display for ListingChanged {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("directory changed during sync scan")
-    }
-}
-
-impl std::error::Error for ListingChanged {}
-
-pub(super) fn check_dir(dir: &File, expected: &Stamp) -> io::Result<()> {
-    let live = metadata(fs::fstat(dir)?)?;
-    if expected.kind != Kind::Dir || live != *expected {
-        if expected.kind == Kind::Dir
-            && live.kind == Kind::Dir
-            && live.links > 0
-            && (live.dev, live.ino, live.mode) == (expected.dev, expected.ino, expected.mode)
-        {
-            return Err(io::Error::other(ListingChanged));
-        }
-        return Err(io::Error::other(
-            "directory identity or permissions changed during sync scan",
-        ));
-    }
-    Ok(())
-}
-
 /// Open a file as it is now, without following a link or waiting on a pipe.
 pub(super) fn open_file(dir: &File, name: &OsStr) -> io::Result<File> {
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
@@ -790,7 +681,7 @@ pub(super) fn open_regular(dir: &File, name: &OsStr, expected: &Stamp) -> io::Re
     check_name(name)?;
     let live = lookup(dir, name)?;
     if expected.kind != Kind::File || live != *expected {
-        return Err(drift(name, expected, live));
+        return Err(changed(name));
     }
     let file = open_child(
         dir,
@@ -798,9 +689,7 @@ pub(super) fn open_regular(dir: &File, name: &OsStr, expected: &Stamp) -> io::Re
         OFlags::RDONLY | OFlags::NOCTTY | OFlags::NONBLOCK,
     )?;
     if metadata(fs::fstat(&file)?)? != *expected {
-        // Distinguish an unlink between open and fstat from a stale version.
-        let live = lookup_metadata(dir, name)?;
-        return Err(drift(name, expected, live));
+        return Err(changed(name));
     }
     Ok(file)
 }
@@ -821,22 +710,6 @@ pub(super) fn check_regular(
     Ok(())
 }
 
-pub(super) fn source_after_read(
-    dir: &File,
-    name: &OsStr,
-    file: &File,
-    expected: &Stamp,
-) -> io::Result<bool> {
-    let actual = metadata(fs::fstat(file)?)?;
-    if !source_present(dir, name, expected)? {
-        return Ok(false);
-    }
-    if actual != *expected {
-        return Err(changed(name));
-    }
-    Ok(true)
-}
-
 // The raw join found no literal destination entry. A successful lookup
 // means the receiver resolves a different spelling (or the listing changed).
 // Use the directory's own equivalence rules, including per-directory Linux
@@ -846,56 +719,78 @@ pub(super) fn check_unmatched_name(dir: &File, name: &OsStr) -> io::Result<()> {
     match lookup_metadata(dir, name) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
-        Ok(_) => Err(io::Error::other(format!("sync name collision: {name:?}"))),
+        Ok(_) => Err(collision(name, name)),
     }
 }
 
-pub(super) fn check_aliases(
+fn collision(a: &OsStr, b: &OsStr) -> io::Error {
+    let message = format!("{a:?} and {b:?} are the same name on the destination disk");
+    io::Error::new(io::ErrorKind::AlreadyExists, message)
+}
+
+/// Pair names that are spelled differently but mean the same item at the
+/// destination, by giving the destination's entry the source's spelling. Two
+/// such names on one side have no safe answer. Returns whether any changed.
+pub(super) fn pair_names(
     left: &[(OsString, Stamp)],
-    right: &[(OsString, Stamp)],
+    right: &mut [(OsString, Stamp)],
+    names: Names,
     cancel: &Cancellation,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     cancel.check()?;
     #[cfg(target_os = "macos")]
     {
+        let fold = match names {
+            Names::Unchecked => return Ok(false),
+            Names::Cased => false,
+            Names::Caseless => true,
+        };
         // Lowercase ASCII is already its own comparison key. Check the
         // complete union: a Unicode name can fold to an ASCII spelling.
-        if left.iter().chain(right).all(|(name, _)| {
-            name.as_bytes()
-                .iter()
-                .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
-        }) {
-            return Ok(());
+        let simple = |name: &OsString| {
+            let mut bytes = name.as_bytes().iter();
+            bytes.all(|b| b.is_ascii() && !(fold && b.is_ascii_uppercase()))
+        };
+        if left
+            .iter()
+            .chain(right.iter())
+            .all(|(name, _)| simple(name))
+        {
+            return Ok(false);
         }
-        let mut names = std::collections::HashMap::with_capacity(left.len().max(right.len()));
-        // Exact matches have the same folded key. Walk the sorted listings
-        // together so even an expensive Unicode key is computed only once.
-        let mut other_side = left.iter().peekable();
-        let unique_right = right.iter().filter(|(name, _)| {
-            while other_side
-                .next_if(|(left_name, _)| left_name < name)
-                .is_some()
-            {}
-            other_side
-                .next_if(|(left_name, _)| left_name == name)
-                .is_none()
-        });
-        for (name, _) in left.iter().chain(unique_right) {
+        let mut keys = std::collections::HashMap::with_capacity(left.len());
+        for (name, _) in left {
             cancel.check()?;
-            if let Some(other) = names.insert(darwin::key(name)?, name) {
-                if other != name {
-                    return Err(io::Error::other(format!(
-                        "sync name collision: {other:?} and {name:?}"
-                    )));
-                }
+            if let Some(other) = keys.insert(darwin::key(name, fold)?, (name, false)) {
+                return Err(collision(other.0, name));
             }
         }
+        let mut changed = false;
+        let mut alone = std::collections::HashMap::new();
+        for (name, _) in right {
+            cancel.check()?;
+            let key = darwin::key(name, fold)?;
+            if let Some((other, paired)) = keys.get_mut(&key) {
+                if std::mem::replace(paired, true) {
+                    return Err(collision(other, name));
+                }
+                if *other != name {
+                    name.clone_from(other);
+                    changed = true;
+                }
+            } else if let Some(other) = alone.insert(key, name.clone()) {
+                return Err(collision(&other, name));
+            }
+        }
+        Ok(changed)
     }
     // Linux uses check_unmatched_name at the join, where the receiver's
     // directory descriptor is available even across spilled windows.
     #[cfg(target_os = "linux")]
-    let _ = (left, right);
-    Ok(())
+    {
+        let _ = (left, right, names);
+        Ok(false)
+    }
 }
 
 #[cfg(test)]
@@ -1011,22 +906,6 @@ mod tests {
     }
 
     #[test]
-    fn unlinked_open_input_is_missing_but_a_replacement_is_stale() -> io::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let dir = File::open(temp.path())?;
-        let name = OsStr::new("input");
-        let path = temp.path().join(name);
-        fs::write(&path, b"source")?;
-        let stamp = lookup(&dir, name)?;
-        let file = open_regular(&dir, name, &stamp)?;
-        fs::remove_file(&path)?;
-        assert!(!source_after_read(&dir, name, &file, &stamp)?);
-        fs::write(&path, b"source")?;
-        assert!(source_after_read(&dir, name, &file, &stamp).is_err());
-        Ok(())
-    }
-
-    #[test]
     fn checks_the_descriptor_and_the_name() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let base = temp.path().canonicalize()?;
@@ -1044,47 +923,6 @@ mod tests {
         fs::write(base.join(name), b"longer")?;
         assert!(check_regular(&root.fd, name, &file, &stamp).is_err());
         assert!(open_regular(&root.fd, name, &stamp).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn storage_can_be_inside_a_folder_only_if_the_sync_cannot_reach_it() -> io::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let base = temp.path().canonicalize()?;
-        let home = base.join("home");
-        for dir in ["Desktop", "Library/Recovery", ".pairsync-recovery/x"] {
-            fs::create_dir_all(home.join(dir))?;
-        }
-        let root = |path: &str| Root::open(&base.join(path));
-        let only = |names: &[&str]| Scope::Selected(names.iter().map(OsString::from).collect());
-        let (top, home) = (root("home")?, home.as_path());
-        let own = root("home/.pairsync-recovery")?;
-        for scope in [Scope::All, only(&["Desktop", "missing"])] {
-            top.check_storage(&own, &scope)?;
-            root("")?.check_storage(&own, &scope)?;
-        }
-        root("")?.check_storage(&own, &only(&["home"]))?;
-        assert!(top
-            .check_storage(&own, &only(&[".pairsync-recovery"]))
-            .is_err());
-        let other = root("home/Library/Recovery")?;
-        top.check_storage(&other, &only(&["Desktop", "missing"]))?;
-        assert!(top.check_storage(&other, &only(&["Library"])).is_err());
-        assert!(top.check_storage(&other, &Scope::All).is_err());
-        for inside in [&own.path, &own.path.join("x")] {
-            assert!(Root::open(inside)?
-                .check_storage(&own, &Scope::All)
-                .is_err());
-        }
-
-        // No listing ever includes the folder. Similar names are user data.
-        fs::create_dir(home.join(".pairsync-recovery-501"))?;
-        fs::create_dir(home.join(".pairsync-recovery-old"))?;
-        let top = Root::open(home)?;
-        let list = top.list(Path::new(""), &top.initial, &Cancellation::default())?;
-        let mut names: Vec<_> = list.entries.iter().map(|e| e.0.to_owned()).collect();
-        names.sort();
-        assert_eq!(names, [".pairsync-recovery-old", "Desktop", "Library"]);
         Ok(())
     }
 
@@ -1107,43 +945,52 @@ mod tests {
         assert!(root
             .list(Path::new("sub"), &moved.initial, &cancel)
             .is_err());
-        assert!(sub.revalidate().is_err());
-        assert!(check_dir(&root.fd, &moved.initial).is_err());
-        fs::create_dir(tree.join("extra"))?;
-        assert!(check_dir(&root.fd, &root.initial).is_err());
+        assert!(sub.still_there().is_err());
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn detects_a_folded_collision_beyond_32768_matching_names() -> io::Result<()> {
+    fn other_spellings_pair_only_where_the_destination_agrees() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let stamp = Root::open(&temp.path().canonicalize()?)?.initial;
         let cancel = Cancellation::default();
-        let mut left: Entries = (0..32_769)
-            .map(|n| (format!("File-{n:05}").into(), stamp.clone()))
-            .collect();
-        let mut right = left.clone();
-        left.push(("z-café".into(), stamp.clone()));
-        right.push(("z-cafe\u{301}".into(), stamp));
-        assert!(check_aliases(&left, &right, &cancel).is_err());
-        Ok(())
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn checks_aliases_across_and_within_listings() -> io::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let stamp = Root::open(&temp.path().canonicalize()?)?.initial;
-        let cancel = Cancellation::default();
-        for (a, b) in [("Foo", "foo"), ("é", "e\u{301}"), ("k", "K")] {
-            let mut left = vec![(OsString::from(a), stamp.clone())];
-            let right = vec![(OsString::from(b), stamp.clone())];
-            check_aliases(&left, &left, &cancel)?;
-            assert!(check_aliases(&left, &right, &cancel).is_err());
-            left.extend(right);
-            assert!(check_aliases(&left, &[], &cancel).is_err());
+        let list = |names: &[&str]| -> Entries {
+            let entry = |n: &&str| (OsString::from(n), stamp.clone());
+            names.iter().map(entry).collect()
+        };
+        let accents = ("caf\u{e9}", "cafe\u{301}");
+        for names in [Names::Cased, Names::Caseless] {
+            let mut right = list(&[accents.1, "same"]);
+            assert!(pair_names(
+                &list(&[accents.0, "same"]),
+                &mut right,
+                names,
+                &cancel
+            )?);
+            assert_eq!(right, list(&[accents.0, "same"]));
+            let both = list(&[accents.0, accents.1]);
+            assert!(pair_names(&both, &mut [], names, &cancel).is_err());
+            assert!(pair_names(&[], &mut both.clone(), names, &cancel).is_err());
+            assert!(pair_names(&both[..1], &mut both.clone(), names, &cancel).is_err());
         }
+        let (a, b, both) = (list(&["Foo"]), list(&["foo"]), list(&["Foo", "foo"]));
+        assert!(!pair_names(&a, &mut b.clone(), Names::Cased, &cancel)?);
+        assert!(!pair_names(&both, &mut b.clone(), Names::Cased, &cancel)?);
+        let mut right = b;
+        assert!(pair_names(&a, &mut right, Names::Caseless, &cancel)?);
+        assert_eq!(right, a);
+        assert!(pair_names(&both, &mut right, Names::Caseless, &cancel).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn a_path_has_only_plain_names() {
+        for path in ["a", "a/b c/d"] {
+            assert!(check_path(Path::new(path)).is_ok());
+        }
+        for path in ["", "/a", "a/", "a//b", "a/../b", "./a", "a\0b"] {
+            assert!(check_path(Path::new(path)).is_err(), "{path:?}");
+        }
     }
 }

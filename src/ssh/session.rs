@@ -1,20 +1,13 @@
-//! Short-lived, private OpenSSH master. Extra sessions may only join this
-//! login. They relay bytes to the peer over a private Unix socket.
-use super::*;
+//! One `ssh` process, with cancellable pipes to the other end.
+use super::PROTOCOL;
 use crate::job::Cancellation;
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use tempfile::TempDir;
-
-pub const MAX_WIDTH: u8 = 8;
-
-fn private_dir() -> io::Result<TempDir> {
-    tempfile::Builder::new()
-        .prefix("whisk-")
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")
-}
+use std::thread;
+use std::time::{Duration, Instant};
 
 fn command() -> Command {
     let mut cmd = Command::new("ssh");
@@ -26,6 +19,7 @@ fn command() -> Command {
         "-oRemoteCommand=none",
         "-oPermitLocalCommand=no",
         "-oForkAfterAuthentication=no",
+        "-oControlMaster=no",
         "-oControlPersist=no",
     ])
     .stdin(Stdio::piped())
@@ -33,7 +27,7 @@ fn command() -> Command {
     cmd
 }
 
-pub struct Session {
+pub(super) struct Session {
     child: Child,
     tx: Option<ChildStdin>,
     rx: ChildStdout,
@@ -41,6 +35,28 @@ pub struct Session {
 }
 
 impl Session {
+    /// Log in, or join the caller's own login, and start the bootstrap script.
+    pub(super) fn open(host: &str, control: Option<&Path>) -> io::Result<Self> {
+        let mut cmd = command();
+        if let Some(path) = control {
+            if !path.is_absolute() || path.as_os_str().as_bytes().contains(&b'%') {
+                return Err(io::Error::other("invalid SSH control socket"));
+            }
+            // Refuse a new login if the one that was checked has gone away.
+            cmd.args(["-F", "/dev/null", "-S"]).arg(path).args([
+                "-oBatchMode=yes",
+                "-oStrictHostKeyChecking=yes",
+                "-oProxyCommand=/usr/bin/false",
+            ]);
+        } else if !io::stdin().is_terminal() {
+            // Nobody is there to answer a question.
+            cmd.arg("-oBatchMode=yes");
+        }
+        let script = include_str!("bootstrap.sh").replace('\'', "'\\''");
+        let command = format!("exec /bin/sh -c '{script}' whisk '{PROTOCOL}'");
+        Self::start(cmd.args(["--", host, &command]))
+    }
+
     fn start(cmd: &mut Command) -> io::Result<Self> {
         let mut child = cmd
             .spawn()
@@ -74,52 +90,7 @@ impl Session {
         Ok(())
     }
 
-    // On a failed push, SSH can still carry the receiver's explanation.
-    // Bound the read even if the remote helper is hung or disconnected.
-    pub fn push_error(&mut self, original: io::Error) -> io::Error {
-        let Some(mut reply) = self.failure_reader(&original) else {
-            return original;
-        };
-        wire::expect(&mut reply, b"FAIL")
-            .and_then(|_| wire::failure(&mut reply))
-            .unwrap_or(original)
-    }
-
-    pub(super) fn failure_reader(&mut self, error: &io::Error) -> Option<impl Read + '_> {
-        use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, WouldBlock};
-        use rustix::fs::{fcntl_setfl, OFlags};
-        if !matches!(
-            error.kind(),
-            BrokenPipe | ConnectionAborted | ConnectionReset
-        ) {
-            return None;
-        }
-        fcntl_setfl(&self.rx, OFlags::NONBLOCK).ok()?;
-        self.tx.take();
-        let until = Instant::now() + Duration::from_secs(2);
-        struct Reply<'a>(&'a mut ChildStdout, Instant, Option<&'a Cancellation>);
-        impl Read for Reply<'_> {
-            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                loop {
-                    if self.2.is_some_and(|cancel| cancel.check().is_err()) {
-                        return Err(ConnectionAborted.into());
-                    }
-                    if Instant::now() >= self.1 {
-                        return Err(io::ErrorKind::TimedOut.into());
-                    }
-                    match self.0.read(buf) {
-                        Err(e) if e.kind() == WouldBlock => {
-                            thread::sleep(Duration::from_millis(5));
-                        }
-                        result => return result,
-                    }
-                }
-            }
-        }
-        Some(Reply(&mut self.rx, until, self.cancel.as_ref()))
-    }
-
-    pub fn finish(mut self) -> io::Result<()> {
+    pub(super) fn finish(mut self) -> io::Result<()> {
         self.tx.take();
         if self.read(&mut [0])? != 0 {
             return Err(io::Error::other("unexpected trailing SSH output"));
@@ -237,150 +208,6 @@ impl Write for Session {
     }
 }
 
-pub struct Login {
-    dir: Option<TempDir>,
-    host: String,
-}
-
-impl Login {
-    pub fn open(host: &str, multi: bool, control: Option<&Path>) -> io::Result<(Self, Session)> {
-        let client = if control.is_some() {
-            concat!("pairsync/", env!("CARGO_PKG_VERSION"))
-        } else {
-            "standalone"
-        };
-        Self::start(host, multi, control, client)
-    }
-
-    pub(super) fn start(
-        host: &str,
-        multi: bool,
-        control: Option<&Path>,
-        client: &'static str,
-    ) -> io::Result<(Self, Session)> {
-        use std::io::IsTerminal;
-        // Keep both Unix socket paths under the macOS length limit.
-        let dir = multi.then(private_dir).transpose()?;
-        let mut cmd = command();
-        if let Some(path) = control {
-            if !path.is_absolute() || multi || path.as_os_str().as_bytes().contains(&b'%') {
-                return Err(io::Error::other("invalid SSH control socket"));
-            }
-            // Refuse a new login if the pinned master went away.
-            cmd.args(["-F", "/dev/null", "-S"]).arg(path).args([
-                "-oControlMaster=no",
-                "-oBatchMode=yes",
-                "-oProxyCommand=/usr/bin/false",
-            ]);
-        } else if let Some(tmp) = &dir {
-            cmd.args(["-M", "-S"]).arg(tmp.path().join("master"));
-        }
-        if client == engine::PROTOCOL {
-            cmd.args(["-oStrictHostKeyChecking=yes", "-oBatchMode=yes"]);
-            if control.is_none() {
-                cmd.args(["-oControlMaster=no", "-S", "none"]);
-            }
-        } else if !io::stdin().is_terminal() {
-            cmd.arg("-oBatchMode=yes");
-        }
-        let script = include_str!("bootstrap.sh").replace('\'', "'\\''");
-        // PairSync pins a verified master and always uses direct transport.
-        // Give each bundled CLI its own peer, independent of standalone updates.
-        let command = format!("exec /bin/sh -c '{script}' whisk '{client}'");
-        let session = Session::start(cmd.args(["--", host, &command]))?;
-        Ok((
-            Self {
-                dir,
-                host: host.into(),
-            },
-            session,
-        ))
-    }
-
-    pub fn join(&self, socket: &Path, push: bool, width: u8) -> io::Result<Vec<Session>> {
-        let Some(dir) = &self.dir else {
-            return Ok(Vec::new());
-        };
-        // Start the passengers together, then collect their readiness replies.
-        let mut sessions = Vec::new();
-        for i in 1..width {
-            let mut child =
-                Session::start(command().arg("-S").arg(dir.path().join("master")).args([
-                    "-oControlMaster=no",
-                    "-oBatchMode=yes",
-                    "-oProxyCommand=/usr/bin/false",
-                    "--",
-                    &self.host,
-                    r#"exec "$HOME/.local/bin/whisk" --whisk-channel"#,
-                ]))?;
-            wire::path(&mut child, socket.as_os_str())?;
-            child.write_all(&[i, u8::from(push)])?;
-            sessions.push(child);
-        }
-        for session in &mut sessions {
-            wire::expect(session, b"JOIN")?;
-        }
-        Ok(sessions)
-    }
-}
-
-pub struct Listener {
-    socket: UnixListener,
-    dir: TempDir,
-}
-
-impl Listener {
-    pub fn open() -> io::Result<Self> {
-        let dir = private_dir()?;
-        let socket = UnixListener::bind(dir.path().join("join"))?;
-        Ok(Self { socket, dir })
-    }
-    pub fn path(&self) -> PathBuf {
-        self.dir.path().join("join")
-    }
-    pub fn accept(self, width: u8) -> io::Result<Vec<UnixStream>> {
-        // All sessions have already connected before the controller confirms.
-        self.socket.set_nonblocking(true)?;
-        let mut lanes = Vec::new();
-        for _ in 1..width {
-            let (mut stream, _) = self.socket.accept()?;
-            stream.set_nonblocking(false)?;
-            lanes.push((wire::read::<1>(&mut stream)?[0], stream));
-        }
-        lanes.sort_by_key(|p| p.0);
-        if !lanes.iter().map(|p| p.0).eq(1..width) {
-            return Err(io::Error::other("invalid SSH channel order"));
-        }
-        Ok(lanes.into_iter().map(|p| p.1).collect())
-    }
-}
-
-pub fn relay() -> io::Result<()> {
-    let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
-    let path = wire::get_path(&mut input)?;
-    let [id, push] = wire::read(&mut input)?;
-    let mut socket = UnixStream::connect(path)?;
-    socket.write_all(&[id])?;
-    output.write_all(b"JOIN")?;
-    output.flush()?;
-    if push == 1 {
-        // The main session reports the receiver's reason for closing a lane.
-        if let Err(e) = io::copy(&mut input, &mut socket) {
-            if !matches!(
-                e.kind(),
-                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-            ) {
-                return Err(e);
-            }
-        }
-    } else {
-        io::copy(&mut socket, &mut output)?;
-        output.flush()?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -417,7 +244,7 @@ mod tests {
             let status = Command::new(std::env::current_exe()?)
                 .args([
                     "--exact",
-                    "ssh::channels::tests::closed_ssh_input_returns_broken_pipe_in_a_native_host",
+                    "ssh::session::tests::closed_ssh_input_returns_broken_pipe_in_a_native_host",
                 ])
                 .env(CHILD, "1")
                 .status()?;
@@ -437,18 +264,6 @@ mod tests {
     }
 
     #[test]
-    fn cancel_stalled_receiver_diagnostic() -> io::Result<()> {
-        let cancel = Cancellation::default();
-        let mut ssh = stalled("exec <&-; exec sleep 3", &cancel)?;
-        let mut reply = ssh
-            .failure_reader(&io::ErrorKind::BrokenPipe.into())
-            .unwrap();
-        let error = cancel_during(&cancel, || reply.read_exact(&mut [0]));
-        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
-        Ok(())
-    }
-
-    #[test]
     fn cancel_stalled_ssh_pipes_held_by_master() -> io::Result<()> {
         for write in [false, true] {
             let cancel = Cancellation::default();
@@ -459,7 +274,7 @@ mod tests {
             ssh.child.wait()?;
             let error = cancel_during(&cancel, move || {
                 if write {
-                    ssh.write_all(&vec![0; 4 * MIB])
+                    ssh.write_all(&vec![0; 4 << 20])
                 } else {
                     ssh.read_exact(&mut [0])
                 }

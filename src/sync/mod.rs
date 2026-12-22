@@ -1,4 +1,4 @@
-//! One-way comparison and reviewed execution between two existing local directories.
+//! Compare two folders, review the differences, and make one match the other.
 //!
 //! ```
 //! use whisk::job::Cancellation;
@@ -19,34 +19,55 @@
 //! # }
 //! ```
 mod ahead;
-mod apply;
+mod approve;
 mod compare;
 mod copy;
 mod direct;
-mod journal;
-mod mutation;
+mod files;
 mod plan;
 pub mod remote;
 mod scan;
-mod stage;
 mod store;
-mod tree;
-mod verify;
-mod walk;
 
-pub use apply::{ApprovedCopy, CopyTotals, SyncAuthorization};
-pub use journal::{
-    acknowledge_interrupted_copy, inspect_copy, inspect_recovery, manage_recovery, CopyOutcome,
-    RecoveryAction, RecoveryEntries, RecoveryEntry, RecoveryReport,
-};
-pub(crate) use journal::{
-    inspect_copy_with_cancel, inspect_recovery_with_cancel, manage_recovery_with_cancel,
-};
+pub use approve::Consent;
 
 use crate::job::Cancellation;
 use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
+
+/// What a finished copy or sync did.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Outcome {
+    pub items: usize,
+    pub bytes: u64,
+    /// Everything that was left alone, in path order.
+    pub skipped: Vec<crate::Skipped>,
+}
+
+/// Workers for one job. More only compete for the same disk.
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8))
+}
+
+/// Apps start with room for only 256 open files, which one wide pass can use.
+fn raise_file_limit() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        const WANTED: libc::rlim_t = 10_240; // OPEN_MAX, the most macOS accepts
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both calls only use this initialized structure.
+        unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < WANTED {
+                limit.rlim_cur = WANTED.min(limit.rlim_max);
+                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            }
+        }
+    });
+}
 
 // A worker can fail while another panics. Join every started thread, even
 // on a spawn error, so scope teardown cannot replace the first error.
@@ -89,7 +110,7 @@ impl<'scope> Workers<'scope> {
 #[test]
 fn worker_errors_join_every_started_thread() -> io::Result<()> {
     std::thread::scope(|scope| {
-        let mut workers = Workers::new("verification worker panicked");
+        let mut workers = Workers::new("comparison worker panicked");
         workers.push(Ok(scope.spawn(|| panic!("failed reread"))))?;
         let caller: io::Result<()> = Err(io::ErrorKind::Interrupted.into());
         let error = caller.and(workers.join()).unwrap_err();
@@ -99,35 +120,13 @@ fn worker_errors_join_every_started_thread() -> io::Result<()> {
         let error = workers
             .push(Err(io::ErrorKind::WouldBlock.into()))
             .unwrap_err();
-        assert_eq!(error.to_string(), "verification worker panicked");
+        assert_eq!(error.to_string(), "comparison worker panicked");
         let error = workers
             .push(Err(io::ErrorKind::WouldBlock.into()))
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         Ok(())
     })
-}
-
-// Only the receiver can attest that execution stopped before publication
-// and left no private job behind. Neither errno nor a missing receipt proves it.
-#[derive(Debug)]
-struct Unpublished(io::Error);
-
-impl std::fmt::Display for Unpublished {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::error::Error for Unpublished {}
-
-pub(crate) fn unpublished(error: io::Error) -> io::Error {
-    io::Error::new(error.kind(), Unpublished(error))
-}
-
-/// True only when the receiver confirms no publication and no private job.
-pub fn is_unpublished(error: &io::Error) -> bool {
-    error.get_ref().is_some_and(|e| e.is::<Unpublished>())
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -154,47 +153,32 @@ pub struct Request {
     pub destination: PathBuf,
     pub scope: Scope,
     pub mode: Mode,
-    /// For an explicitly selected, absent writable folder, approve the root
-    /// and discover its contents during private staging. Copy only.
-    pub stream_copy: bool,
-    /// Size and precise mtime can miss edits with restored timestamps.
+    /// Files of the same size and date count as equal, as with rsync.
     pub quick_mode: bool,
-    /// Compare staged bytes to the source, then check the published content.
+    /// Read each new file back and compare it before it gets its name.
     pub verify_content: bool,
     /// Literal basenames protected at every depth.
     pub excluded: Vec<OsString>,
-    /// Source and destination UI generations, in that order.
-    pub pane_revisions: [u64; 2],
 }
 
 impl Request {
-    fn stream_name(&self) -> io::Result<Option<&std::ffi::OsStr>> {
-        if !self.stream_copy {
-            return Ok(None);
-        }
-        if let Scope::Selected(names) = &self.scope {
-            if self.mode == Mode::Copy && names.len() == 1 && self.excluded.is_empty() {
-                scan::check_name(&names[0])?;
-                return Ok(Some(&names[0]));
-            }
-        }
-        Err(io::Error::other(
-            "streaming requires one selected Copy root",
-        ))
-    }
-
     pub fn new(source: impl Into<PathBuf>, destination: impl Into<PathBuf>, scope: Scope) -> Self {
         Self {
             source: source.into(),
             destination: destination.into(),
             scope,
             mode: Mode::Update,
-            stream_copy: false,
             quick_mode: true,
             verify_content: false,
             excluded: Vec::new(),
-            pane_revisions: [0; 2],
         }
+    }
+
+    /// The same request, down to the spelling of both folders.
+    fn same(&self, other: &Self) -> bool {
+        self == other
+            && self.source.as_os_str() == other.source.as_os_str()
+            && self.destination.as_os_str() == other.destination.as_os_str()
     }
 
     /// Run on a worker thread. On cancellation or an incomplete scan, discard
@@ -236,6 +220,7 @@ pub enum Reason {
     Excluded,
     Special,
     ProtectedChild,
+    /// Other names in the copy share its file, so this one gets a new file.
     HardLink,
     PrivilegedMode,
     Directory,
@@ -245,11 +230,9 @@ pub enum Reason {
     Empty,
     QuickMatch,
     HeadMismatch,
-    TailMismatch,
     ContentMismatch,
     ContentEqual,
     SkippedConflict,
-    ConflictAlias,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -266,16 +249,20 @@ pub struct Row {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Record {
     row: Row,
-    // Private streaming stage only. Never accept a digest from a review.
-    digest: Option<u128>,
     source: Option<scan::Stamp>,
     destination: Option<scan::Stamp>,
 }
 
+impl Record {
+    /// The kind of an item that is never copied or replaced.
+    fn special(&self) -> Option<&'static str> {
+        let kind = |s: &Option<scan::Stamp>| s.as_ref().and_then(|s| s.kind.skipped());
+        kind(&self.source).or_else(|| kind(&self.destination).filter(|_| self.source.is_some()))
+    }
+}
+
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct Summary {
-    /// Counts cover only the approved root until staging completes.
-    pub streaming: bool,
     pub bytes_to_copy: u64,
     pub bytes_read_per_side: u64,
     pub deletions: usize,
@@ -283,10 +270,8 @@ pub struct Summary {
     pub quick_matches: usize,
     /// Special source entries and explicitly omitted conflict paths.
     pub skipped: usize,
-    /// Included in skipped; counts conflict roots and withheld hard-link names.
+    /// The conflicts among them.
     pub skipped_conflicts: usize,
-    /// Both root filesystems have recognized subsecond timestamp support.
-    pub quick_mode_available: bool,
     /// Mirror without an eligible source root entry requires separate confirmation.
     pub empty_source: bool,
 }
@@ -322,12 +307,7 @@ impl Review {
 
     /// Return up to 1,024 rows. A failed spill read never looks like an empty review.
     pub fn page(&self, offset: usize, limit: usize) -> io::Result<Vec<Row>> {
-        Ok(self
-            .records
-            .page(offset, limit.min(1024))?
-            .into_iter()
-            .map(|r| r.row)
-            .collect())
+        page(&self.records, offset, limit)
     }
 
     pub fn rows(&self) -> impl Iterator<Item = io::Result<Row>> + '_ {
@@ -336,27 +316,33 @@ impl Review {
 
     /// Paths and types for the job log, in review order.
     pub fn skipped(&self) -> impl Iterator<Item = io::Result<crate::Skipped>> + '_ {
-        records(&self.records).filter_map(|record| match record {
-            Err(e) => Some(Err(e)),
-            Ok(record) => {
-                let kind = match record.row.reason {
-                    Reason::Special => record.source?.kind.skipped()?,
-                    Reason::SkippedConflict => crate::Skipped::CONFLICT,
-                    Reason::ConflictAlias => crate::Skipped::CONFLICT_ALIAS,
-                    _ => return None,
-                };
-                Some(Ok(crate::Skipped {
-                    path: record.row.path,
-                    kind,
-                }))
-            }
-        })
+        skipped(&self.records)
     }
 
     /// A clear review still needs approval and live version checks.
     pub fn blocked(&self) -> bool {
         self.summary.conflicts != 0 || (self.summary.empty_source && self.summary.deletions != 0)
     }
+}
+
+fn page(store: &store::Store, offset: usize, limit: usize) -> io::Result<Vec<Row>> {
+    let page = store.page(offset, limit.min(1024))?;
+    Ok(page.into_iter().map(|r| r.row).collect())
+}
+
+fn skipped(store: &store::Store) -> impl Iterator<Item = io::Result<crate::Skipped>> + '_ {
+    records(store).filter_map(|record| match record {
+        Err(e) => Some(Err(e)),
+        Ok(record) => {
+            let kind = match record.row.reason {
+                Reason::Special => record.special()?,
+                Reason::SkippedConflict => crate::Skipped::CONFLICT,
+                _ => return None,
+            };
+            let path = record.row.path;
+            Some(Ok(crate::Skipped { path, kind }))
+        }
+    })
 }
 
 fn records(store: &store::Store) -> impl Iterator<Item = io::Result<Record>> + '_ {
