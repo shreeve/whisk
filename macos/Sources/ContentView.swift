@@ -32,12 +32,7 @@ struct ContentView: View {
             .frame(minHeight: 216)
             .disabled(workspace.locked)
 
-            if workspace.isWorking {
-                TransferBar()
-            } else if let result = workspace.transferResult {
-                TransferResultBar(result: result)
-            }
-            statusBar
+            ActionBar()
             if workspace.log.isVisible {
                 LogPanel(log: workspace.log)
                     .frame(minHeight: 96, idealHeight: 184, maxHeight: 184)
@@ -139,83 +134,6 @@ struct ContentView: View {
         if !workspace.locked { focus = returnFocus }
         returnFocus = nil
     }
-
-    private var statusBar: some View {
-        HStack(spacing: 14) {
-            if workspace.isWorking {
-                ProgressView().controlSize(.small).accessibilityHidden(true)
-                if let target = workspace.transfer?.plan.destination {
-                    Text("To \(target.folderName)")
-                        .lineLimit(1).truncationMode(.middle).help(target.label.displayPath)
-                        .accessibilityIdentifier("transfer.step")
-                } else {
-                    Text(workspace.activityTitle)
-                }
-                Text(workspace.started, style: .timer)
-                    .monospacedDigit()
-                    .accessibilityLabel("Elapsed time")
-                Spacer()
-            } else if let pane = [workspace.left, workspace.right].first(where: \.showsLoadingIndicator) {
-                Text("Opening \(pane.endpoint.folderName)…")
-                    .lineLimit(1).truncationMode(.middle)
-                    .accessibilityIdentifier("navigation.opening")
-                if pane.hasPreviousListing && pane.endpoint != pane.displayedEndpoint {
-                    Button("Cancel", action: pane.returnToListing)
-                        .keyboardShortcut(.cancelAction)
-                        .buttonStyle(ToolStyle(tint: Ink.link))
-                }
-                Spacer()
-            } else if let pane = [workspace.left, workspace.right].first(where: { $0.navigationNotice != nil && $0.isReady }),
-                      let notice = pane.navigationNotice {
-                Text(notice.message)
-                    .lineLimit(1).truncationMode(.middle)
-                    .help(notice.detail)
-                    .task(id: notice.id) {
-                        do { try await Task.sleep(for: .seconds(6)) } catch { return }
-                        pane.dismissNotice(notice.id)
-                    }
-                Button(notice.accessDenied ? "Choose Folder…" : "Retry") {
-                    guard pane.navigationNotice?.id == notice.id, pane.isReady else { return }
-                    if notice.accessDenied { pane.chooseFolder(startingAt: notice.folder.dir) }
-                    else { pane.open(notice.folder.dir) }
-                }
-                .disabled(workspace.locked)
-                .accessibilityIdentifier(notice.accessDenied ? "navigation.choose" : "navigation.retry")
-                .buttonStyle(ToolStyle(tint: Ink.link))
-                Spacer()
-            } else if let failure = workspace.left.loadError ?? workspace.right.loadError {
-                Text(failure.message).lineLimit(1).truncationMode(.middle)
-                Spacer()
-            } else {
-                let attention = workspace.statusNeedsAttention
-                Image(systemName: attention ? "exclamationmark.triangle" : "checkmark")
-                    .fontWeight(.semibold)
-                    .foregroundStyle(attention ? Ink.caution : Ink.positive).accessibilityHidden(true)
-                Text(workspace.status).lineLimit(1).accessibilityIdentifier("status")
-                if let result = workspace.transferResult {
-                    let duration = Duration.seconds(result.elapsed).formatted(.units(allowed: [.hours, .minutes, .seconds],
-                                                                                  width: .abbreviated, maximumUnitCount: 2))
-                    Text(result.elapsed < 1 ? "·  Under a second" : "·  \(duration)")
-                }
-                Spacer()
-            }
-            if !workspace.isWorking {
-                SyncOptions().disabled(workspace.locked)
-            }
-            Button { workspace.log.isVisible.toggle() } label: {
-                Label(workspace.log.isVisible ? "Hide Log" : "Show Log", systemImage: "sidebar.right")
-                    .padding(.horizontal, 8)
-            }
-            .accessibilityIdentifier("toggleLog")
-        }
-        .buttonStyle(ToolStyle())
-        .font(.system(size: workspace.browserSize.points(12, 12, 13)))
-        .foregroundStyle(Ink.secondary)
-        .padding(.horizontal, 25)
-        .frame(height: workspace.browserSize.statusHeight)
-        .background { ChromeBar() }
-        .overlay(alignment: .top) { Hairline() }
-    }
 }
 
 // MARK: - Toolbar
@@ -227,6 +145,7 @@ struct SyncOptions: View {
         @Bindable var workspace = workspace
         HStack(spacing: 15) {
             Toggle("Quick Mode", isOn: $workspace.quickMode)
+                .foregroundStyle(Ink.text)
                 .help("Trust matching sizes and precise modification times where supported. This can miss edits with restored timestamps. Turn off to compare contents.")
                 .accessibilityIdentifier("quickMode")
             Toggle("Delete Extras", isOn: $workspace.deleteExtras)

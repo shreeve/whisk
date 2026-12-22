@@ -5,10 +5,10 @@ extension WhiskRow {
     // match can still require a change to timestamps or permissions.
     var explanation: String {
         if action == "Metadata" {
-            return reason == "Directory" ? "Update folder details" : "Update details only"
+            return "Dates or permissions"
         }
         switch reason {
-        case "SourceOnly": return "New item"
+        case "SourceOnly": return ""
         case "DestinationOnly": return "Only at destination"
         case "Occupied": return "Name already in use"
         case "TypeMismatch": return "Different item types"
@@ -103,28 +103,36 @@ struct WhiskReviewSheet: View {
         if summary.deletions > 0 { return "Sync & Delete \(summary.deletions.formatted())" }
         return review.intent == .copy ? "Copy" : "Sync"
     }
-    private let quietNotice = "Avoid changing either folder until it finishes."
+    // A one-pass sync moves past anything that changes. The staged method stops.
+    private var quietNotice: String { review.onePass ? "" : " Avoid changing either folder until it finishes." }
     private var warning: String {
         if let failure { return failure }
         if summary.conflicts > 0 {
-            return summary.changes == 0 ? "Resolve the conflicts and preview again." :
-                "Skip conflicts to review the remaining changes. Conflicting folders and affected hard links stay untouched."
+            return summary.changes == 0 ? "These items can’t be synced. Fix the conflicts and preview again." :
+                "Items in conflict can’t be synced. Skip them to continue with the rest."
         }
         if detailsOnly {
-            return "Only details such as dates or permissions will change. File contents stay intact. \(quietNotice)"
+            return "Only details such as dates or permissions will change. File contents stay the same.\(quietNotice)"
         }
         if summary.requiresQuiet {
             if summary.deletions == 0 && summary.counts["Replace", default: 0] == 0 {
-                return "Whisk will update file or folder details in place. Existing file contents stay intact. \(quietNotice)"
+                return "Whisk will update file or folder details in place. Existing file contents stay the same.\(quietNotice)"
             }
             let changes = summary.deletions == 0 ? "Replaced files" : "Replacements and deletions"
             let recount = review.requestedDeletions.map { $0 != summary.deletions } == true && consent.deletions == 0
             return recount ? "The full count is \(summary.deletions.formatted()). Check the list, then confirm. \(changes) bypass the Trash." :
-                "\(changes) bypass the Trash. \(quietNotice)"
+                "\(changes) bypass the Trash.\(quietNotice)"
         }
         if summary.skippedConflicts > 0 && summary.changes == 0 { return "No changes remain after skipping conflicts." }
         if summary.changes == 0 { return "Everything matches." }
-        return "Only additions will be applied."
+        return ""
+    }
+
+    /// Fit a short list without a large empty area.
+    private var height: CGFloat { 400 + 33 * CGFloat(min(max(summary.different, 3), 9)) }
+    private var needsConfirmations: Bool {
+        !warning.isEmpty || summary.skippedConflicts > 0 || (!plan.checksum && !summary.quickAvailable) ||
+            (summary.conflicts == 0 && review.extras > 0 && review.intent != .copy)
     }
 
     var body: some View {
@@ -138,18 +146,18 @@ struct WhiskReviewSheet: View {
             } else {
                 Spacer(minLength: 0)
             }
-            confirmations
+            if needsConfirmations { confirmations }
             SheetFooter {
                 if updating && showSpinner { ProgressView().controlSize(.small).accessibilityHidden(true) }
-                Text(updating && showSpinner ? "Updating preview…" : summary.conflicts > 0 ? "No changes can be applied yet." : summary.changes == 0 ? "" :
-                        "\(changeCount) will apply\(filtered || summary.different > WhiskReview.pageSize ? " across all pages and filters" : "").")
+                Text(updating && showSpinner ? "Updating preview…" : summary.conflicts == 0 && summary.changes > 0 && (filtered || summary.different > WhiskReview.pageSize) ?
+                        "\(changeCount) will apply across all pages and filters." : "")
                     .foregroundStyle(Ink.secondary).accessibilityIdentifier("review.scopeNotice")
                 Spacer()
                 Button(summary.changes == 0 ? "Close" : "Cancel") { workspace.dismissSheet(id: review.id) }
                     .keyboardShortcut(.cancelAction).buttonStyle(ActionStyle(.secondary))
                     .accessibilityIdentifier("review.cancel")
                 if summary.changes > 0 && summary.conflicts > 0 {
-                    Button("Skip Conflicts & Review…") { workspace.skipConflicts(review) }
+                    Button("Skip Conflicts…") { workspace.skipConflicts(review) }
                         .buttonStyle(ActionStyle())
                         .disabled(updating || loading || failure != nil)
                         .accessibilityIdentifier("review.skipConflicts")
@@ -165,7 +173,7 @@ struct WhiskReviewSheet: View {
             }
         }
         .foregroundStyle(Ink.text).background(Ink.canvas)
-        .frame(minWidth: 740, idealWidth: 840, minHeight: summary.different == 0 ? 340 : 610, idealHeight: 680)
+        .frame(minWidth: 740, idealWidth: 840, minHeight: summary.different == 0 ? 340 : min(610, height), idealHeight: height)
         .onAppear {
             searching = true
             begin()
@@ -273,9 +281,12 @@ struct WhiskReviewSheet: View {
 
     private var filters: some View {
         HStack(spacing: 14) {
-            ViewThatFits(in: .horizontal) {
-                kinds.pickerStyle(.segmented).fixedSize(horizontal: true, vertical: false)
-                kinds.pickerStyle(.menu)
+            // One kind of change needs no choice.
+            if actions.count > 1 {
+                ViewThatFits(in: .horizontal) {
+                    kinds.pickerStyle(.segmented).fixedSize(horizontal: true, vertical: false)
+                    kinds.pickerStyle(.menu)
+                }
             }
             Spacer(minLength: 0)
             HStack(spacing: 8) {
@@ -342,14 +353,16 @@ struct WhiskReviewSheet: View {
 
     private var confirmations: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: danger ? "exclamationmark.triangle" : "info.circle").accessibilityHidden(true)
-                Text(warning)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("review.warning")
+            if !warning.isEmpty {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: danger ? "exclamationmark.triangle" : "info.circle").accessibilityHidden(true)
+                    Text(warning)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("review.warning")
+                }
+                .fontWeight(danger ? .semibold : .regular)
+                .foregroundStyle(danger ? Ink.danger : Ink.secondary)
             }
-            .fontWeight(danger ? .semibold : .regular)
-            .foregroundStyle(danger ? Ink.danger : Ink.secondary)
             if !plan.checksum && !summary.quickAvailable {
                 Text("Precise timestamps unavailable. Whisk compared file contents.").foregroundStyle(Ink.secondary)
             }

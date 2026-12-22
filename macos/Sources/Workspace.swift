@@ -85,6 +85,7 @@ final class Workspace {
         case .review(let review):
             review.job.cancel()
             if activity.isPreparing { cancel() }
+            else { status = "Ready" }
         case .interruption(let review): review.job.cancel()
         default: break
         }
@@ -98,10 +99,6 @@ final class Workspace {
     private(set) var transfer: WhiskReview?
     var activityTitle: String {
         activity == .transferring && transfer?.intent == .copy ? "Copying…" : activity.rawValue
-    }
-    var transferBytes: Int64? {
-        if transferProgress?.phase == .streaming { return nil }
-        return transferProgress?.bytes ?? transfer?.summary.bytes
     }
     private(set) var transferProgress: WhiskProgress?
     private(set) var transferRate: String?
@@ -269,7 +266,9 @@ final class Workspace {
             let scope: SyncScope = items.isEmpty ? .folder : .selection(items.map(\.name))
             let plan = try SyncPlan(from: source.endpoint, to: destination.endpoint,
                                     mode: mode(for: intent), scope: scope, direction: direction, checksum: checksum)
-            if scope == .folder || (intent == .copy && confirmNewCopies && !skippingConfirmation) {
+            // A preview changes nothing, so it can open at once, unless checked items disappeared.
+            let expands = scope == .folder && (intent == .syncNow || source.selectionNeedsReview)
+            if expands || (intent == .copy && confirmNewCopies && !skippingConfirmation) {
                 sheet = .prompt(SyncPrompt(plan: plan, intent: intent, items: items,
                                            leftRevision: left.revision, rightRevision: right.revision,
                                            preparationTime: .now - begin))
@@ -319,7 +318,7 @@ final class Workspace {
         }
         launch(preparation, since: start) {
             try Task.checkCancellation()
-            self.log.append((intent == .preview ? "Preview" : intent == .copy ? "Copy" : "Quick sync") + " • " + plan.title)
+            self.log.append((intent == .preview ? "Preview" : intent == .copy ? "Copy" : "Quick sync") + " \(plan.direction.arrow) \(plan.scope.label)")
             self.log.append("\(plan.source.label.displayPath) → \(plan.destination.label.displayPath)")
             try await self.compare(plan, intent: intent, verify: verify, leftID: leftID, rightID: rightID)
         }
@@ -541,7 +540,10 @@ final class Workspace {
         if summary.streaming {
             log.append("Whisk • Copying a new folder while scanning its contents")
         } else {
-            log.append("Whisk • \(summary.changes.formatted()) changes: \(summary.outcome.isEmpty ? "none" : summary.outcome) • \(summary.bytes.formattedFileSize) • \(summary.conflicts) conflicts")
+            let conflicts = summary.conflicts == 0 ? "" : " • \(summary.conflicts.formatted()) in conflict"
+            if summary.changes > 0 || summary.conflicts > 0 {
+                log.append("To do: \(summary.outcome.isEmpty ? "nothing" : summary.outcome) • \(summary.bytes.formattedFileSize)\(conflicts)")
+            }
         }
         if !display && summary.changes > 0 {
             try await execute(review, consent: WhiskConsent())
@@ -725,7 +727,7 @@ final class Workspace {
                                      leftRevision: leftID, rightRevision: rightID, summary: .empty, firstPage: [])
             transfer = review
             launch(.transferring, since: start) {
-                self.log.append("Copy • \(plan.title)")
+                self.log.append("Copy \(plan.direction.arrow) \(plan.scope.label)")
                 self.log.append("\(plan.source.label.displayPath) → \(plan.destination.label.displayPath)")
                 try await self.sync(review, id: "")
             }

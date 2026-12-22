@@ -27,6 +27,10 @@ struct TransferResult {
     var unpublished = false
     var reviewed: WhiskSummary?
 
+    var duration: String {
+        elapsed < 1 ? "Under a second" : Duration.seconds(elapsed)
+            .formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2))
+    }
     var verified: Bool { receipt?.complete == true }
     var bytes: Int64? { receipt?.publishedBytes }
     var skippedItems: [SkippedItem] { receipt?.skipped ?? [] }
@@ -57,11 +61,13 @@ struct TransferResult {
             return "\(prefix)  ·  \(count) items changed  ·  \(receipt.uncertain) need checking"
         }
         if intent == .copy {
-            return prefix + (receipt.published == 1 ? "  ·  1 item copied" : "  ·  \(count) items copied")
+            return (receipt.published == 1 ? "1 item" : "\(count) items") +
+                " copied to \(destination.folderName)  ·  \(receipt.publishedBytes.formattedFileSize)"
         }
+        let changed = receipt.published == 1 ? "1 item changed" : "\(count) items changed"
         // Items withdrawn during the job make the reviewed counts too high.
-        if let reviewed, reviewed.changes == receipt.published { return "\(prefix)  ·  \(reviewed.outcome)" }
-        return "\(prefix)  ·  " + (receipt.published == 1 ? "1 item changed" : "\(count) items changed")
+        let outcome = reviewed.flatMap { $0.changes == receipt.published ? $0.outcome : nil } ?? changed
+        return receipt.publishedBytes > 0 ? "\(prefix)  ·  \(outcome)" : outcome
     }
 }
 
@@ -99,129 +105,103 @@ struct TransferRate {
     }
 }
 
-extension Activity {
-    func preparationCount(_ entries: Int) -> String {
-        let items = entries == 1 ? "1 item" : "\(entries.formatted()) items"
-        return self == .preparingCopy ? "\(items) scanned" : "\(items) checked"
+/// The one bar at the bottom of the window. It keeps its height while idle,
+/// working, and finished, so the file lists never move.
+struct ActionBar: View {
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        HStack(spacing: 14) {
+            if workspace.isWorking {
+                WorkingStatus()
+            } else {
+                IdleStatus()
+                Spacer(minLength: 0)
+                SyncOptions().disabled(workspace.locked)
+            }
+            Button { workspace.log.isVisible.toggle() } label: {
+                Label("Log", systemImage: workspace.log.isVisible ? "chevron.down" : "chevron.up").padding(.horizontal, 8)
+            }
+            .buttonStyle(ToolStyle())
+            .help(workspace.log.isVisible ? "Hide the log" : "Show the log")
+            .accessibilityLabel(workspace.log.isVisible ? "Hide Log" : "Show Log")
+            .accessibilityIdentifier("toggleLog")
+        }
+        .font(.system(size: workspace.browserSize.points(12, 12, 13)))
+        .foregroundStyle(Ink.secondary)
+        .padding(.leading, 24).padding(.trailing, 16)
+        .frame(height: workspace.browserSize.actionHeight)
+        .background(ChromeBar())
+        .overlay(alignment: .top) { Hairline() }
     }
 }
 
-/// The action row keeps its height through planning, transfer, and verification.
-/// Only the copying phase has a byte count. Never invent progress for a scan.
-struct TransferBar: View {
+/// Two lines of text: what is happening, then the numbers.
+private struct StatusText<Accessory: View>: View {
+    @Environment(Workspace.self) private var workspace
+    let title: String
+    let detail: String
+    let identifier: String
+    @ViewBuilder var accessory: Accessory
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.system(size: workspace.browserSize.points(13, 14, 14), weight: .semibold))
+                    .foregroundStyle(Ink.text)
+                    .accessibilityIdentifier("\(identifier).title")
+                accessory.fixedSize()
+            }
+            if !detail.isEmpty {
+                Text(detail).monospacedDigit().help(detail).accessibilityIdentifier("\(identifier).detail")
+            }
+        }
+        .lineLimit(1).truncationMode(.middle)
+    }
+}
+
+private struct WorkingStatus: View {
     @Environment(Workspace.self) private var workspace
 
     private var activity: Activity { workspace.activity }
     private var streamingCopy: Bool { workspace.transfer?.summary.streaming == true }
 
-    private var folder: String { workspace.transfer?.plan.destination.folderName ?? "the destination" }
-
     private var title: String {
-        return switch activity {
-        case .preparingCopy: "Scanning source"
-        case .planning: "Preparing sync"
-        case .previewing: "Checking for changes"
+        switch activity {
+        case .preparingCopy, .planning, .previewing: return "Checking for changes"
         case .transferring:
-            if let transfer = workspace.transfer, transfer.onePass { "\(transfer.intent == .copy ? "Copying" : "Syncing") to \(folder)" }
-            else if workspace.transferProgress?.phase == .streaming { "Copying while scanning" }
-            else if streamingCopy && workspace.transferProgress?.phase == .staging { "Checking the copy" }
-            else if streamingCopy && workspace.transferProgress?.phase == .publishing { "Moving the copy into \(folder)" }
-            else if workspace.transferProgress?.phase == .preparing { "Step 1 of 4: Checking for new changes" }
-            else if workspace.transferProgress?.phase == .publishing {
-                "Step 3 of 4: Updating \(folder)"
-            } else if workspace.transferProgress?.phase == .verifying { "Step 4 of 4: Final check" }
-            else { "Step 2 of 4: Copying files" }
-        default: activity.rawValue
+            let folder = workspace.transfer?.plan.destination.folderName ?? "the destination"
+            return "\(workspace.transfer?.intent == .copy ? "Copying" : "Syncing") to \(folder)"
+        default: return activity.rawValue
         }
     }
 
     private var detail: String {
-        if let progress = workspace.transferProgress, progress.phase == .preparing, activity != .stopping, workspace.transfer?.onePass != true {
-            if activity == .transferring, let rows = workspace.transfer?.summary.rows {
-                return "\(progress.entries.formatted()) of \(rows.formatted()) items checked"
-            }
-            return activity.preparationCount(progress.entries)
+        guard activity != .stopping, let progress = workspace.transferProgress else {
+            return activity == .stopping ? "Finishing the current file" : ""
         }
-        if activity == .transferring, workspace.transferProgress?.phase == .verifying {
-            return "All changes are in place. Making sure they are correct."
+        let items = progress.entries == 1 ? "1 item" : "\(progress.entries.formatted()) items"
+        guard activity == .transferring else { return "\(items) checked" }
+        let data = progress.bytes == 0 ? "" :
+            "\(progress.processed.formattedFileSize) of \(progress.bytes.formattedFileSize)"
+        let done = "\(progress.published.formatted()) of \(items)"
+        let parts: [String] = switch progress.phase {
+        case .preparing: [workspace.transfer?.intent == .copy ? "\(items) found" : "\(items) checked"]
+        case .syncing: [done, data]
+        case .streaming: [progress.processed.formattedFileSize, items]
+        case .staging: [streamingCopy ? items : "", data]
+        case .publishing: [streamingCopy ? items : done, "Finishing"]
+        case .verifying: ["Finishing"]
         }
-        return switch activity {
-        case .transferring: ""
-        case .preparingCopy: "Checking selected items and destination names."
-        case .planning: "Checking the transfer plan."
-        case .previewing: workspace.checksum ? "Comparing file contents." : "Checking for differences."
-        case .stopping: "Waiting for the current operation to stop."
-        case .inspecting, .inspectingJob, .acknowledging, .deleting, .idle: ""
-        }
+        return (parts + [workspace.transferRate ?? ""]).filter { !$0.isEmpty }.joined(separator: "  ·  ")
     }
 
     var body: some View {
         GeometryReader { bounds in
-            HStack(spacing: 30) {
-                VStack(alignment: .leading, spacing: 7) {
-                    Text(title)
-                        .font(.system(size: 15, weight: .semibold))
-                        .accessibilityIdentifier("activity")
-                    HStack(spacing: 7) {
-                        if let progress = workspace.transferProgress, progress.phase == .streaming {
-                            Text("\(progress.processed.formattedFileSize)  ·  \(Activity.preparingCopy.preparationCount(progress.entries))")
-                                .monospacedDigit()
-                                .help("The copy appears in the destination when it is complete. The total is still being counted.")
-                                .accessibilityIdentifier("transfer.bytes")
-                        } else if let progress = workspace.transferProgress, progress.phase == .syncing {
-                            Text("\(progress.published.formatted()) of \(progress.entries.formatted()) items" + (progress.bytes == 0 ? "" :
-                                 "  ·  \(progress.processed.formattedFileSize) of \(progress.bytes.formattedFileSize)"))
-                                .monospacedDigit()
-                                .accessibilityIdentifier("transfer.bytes")
-                        } else if streamingCopy, let progress = workspace.transferProgress, progress.phase != .preparing {
-                            let count = progress.entries == 1 ? "1 item" : "\(progress.entries.formatted()) items"
-                            Text("\(progress.bytes.formattedFileSize)  ·  \(count)")
-                                .monospacedDigit()
-                                .help(progress.bytes.exactFileSize)
-                                .accessibilityIdentifier("transfer.bytes")
-                        } else if let progress = workspace.transferProgress, progress.phase == .publishing {
-                            Text("\(progress.published.formatted()) of \(progress.entries.formatted()) items")
-                                .monospacedDigit()
-                                .help("Moving copied files into place and updating dates and permissions.")
-                        } else if let progress = workspace.transferProgress, progress.phase == .staging, progress.bytes > 0 {
-                            Text("\(progress.processed.formattedFileSize) of \(progress.bytes.formattedFileSize)")
-                                .monospacedDigit()
-                                .help("\(progress.processed.exactFileSize) of \(progress.bytes.exactFileSize)")
-                                .accessibilityIdentifier("transfer.bytes")
-                        } else if workspace.transferProgress?.phase != .preparing, workspace.transferProgress?.phase != .verifying,
-                                  let bytes = workspace.transferBytes, bytes > 0 {
-                            Text("\(bytes.formattedFileSize) total")
-                                .monospacedDigit()
-                                .layoutPriority(1)
-                                .help(bytes.exactFileSize)
-                                .accessibilityIdentifier("transfer.bytes")
-                        }
-                        if activity == .transferring, let rate = workspace.transferRate {
-                            Text("·  \(rate)")
-                                .monospacedDigit()
-                                .help(workspace.transferProgress?.phase == .publishing
-                                      ? "Items placed or updated per second over the last two seconds."
-                                      : "File data processed per second over the last two seconds, including clones.")
-                                .accessibilityIdentifier("transfer.rate")
-                        }
-                        if !detail.isEmpty {
-                            Text(detail).help(detail).accessibilityIdentifier("transfer.detail")
-                        }
-                    }
-                    .foregroundStyle(Ink.secondary)
-                    .font(.system(size: 13))
-                }
-                .lineLimit(1).truncationMode(.middle)
-                .frame(width: bounds.size.width * 0.38, alignment: .leading)
-                if activity == .transferring {
-                    Label("Whisk", systemImage: "bolt.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Ink.link)
-                        .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(Ink.accent.opacity(0.10), in: Capsule())
-                        .fixedSize()
-                        .accessibilityIdentifier("transfer.engine")
-                }
+            HStack(spacing: 18) {
+                StatusText(title: title, detail: detail, identifier: "transfer") {}
+                    .frame(width: bounds.size.width * 0.44, alignment: .leading)
                 let fraction = activity == .transferring ? workspace.transferProgress?.displayFraction(
                     streamingCopy: streamingCopy, reviewed: workspace.transfer?.summary.rows ?? 0) : nil
                 ProgressView(value: fraction)
@@ -230,21 +210,88 @@ struct TransferBar: View {
                     .accessibilityLabel(title)
                     // A moving bar can keep its last frame when it gains a value. Start a new one.
                     .id(fraction == nil)
+                Text(workspace.started, style: .timer)
+                    .monospacedDigit()
+                    .frame(minWidth: 34, alignment: .trailing)
+                    .accessibilityLabel("Elapsed time")
                 if activity.canCancel {
-                    Button { workspace.cancel() } label: {
-                        Label("Cancel", systemImage: "xmark")
-                    }
-                    .buttonStyle(ActionStyle(.secondary))
-                    .keyboardShortcut(.cancelAction)
-                    .accessibilityIdentifier("cancelTransfer")
+                    Button("Cancel", action: workspace.cancel)
+                        .buttonStyle(ActionStyle(.secondary, height: 32))
+                        .keyboardShortcut(.cancelAction)
+                        .accessibilityIdentifier("cancelTransfer")
                 }
             }
-            .padding(.horizontal, 24)
-            .frame(height: workspace.browserSize.actionHeight)
+            .frame(height: bounds.size.height)
         }
-        .frame(height: workspace.browserSize.actionHeight)
-        .background(ChromeBar())
-        .overlay(alignment: .top) { Hairline() }
+    }
+}
+
+/// The last result, or whatever needs attention in the panes.
+private struct IdleStatus: View {
+    @Environment(Workspace.self) private var workspace
+
+    var body: some View {
+        let panes = [workspace.left, workspace.right]
+        if let pane = panes.first(where: \.showsLoadingIndicator) {
+            line("Opening \(pane.endpoint.folderName)…").accessibilityIdentifier("navigation.opening")
+            if pane.hasPreviousListing && pane.endpoint != pane.displayedEndpoint {
+                Button("Cancel", action: pane.returnToListing)
+                    .keyboardShortcut(.cancelAction)
+                    .buttonStyle(ToolStyle(tint: Ink.link))
+            }
+        } else if let pane = panes.first(where: { $0.navigationNotice != nil && $0.isReady }), let notice = pane.navigationNotice {
+            line(notice.message)
+                .help(notice.detail)
+                .task(id: notice.id) {
+                    do { try await Task.sleep(for: .seconds(6)) } catch { return }
+                    pane.dismissNotice(notice.id)
+                }
+            Button(notice.accessDenied ? "Choose Folder…" : "Retry") {
+                guard pane.navigationNotice?.id == notice.id, pane.isReady else { return }
+                if notice.accessDenied { pane.chooseFolder(startingAt: notice.folder.dir) }
+                else { pane.open(notice.folder.dir) }
+            }
+            .disabled(workspace.locked)
+            .accessibilityIdentifier(notice.accessDenied ? "navigation.choose" : "navigation.retry")
+            .buttonStyle(ToolStyle(tint: Ink.link))
+        } else if let failure = panes.compactMap(\.loadError).first {
+            line(failure.message)
+        } else if let result = workspace.transferResult {
+            finished(result)
+        } else {
+            if workspace.statusNeedsAttention { icon("exclamationmark.triangle.fill", Ink.caution) }
+            line(workspace.status).accessibilityIdentifier("status")
+        }
+    }
+
+    private func line(_ text: String) -> some View { Text(text).lineLimit(1).truncationMode(.middle) }
+
+    private func icon(_ symbol: String, _ color: Color) -> some View {
+        Image(systemName: symbol).font(.system(size: 20)).foregroundStyle(color).accessibilityHidden(true)
+    }
+
+    @ViewBuilder private func finished(_ result: TransferResult) -> some View {
+        if result.needsAttention { icon("exclamationmark.triangle.fill", Ink.caution) }
+        else { icon("checkmark.circle.fill", Ink.positive) }
+        StatusText(title: result.skippedItems.isEmpty ? result.title : result.title.replacing(" with skips", with: ""), detail: result.detail + "  ·  " + result.duration, identifier: "result") {
+            SkippedItemsButton(paths: result.skippedItems, total: result.skippedCount, job: result.skippedJob)
+        }
+        .help([result.destination.label.displayPath, result.bytes?.exactFileSize].compactMap { $0 }.joined(separator: " · "))
+        if result.destination.host == nil && result.verified {
+            Button { NSWorkspace.shared.open(URL(fileURLWithPath: result.destination.dir, isDirectory: true)) } label: {
+                Image(systemName: "folder").font(.system(size: 15))
+            }
+            .buttonStyle(ToolStyle(tint: Ink.link))
+            .disabled(workspace.locked)
+            .help("Show in Finder")
+            .accessibilityLabel("Show in Finder")
+            .accessibilityIdentifier("result.finder")
+        } else if !result.unpublished && !result.verified {
+            Button("Inspect Last Job", action: workspace.inspectLastJob)
+                .buttonStyle(ActionStyle(.secondary, height: 32))
+                .disabled(workspace.locked)
+                .accessibilityIdentifier("result.inspect")
+        }
     }
 }
 
@@ -259,7 +306,8 @@ struct SkippedItemsButton: View {
             Button(total == 1 ? "1 item skipped" : "\(total.formatted()) items skipped") {
                 showing = true
             }
-            .buttonStyle(.link)
+            .buttonStyle(.plain)
+            .foregroundStyle(Ink.link)
             .accessibilityIdentifier("result.skippedItems")
             .popover(isPresented: $showing) {
                 SkippedItemsList(paths: paths, total: total, job: job)
@@ -320,69 +368,6 @@ private struct SkippedItemsList: View {
                 if !Task.isCancelled { failure = error.localizedDescription }
             }
         }
-    }
-}
-
-struct TransferResultBar: View {
-    @Environment(Workspace.self) private var workspace
-    let result: TransferResult
-
-    var body: some View {
-        HStack(spacing: 14) {
-            if result.needsAttention {
-                SheetIcon(symbol: "exclamationmark.triangle", tone: .warning, size: 42)
-            } else if result.skippedCount > 0 {
-                SheetIcon(symbol: "info.circle", tone: .neutral, size: 42)
-            } else {
-                SheetIcon(symbol: "checkmark.circle", tone: .success, size: 42)
-            }
-            VStack(alignment: .leading, spacing: 5) {
-                HStack {
-                    Text(result.title)
-                        .font(.system(size: 15, weight: .semibold))
-                        .accessibilityIdentifier("result.title")
-                    SkippedItemsButton(paths: result.skippedItems, total: result.skippedCount, job: result.skippedJob)
-                }
-                Text(result.detail)
-                    .font(.system(size: 13))
-                    .foregroundStyle(Ink.secondary)
-                    .lineLimit(workspace.browserSize == .small ? 1 : 2).truncationMode(.middle)
-                    .help([result.destination.label.displayPath, result.bytes?.exactFileSize].compactMap { $0 }.joined(separator: " · "))
-                    .accessibilityIdentifier("result.detail")
-            }
-            Spacer(minLength: 8)
-            if result.destination.host == nil && result.verified {
-                Button { NSWorkspace.shared.open(URL(fileURLWithPath: result.destination.dir, isDirectory: true)) } label: {
-                    Label("Show in Finder", systemImage: "folder")
-                }
-                .buttonStyle(ActionStyle(.secondary))
-                .accessibilityIdentifier("result.finder")
-            } else if !result.unpublished {
-                Button("Inspect Last Job", action: workspace.inspectLastJob)
-                    .buttonStyle(ActionStyle(.secondary))
-                    .accessibilityIdentifier("result.inspect")
-            }
-            if result.needsAttention {
-                Button { workspace.preview() } label: {
-                    Label("Preview Again", systemImage: "arrow.clockwise")
-                }
-                .buttonStyle(ActionStyle())
-                .accessibilityIdentifier("result.preview")
-                .disabled(!workspace.canPreview)
-            }
-            Button(action: workspace.dismissTransferResult) {
-                Image(systemName: "xmark").fontWeight(.medium)
-            }
-            .buttonStyle(ToolStyle(height: 28))
-            .accessibilityIdentifier("result.close")
-            .accessibilityLabel("Return to sync controls")
-            .help("Return to sync controls")
-        }
-        .padding(.horizontal, 24)
-        .frame(height: workspace.browserSize.actionHeight)
-        .background(ChromeBar())
-        .overlay(alignment: .top) { Hairline() }
-        .disabled(workspace.locked)
     }
 }
 

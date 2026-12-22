@@ -11,8 +11,8 @@ final class ViewTests: XCTestCase {
             WhiskRow(path: "example", action: action, reason: reason, bytes: 0).explanation
         }
         XCTAssertEqual(label("Skip", "QuickMatch"), "Size and date match")
-        XCTAssertEqual(label("Metadata", "QuickMatch"), "Update details only")
-        XCTAssertEqual(label("Metadata", "Directory"), "Update folder details")
+        XCTAssertEqual(label("Metadata", "QuickMatch"), "Dates or permissions")
+        XCTAssertEqual(label("Metadata", "Directory"), "Dates or permissions")
         XCTAssertEqual(label("Conflict", "PrivilegedMode"), "Privileged permissions")
         XCTAssertEqual(label("Protect", "ConflictAlias"), "Linked to a conflict")
         XCTAssertEqual(label("Replace", "TailMismatch"), "Contents differ")
@@ -360,8 +360,17 @@ final class ViewTests: XCTestCase {
                     defer { window.orderOut(nil) }
                     try await Task.sleep(for: .milliseconds(100))
                     try await clickToolbar(window, size: ws.browserSize, quick: quick)
+                    guard quick else {
+                        XCTAssertNil(ws.folderPrompt)
+                        try await waitFor { !ws.isWorking }
+                        let review = try XCTUnwrap(ws.review, ws.error ?? "")
+                        XCTAssertEqual(review.plan.direction, direction)
+                        XCTAssertEqual(review.plan.mode, .update)
+                        ws.dismissSheet(id: review.id)
+                        return
+                    }
                     let prompt = try XCTUnwrap(ws.folderPrompt)
-                    XCTAssertEqual(prompt.intent, quick ? .syncNow : .preview)
+                    XCTAssertEqual(prompt.intent, .syncNow)
                     XCTAssertEqual(prompt.plan.direction, direction)
                     XCTAssertEqual(prompt.plan.mode, .update)
                     XCTAssertNil(ws.review)
@@ -450,10 +459,13 @@ final class ViewTests: XCTestCase {
                 window.ignoresMouseEvents = true
                 window.orderBack(nil)
                 defer { window.orderOut(nil) }
-                let picker = try XCTUnwrap(view.firstControl(NSSegmentedControl.self))
                 let table = try XCTUnwrap(view.firstControl(NSTableView.self))
-                picker.selectedSegment = try XCTUnwrap((0..<picker.segmentCount).first { picker.label(forSegment: $0) == "Details 1" })
-                XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
+                let segments = view.firstControl(NSSegmentedControl.self)
+                XCTAssertEqual(segments == nil, !replacing && !deleting, "One kind of change needs no choice")
+                if let picker = segments {
+                    picker.selectedSegment = try XCTUnwrap((0..<picker.segmentCount).first { picker.label(forSegment: $0) == "Details 1" })
+                    XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
+                }
                 try await waitFor { table.numberOfRows == 1 }
                 try await click(window, at: NSPoint(x: 774, y: 37))
                 try await waitFor { !ws.isWorking && ws.right.isReady }
@@ -487,7 +499,6 @@ final class ViewTests: XCTestCase {
         try await waitFor { ws.canPreview }
         ws.deleteExtras = true
         ws.preview()
-        ws.confirm(try XCTUnwrap(ws.folderPrompt))
         try await waitFor { !ws.isWorking }
         let review = try XCTUnwrap(ws.review, ws.error ?? "")
         XCTAssertEqual(review.summary.deletions, 1)

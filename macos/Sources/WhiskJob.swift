@@ -82,7 +82,6 @@ struct SyncPlan: Equatable, Sendable {
         self.checksum = checksum
     }
 
-    var title: String { "Sync \(direction.arrow) \(scope.label)" }
 
     func with(mode: SyncMode) throws -> SyncPlan {
         try SyncPlan(from: source, to: destination, mode: mode, scope: scope, direction: direction, checksum: checksum)
@@ -366,8 +365,15 @@ struct WhiskProgress: Decodable, Sendable, Equatable {
     // Its single rename has no intermediate published count.
     // The recheck before applying knows its total from the reviewed rows.
     func displayFraction(streamingCopy: Bool, reviewed: Int = 0) -> Double? {
-        if phase == .preparing, reviewed > 0 { return min(1, Double(entries) / Double(reviewed)) }
-        return streamingCopy ? nil : fraction
+        if streamingCopy { return nil }
+        // An SSH job has several phases. Give each a share of one bar so that it never runs backward.
+        return switch phase {
+        case .preparing: reviewed > 0 ? 0.05 * min(1, Double(entries) / Double(reviewed)) : nil
+        case .staging: 0.05 + 0.85 * (fraction ?? 1)
+        case .publishing: 0.9 + 0.1 * (fraction ?? 1)
+        case .verifying: 1
+        case .syncing, .streaming: fraction
+        }
     }
 }
 

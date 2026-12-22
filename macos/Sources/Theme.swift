@@ -19,7 +19,7 @@ enum BrowserSize: String, CaseIterable {
     var rowPitch: CGFloat { points(24, 29, 35) }
     var nameSize: CGFloat { points(12, 13, 14) }
     var detailSize: CGFloat { points(11, 12, 13) }
-    var actionHeight: CGFloat { points(60, 68, 78) }
+    var actionHeight: CGFloat { points(50, 54, 60) }
     var statusHeight: CGFloat { points(34, 40, 46) }
     var buttonHeight: CGFloat { points(34, 38, 42) }
 }
@@ -142,6 +142,7 @@ struct ToolStyle: ButtonStyle {
                 }
                 .contentShape(Capsule(style: .circular))
                 .overlay { FocusOutline(radius: style.height / 2 + 3) }
+                .opacity(enabled ? 1 : 0.45)
                 .onHover { hovering = $0 }
         }
     }

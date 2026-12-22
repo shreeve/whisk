@@ -3,12 +3,12 @@ import XCTest
 
 @MainActor
 final class ProgressTests: XCTestCase {
-    func testStreamingFolderChecksAndRenameDoNotJumpFromFullToEmpty() {
+    func testProgressNeverJumpsBackBetweenPhases() {
         for phase in [WhiskProgress.Phase.staging, .publishing] {
             let progress = WhiskProgress(phase: phase, entries: 1_001_101, published: 0,
                                          bytes: 6_000_000, processed: 6_000_000)
             XCTAssertNil(progress.displayFraction(streamingCopy: true))
-            XCTAssertEqual(progress.displayFraction(streamingCopy: false), phase == .staging ? 1 : 0)
+            XCTAssertEqual(progress.displayFraction(streamingCopy: false) ?? 0, 0.9, accuracy: 0.0001)
         }
     }
 
@@ -99,8 +99,8 @@ final class ProgressTests: XCTestCase {
         XCTAssertEqual(end.entries, 1)
         let recheck = WhiskProgress(phase: .preparing, entries: 3, published: 0, bytes: 10, processed: 0)
         XCTAssertNil(recheck.displayFraction(streamingCopy: false))
-        XCTAssertEqual(recheck.displayFraction(streamingCopy: false, reviewed: 4), 0.75)
-        XCTAssertEqual(recheck.displayFraction(streamingCopy: false, reviewed: 2), 1)
+        XCTAssertEqual(recheck.displayFraction(streamingCopy: false, reviewed: 4) ?? 0, 0.0375, accuracy: 0.0001)
+        XCTAssertEqual(recheck.displayFraction(streamingCopy: false, reviewed: 2), 0.05)
         XCTAssertEqual(WhiskProgress(phase: .staging, entries: 8, published: 0, bytes: 10, processed: 3).fraction, 0.3)
         XCTAssertEqual(WhiskProgress(phase: .publishing, entries: 8, published: 6, bytes: 10, processed: 10).fraction, 0.75)
     }

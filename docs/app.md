@@ -29,7 +29,7 @@ You can also drag items from Finder. Dropping them on the source pane opens thei
 1. Open folders with a double-click, the breadcrumbs, or the folder picker. Both panes start at your home folder. When they show the same local folder, **Choose Destination…** opens the folder picker. Double-click a file to inspect it with **Quick Look**.
 2. Click **←** or **→** beside the center button in the top toolbar. The arrows only set direction. Look for **To** beside the receiving machine. Hover over the center button for the full destination path.
 3. Click to check or uncheck an item. **Shift-click** selects a range. **⌘-click** toggles another item and **⇧⌘-click** adds a separate range. **All** selects visible entries. A checked folder includes its hidden contents.
-4. Click **Copy** for new items or **Sync** when any name already exists at the destination. The button changes automatically. With nothing checked, Whisk asks before using the entire folder, including hidden items. **Cancel** is the default.
+4. Click **Copy** for new items or **Sync** when any name already exists at the destination. The button changes automatically. With nothing checked, **Sync Folder…** previews the entire folder, including hidden items. **Option-click** syncs without the preview, so Whisk asks first.
 5. After a successful sync, Whisk clears the source checks. To keep them, enable **Settings → Sync → Keep source items selected after a successful sync**. A cancelled or partial sync leaves them in place.
 
 ### Copy and Sync
@@ -91,7 +91,7 @@ If the app or peer stops during a folder scan, inspection can show the folder as
 
 If a reply is lost, Whisk checks the receipt without repeating the transfer. Only a verified completion clears the outstanding job after a lost reply. The timer includes preparing the selection, comparing, transferring, and refreshing the destination. It pauses while you review or confirm.
 
-Whisk needs private recovery storage on the destination volume outside both trees. On the receiver’s home volume, local jobs and SSH downloads use `~/Library/Application Support/PairSync/Recovery`. SSH uploads use `~/.pairsync-recovery` on the receiving host. On a separate volume, the receiver uses `.pairsync-recovery-<uid>` at the volume root. Choose a destination folder inside that volume and make sure your account can create the private directory. **Show Log** gives the exact location. **Sync → Show Recovery Files** opens local storage, including existing dated archives.
+Whisk needs private recovery storage on the destination volume outside both trees. On the receiver’s home volume, local jobs and SSH downloads use `~/Library/Application Support/PairSync/Recovery`. SSH uploads use `~/.pairsync-recovery` on the receiving host. On a separate volume, the receiver uses `.pairsync-recovery-<uid>` at the volume root. Choose a destination folder inside that volume and make sure your account can create the private directory. **Log** gives the exact location. **Sync → Show Recovery Files** opens local storage, including existing dated archives.
 
 ### Review an interrupted transfer
 

@@ -40,7 +40,6 @@ final class WhiskJobTests: XCTestCase {
         try await waitFor { ws.canPreview }
         ws.deleteExtras = true
         ws.preview()
-        ws.confirm(try XCTUnwrap(ws.folderPrompt))
         try await waitFor { !ws.isWorking }
         let review = try XCTUnwrap(ws.review, ws.error ?? "")
         XCTAssertTrue(review.summary.requiresEmptyConfirmation)
@@ -254,7 +253,7 @@ final class WhiskJobTests: XCTestCase {
         XCTAssertEqual(result.receipt?.published, 2081)
         XCTAssertEqual(result.title, "Copy completed")
         XCTAssertEqual(ws.status, result.title)
-        XCTAssertTrue(result.detail.hasSuffix("\(2081.formatted()) items copied"), result.detail)
+        XCTAssertTrue(result.detail.hasPrefix("\(2081.formatted()) items copied"), result.detail)
         XCTAssertFalse(result.detail.contains("0 uncertain"))
         let elapsed = try XCTUnwrap(result.listingElapsed)
         XCTAssertGreaterThanOrEqual(elapsed, result.receiptElapsed)
@@ -399,7 +398,7 @@ final class WhiskJobTests: XCTestCase {
         XCTAssertTrue(result.verified)
         XCTAssertEqual(result.skippedCount, 1025)
         XCTAssertEqual(result.title, "Copy completed with skips")
-        XCTAssertTrue(result.detail.hasSuffix("2 items copied"), result.detail)
+        XCTAssertTrue(result.detail.hasPrefix("2 items copied"), result.detail)
         XCTAssertFalse(result.needsAttention)
         XCTAssertFalse(result.detail.contains("changed or disappeared"))
         XCTAssertEqual(result.skippedItems.count, 256)
@@ -736,7 +735,6 @@ final class WhiskJobTests: XCTestCase {
         try write(target + "/extra", "keep")
         for deleting in [false, true] {
             ws.preview()
-            ws.confirm(try XCTUnwrap(ws.folderPrompt))
             try await waitFor { !ws.isWorking }
             let review = try XCTUnwrap(ws.review, ws.error ?? "")
             XCTAssertTrue(review.summary.requiresQuiet)
@@ -764,7 +762,6 @@ final class WhiskJobTests: XCTestCase {
         try write(ws.left.path + "/file", "new")
         try write(target + "/extra", "remove")
         ws.preview()
-        ws.confirm(try XCTUnwrap(ws.folderPrompt))
         try await waitFor { !ws.isWorking }
         let kept = try XCTUnwrap(ws.review, ws.error ?? "")
         ws.reviewExtras(kept, deleting: true)
