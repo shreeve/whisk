@@ -4,9 +4,9 @@
 
 <h1 align="center">Whisk</h1>
 
-<p align="center">See two folders side by side, preview every change, and move your files fast.<br>On your Mac, over SSH, or through a Thunderbolt cable.</p>
+<p align="center">Copy and sync folders, fast.<br>On your Mac, over SSH, or through a Thunderbolt cable.</p>
 
-<p align="center"><a href="https://shreeve.github.io/whisk/">Website</a> · <a href="docs/app.md">App guide</a> · <a href="#copy-from-the-command-line">Command line</a> · <a href="CHANGELOG.md">What’s new</a></p>
+<p align="center"><a href="https://shreeve.github.io/whisk/">Website</a> · <a href="docs/app.md">App guide</a> · <a href="#the-command">Command</a> · <a href="docs/benchmarks.md">Benchmarks</a> · <a href="CHANGELOG.md">What’s new</a></p>
 
 <p align="center">
   <picture>
@@ -15,140 +15,112 @@
   </picture>
 </p>
 
-Whisk is a Mac app and a command. Both use the same Rust engine.
+Whisk is a Mac app and a command with one engine behind them.
 
-- **Copy** adds new items and never replaces anything.
-- **Sync** previews additions, replacements, and details before it changes a file. Extra files stay unless you choose to delete them.
-- **SSH** uses your own keys and host names. Between two Macs joined by a Thunderbolt cable, Whisk finds the direct route and encrypts it.
+- **Copy** adds new items at once and never replaces anything.
+- **Sync** makes one folder match another. It shows every change first and keeps extra items unless you ask to delete them.
+- **Between computers** it uses your own SSH login. Two Macs joined by a Thunderbolt cable use the cable, encrypted, without any setup.
 
-## Install on macOS
+## Install
 
-On Apple silicon with macOS 27 or later, install the signed, notarized app and the `whisk` command together.
+The app and the command come together, for Apple silicon with macOS 27 or later.
 
 ```sh
 brew install --cask shreeve/tap/whisk-app
-whisk --version
 ```
 
-Choose **Whisk → Check for Updates…** to update both. On macOS 13 to 26, use [Whisk 0.3.0](https://github.com/shreeve/whisk/releases/tag/v0.3.0). If you also have a standalone copy, `command -v whisk` shows which one your shell runs. The [app guide](docs/app.md) covers browsing, previews, SSH, shortcuts, interrupted transfers, and [moving from PairSync](docs/app.md#moving-from-pairsync).
+**Whisk → Check for Updates…** updates both. On macOS 13 to 26, use [Whisk 0.3.0](https://github.com/shreeve/whisk/releases/tag/v0.3.0). The [app guide](docs/app.md) covers the app, including [moving from PairSync](docs/app.md#moving-from-pairsync).
 
-## Copy from the command line
+## The command
 
 ```sh
-whisk photos backup/
+whisk photos backup/                  # Copy photos into the folder backup
+whisk photos notes.txt studio:stuff/  # Copy two items to another computer
+whisk studio:photos .                 # Fetch a folder
+
+whisk sync photos backup/photos       # Make backup/photos match photos
+whisk sync -n photos studio:photos    # Only show what would change
+whisk sync --delete photos studio:photos
 ```
 
-With one source, a trailing slash on the **destination** appends the source name. Leave it off to choose the exact name of the copy.
+One side can be on another computer, written `[USER@]HOST:PATH` as with `scp`. Any name that works with `ssh` works here, and a relative path starts in your home folder there. Write `./a:b` for a local name that contains a colon.
+
+### Copy
+
+If the destination is a folder, the items go into it. Otherwise a single item gets that name. A slash at the end makes a new folder and copies into it. A slash after a source changes nothing.
 
 | Command | Result |
 | --- | --- |
-| `whisk photos backup/` | Creates `backup/photos` inside the existing `backup` directory. |
-| `whisk photos vacation` | Creates `vacation` containing the files from `photos`. |
-| `whisk report.pdf archive/annual.pdf` | Copies and renames one file inside `archive`. |
+| `whisk photos backup` | `backup/photos` if `backup` is a folder, otherwise a copy named `backup` |
+| `whisk photos backup/` | `backup/photos`, making `backup` if necessary |
+| `whisk a.txt b.txt backup` | `backup/a.txt` and `backup/b.txt` |
 
-The parent directory must exist. Whisk refuses to merge or overwrite an existing target. A slash on the source requires a directory and leaves the layout unchanged.
+A name that is already taken stays as it is, and Whisk lists it.
 
-## Copy several items at once
+### Sync
 
-Put the destination last. Whisk sends all the sources in one ordered stream, even if they come from different folders.
+`whisk sync SOURCE DEST` compares two folders and makes `DEST` match. A trailing slash makes no difference. Files of the same size and date count as unchanged, as with `rsync`. Add `--checksum` to compare contents too.
 
-```sh
-whisk photos notes.txt projects/code backup/
-whisk photos notes.txt projects/code studio:backup/
-whisk studio:photos studio:notes.txt studio:projects/code restored
-```
+| Option | |
+| --- | --- |
+| `-n`, `--preview` | Show what would change, and change nothing |
+| `--delete` | Delete items that are not in the source, after asking |
+| `-y`, `--yes` | Delete without asking, for scripts |
+| `--only NAME` | Sync only this item at the top of the source |
+| `-c`, `--checksum` | Compare contents, even if size and date match |
+| `--skip-conflicts` | Leave out items that cannot be replaced safely, such as a file where the source has a folder |
 
-With multiple sources, the destination is a directory. Each item keeps its last name, so the first command creates `backup/photos`, `backup/notes.txt`, and `backup/code`. A final slash requires an existing directory. Without the slash, Whisk can also create the directory. On a pull, repeat the same SSH host for each source.
+Whisk never empties a folder because the source is empty, unless a person agrees at the prompt.
 
-Whisk rejects duplicate names and existing children before copying. It stages the whole batch before publication. A new directory appears in one rename. In an existing directory, each item appears in a separate no-replace rename. If publication is interrupted, some items may already be present.
+### For both
 
-## Build from source
+| Option | |
+| --- | --- |
+| `--exclude NAME` | Leave out this name at every level, such as `node_modules` |
+| `--verify` | Read every new file back and compare it |
+| `--ssh` | Use SSH, even if there is a Thunderbolt cable |
+| `-q`, `-v` | Show only problems, or list everything that was left out |
+| `--json` | Print one JSON object per line |
 
-To build the Mac app, follow the [app guide](docs/app.md#build-from-source). Build the command with current stable Rust, Cargo, a C compiler, and CMake on macOS or Linux. It is one executable. Local copies require no external tools. Remote copies use the system SSH client.
+The app shows the matching command in its preview and its log, and **Sync → Copy Command** copies it.
 
-```sh
-cargo build --release --locked --bin whisk
-./target/release/whisk --help
-```
+### In scripts
 
-Run a disposable example from the checkout.
+Whisk exits with 0 if all went well, 1 if it failed, 2 if it finished but had to leave something out, and 130 if you stopped it.
 
-```sh
-demo=$(mktemp -d)
-mkdir "$demo/photos" "$demo/backup"
-echo 'hello' > "$demo/photos/note"
-./target/release/whisk "$demo/photos" "$demo/backup/"
-diff -r "$demo/photos" "$demo/backup/photos"
-```
+With `--json`, each line has an `event`:
 
-Use `-q` for warnings and errors only or `-v` for paths and local queue or remote transport details. Progress goes to the terminal on stderr. The final summary counts regular file data once per hard-link group. Use `--` before names starting with a dash and `./` before local names like `./a:b`.
+| Event | Fields |
+| --- | --- |
+| `progress` | `phase`, `items`, `bytes`, `items_done`, `bytes_done` |
+| `change` | `action`, `path`, `bytes`, from a sync preview |
+| `skipped` | `path`, `reason` |
+| `done` | `items`, `bytes`, `elapsed_ms`, `transport` |
+| `error` | `message` |
 
-### Read progress from another program
+## What to expect
 
-Run `whisk --json SOURCE... DESTINATION` for one JSON object per line on stdout. Keep stderr open for SSH diagnostics and warnings. See [transfer events](docs/design.md#transfer-events) for the fields and completion rules.
+- **Everything comes along:** contents, hidden files, empty folders, symbolic links as written, hard links, dates, permissions, and on a Mac also tags, access rules, and other extended attributes. A disk that cannot hold a detail, such as permissions on exFAT, does without it.
+- **Files can change while Whisk runs.** It copies each one as it is at that moment, moves past anything that vanished, and lists what it could not copy. Sync again to pick up the rest.
+- **A name always holds a complete file,** old or new. After a stop, sync again. There is nothing to clean up or repair.
+- **Pipes, sockets, and devices** are never copied. Files whose contents are only in iCloud are listed, not downloaded.
+- **There is no undo.** Replaced and deleted files do not go to the Trash.
 
-## What gets copied
+### Other computers
 
-Whisk includes hidden files and empty directories. It preserves regular file contents, hard links within the tree, symbolic links, ordinary permission bits, and modification times to the precision of the destination filesystem. A symbolic link selected directly is copied as a link. The source should stay still during the copy.
+Whisk logs in with your system’s `ssh`, so keys, aliases, and `~/.ssh/config` work as usual. It puts a small helper in `~/.local/lib/whisk` there. That happens by itself between computers of the same kind. For another kind, install the same version of Whisk there as `~/.local/bin/whisk`.
 
-Whisk preserves symbolic links as written, including absolute links and links to missing targets. It creates links last and never follows their targets during the copy. Opening a link later can take you outside the destination. Whisk skips named pipes (FIFOs), Unix sockets, character devices, and block devices. The completion report lists their types and paths. With `--json`, each skipped entry produces a `skipped` event before `complete` and contributes no copied entries or bytes.
+Between two Macs with a Thunderbolt cable, just use the usual name, such as `studio.local`. Whisk finds the cable, checks that it leads to the same Mac, and sends the files over an encrypted connection. If macOS does not let Whisk open that connection, it uses SSH, over the cable if possible. To allow it, turn on the app you use, such as Terminal, in **System Settings → Privacy & Security → Local Network**.
 
-To copy selected siblings in a single stream, pass exact top-level names on standard input with `--files-from0`. Each name must end in a NUL byte. This option takes a single source directory. An empty list, a duplicate, a slash, or a missing name stops the copy. Only selected directories are traversed. The same syntax works for a pull.
+## Build
 
-```sh
-printf '%s\0' Code Photos | whisk --files-from0 Data studio:NewData
-printf '%s\0' Code Photos | whisk --files-from0 studio:NewData Restored
-```
-
-Use `--exclude NAME` to skip every matching file or directory inside the source. Names match exactly at any depth. Repeat the flag for multiple names.
-
-```sh
-whisk --exclude .rip --exclude node_modules project studio:project
-```
-
-Whisk stages the result beside the target. Publication requires both endpoints to succeed and the filesystem to support an atomic rename without replacement. The [verification guide](docs/verification.md) covers metadata limits, independent comparisons, and interrupted transfers.
-
-## Copy over SSH
-
-Use the same host name or alias that works with `ssh`. Relative remote paths start in the account's home directory.
+Building needs current stable Rust, a C compiler, and CMake, on macOS or Linux. The app also needs the macOS 27 SDK.
 
 ```sh
-whisk photos studio:backup/
-whisk studio:photos backup/
-whisk report.pdf user@studio:/data/annual.pdf
+cargo build --release --locked     # target/release/whisk
+macos/Scripts/build-app.sh         # dist/Whisk.app
+scripts/check.sh                   # Every check
+scripts/bench.zsh                  # Whisk against rsync
 ```
 
-OpenSSH handles authentication, prompts and host-key verification. Put custom settings in `~/.ssh/config`. Whisk uses batch mode when stdin is not a terminal.
-
-Whisk installs or reuses `~/.local/bin/whisk` on the remote host. The command requires a protocol 8 helper. Whisk can replace an incompatible standalone Whisk executable. It refuses to replace symlinks, so update a managed helper separately or use a matching client. The account must allow commands and execution of the helper. Matching systems reuse the local binary. For a different OS or CPU, provide a compatible build beside the local executable (for example, `whisk-linux-x86_64`) or install it on the host. See [SSH setup](docs/design.md#ssh-authentication-and-setup).
-
-### Direct transfers over Thunderbolt
-
-Use the other Mac’s normal SSH name, such as `whisk -v photos studio.local:photos`. Whisk looks for an active Thunderbolt Bridge on both Macs, verifies the routes and binds the encrypted data connection to the cable. SSH keeps the original login. You can also specify a bridge IPv4 address. Whisk automatically tries direct TLS 1.3 for directories and files of at least 8.388608 MB on IPv4 link-local connections. SSH handles setup and confirms the result. Use `-v` to see which transport ran.
-
-```sh
-whisk -v photos 169.254.10.20:backup/
-```
-
-With `WHISK_TRANSPORT=auto` (the default), Whisk can fall back to SSH before sending data. Set `WHISK_TRANSPORT=ssh` for SSH only, or `WHISK_TRANSPORT=direct` to require direct TLS on a link-local, private or loopback IPv4 address. The remote host must allow an incoming TCP connection on a temporary port. See [benchmarks](docs/benchmarks.md#automatic-thunderbolt-selection-by-hostname) and [how it works](docs/design.md#direct-tls-data-path).
-
-If the app and command take different routes, check the transfer details. For a local network error, check **System Settings → Privacy & Security → Local Network** for the app that started the copy. macOS can apply different [local network permissions](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy) to an app and to a Terminal command.
-
-Remote-to-remote copies and ignore files are planned.
-
-## Development
-
-The [Whisk 0.4 Rust library](docs/engine.md) compares and executes reviewed Copy, Update, and Mirror jobs on local storage, SSH, and verified Thunderbolt. The Mac app links the library and supplies a [matching private helper](docs/engine.md#peer-and-packaging-boundary). For one selected new writable folder, [streaming Copy](docs/engine.md#streaming-copy) stages files as the source scans and publishes the checked folder in one step. The command supports addition-only copy.
-
-Start with [HANDOFF.md](HANDOFF.md) for the source map, integration contracts, and test matrix. See the [macOS release guide](docs/releasing.md) for packaging, signing and updating the Homebrew cask.
-
-Eight readers build one ordered tar/PAX stream. A bounded queue feeds a Rust receiver with up to four concurrent writers. Single files stream directly through the decoder. The [sender](src/sender.rs) and [ring](src/ring.rs) also power two Cargo examples, [`ptar`](examples/ptar.rs) and [`ring`](examples/ring.rs). See the [benchmarks](docs/benchmarks.md) for measurements and reproduction steps.
-
-```sh
-cargo test --locked
-./scripts/check.zsh
-python3 -B scripts/check-json.py
-python3 -B scripts/check-ssh.py
-```
-
-The zsh script builds the release CLI and examples, then checks archive compatibility with zstd and system tar. Both Python checks use that CLI and require OpenSSH client and server tools for a disposable loopback server.
+[How the engine works](docs/engine.md) · [How to release](docs/releasing.md) · [Ideas](docs/ideas.md)

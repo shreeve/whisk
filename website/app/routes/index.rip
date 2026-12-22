@@ -27,7 +27,7 @@ Browser = component
           button aria-pressed: (if copy then 'true' else 'false'), @click: (-> copy = true), 'Copy new items'
         div class: 'stack', aria-live: 'polite'
           p aria-hidden: (if copy then 'true' else 'false'), 'Some names already exist in Archive. Sync shows what will change.'
-          p aria-hidden: (if copy then 'false' else 'true'), 'All three items are new to Archive. Copy asks you to confirm the selection.'
+          p aria-hidden: (if copy then 'false' else 'true'), 'All three items are new to Archive. Copy starts at once and replaces nothing.'
 
 Review = component
   remove := false
@@ -89,22 +89,22 @@ Speed = component
             Icon name: 'out', class: 'size-4'
 
 COMMANDS =! [
-  { label: 'Local', command: 'whisk photos backup/', result: 'Creates backup/photos on this Mac.' }
-  { label: 'Send', command: 'whisk photos studio:backup/', result: 'Creates backup/photos on studio.' }
-  { label: 'Receive', command: 'whisk studio:photos backup/', result: 'Creates backup/photos on this Mac.' }
-  { label: 'Several', command: 'whisk photos notes.txt studio:backup/', result: 'Sends both in one stream, through one SSH login.' }
+  { label: 'Copy', command: 'whisk photos notes.txt studio:backup/', result: 'Adds both to the folder backup on studio. Replaces nothing.' }
+  { label: 'Fetch', command: 'whisk studio:photos .', result: 'Copies photos from studio to this folder.' }
+  { label: 'Preview', command: 'whisk sync -n photos studio:photos', result: 'Shows what a sync would change, and changes nothing.' }
+  { label: 'Sync', command: 'whisk sync photos studio:photos', result: 'Adds new files and replaces changed ones. Extra files stay.' }
 ]
 
 Terminal = component
-  mode := 1
+  mode := 0
   example ~= COMMANDS[mode]
   render
     section id: 'terminal', class: 'wrap split'
       div
         p class: 'label', 'Command line'
-        h2 'Same speed. One line.'
-        p class: 'body', 'The app comes with the whisk command. Name what to copy and put the destination last. It adds new items and refuses to merge or overwrite anything already there.'
-        a class: 'link', href: "#{REPO}#readme"
+        h2 'Or type it.'
+        p class: 'body', 'The app comes with the whisk command. Both share one engine, so they do the same things at the same speed. The app even shows you the command for what you are about to do.'
+        a class: 'link', href: "#{REPO}#the-command"
           'Command line guide'
           Icon name: 'arrow', class: 'size-4'
       div class: 'bench'
@@ -137,24 +137,24 @@ Install = component
         details
           summary 'I use PairSync. What changes?'
           p
-            'PairSync is part of Whisk. On first launch, Whisk brings over your settings and any unresolved jobs. macOS asks again for access to your folders and local network. '
+            'PairSync is now Whisk. It takes over your settings when it first starts. Unfinished jobs from older versions are listed, and their files stay where they are. macOS asks again for access to your folders and local network. '
             a href: "#{GUIDE}#moving-from-pairsync", 'Moving from PairSync'
         details
           summary 'Can I undo a sync?'
           p 'No. The preview shows every change before anything happens. Replaced and deleted files bypass the Trash, so keep a separate backup.'
         details
           summary 'What if a file changes during a sync?'
-          p 'Whisk checks each existing item again before replacing it and stops if it changed. For a copy that captures one moment in time, close the apps that write to the folder first.'
+          p 'Whisk copies each file as it is at that moment and keeps going. It lists anything that it could not copy. Sync again to pick up later changes.'
         details
-          summary 'Does Whisk reread every copied file?'
-          p 'Whisk always checks the transfer result and file details. To read the copied files back and compare their contents, turn on Verify contents after transfer in Settings → Sync.'
+          summary 'What if I stop it halfway?'
+          p 'Finished files stay, and every file is complete, old or new. Sync again to finish. There is nothing to repair.'
         details
           summary 'Can I sync with an external drive?'
           p 'Yes. Open the drive in either pane and choose a folder on the other side. Whisk runs when you start a transfer. It won’t watch your folders in the background.'
         details
           summary 'How do I connect over SSH?'
           p
-            'First make sure you can sign in without a password prompt. Click SSH in either pane and enter the same host name or alias. Whisk sets up its own helper on another Apple silicon Mac. One side must be local. '
+            'First make sure you can sign in without a password prompt. Click SSH in either pane and enter the same host name or alias. Whisk sets up its own small helper there. One side must be this Mac. '
             a href: "#{GUIDE}#use-ssh", 'SSH guide'
         details
           summary 'How do I check for updates?'

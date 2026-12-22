@@ -10,8 +10,8 @@ Run `./scripts/release-macos.sh --preview 3` with a Developer ID Application ide
 
 Use an Apple silicon Mac with Xcode, Rust, CMake and GitHub CLI. The login keychain must contain a Developer ID Application signing identity, a notarytool profile and the Sparkle EdDSA signing key matching the public key in `macos/Resources/Info.plist`. Set `SIGN` if multiple Developer ID identities are available. The profile defaults to `notary-tool` and can be selected with `NOTARY_PROFILE`. Keep private keys and credentials in the keychain.
 
-1. Choose a higher semantic version in `Cargo.toml`, update the lockfile, and add `macos/notes/<version>.md`. Check the changelog, README, handoff, and site against the release. The packaging script derives both bundle versions from Cargo.
-2. Run the [full verification sequence](../HANDOFF.md#run-the-checks), including the [app tests](../macos/HANDOFF.md). Confirm the version and protocol probes. Commit the tested release on main and confirm the target commit.
+1. Choose a higher semantic version in `Cargo.toml`, update the lockfile, and add `macos/notes/<version>.md`. Check the changelog, README, app guide, and site against the release. The packaging script derives both bundle versions from Cargo.
+2. Run `scripts/check.sh OTHER-MAC` with the SSH name of a second Mac, and `scripts/bench.zsh`. Commit the tested release on main and confirm the target commit.
 3. Run `./scripts/release-macos.sh`. It builds the app, command, and helper, signs nested components, submits the bundle to Apple, staples the ticket, checks Gatekeeper and verifies the Sparkle signature on the versioned archive. Use the printed release directory for the next step.
 
 ## Publish

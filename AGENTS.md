@@ -1,36 +1,34 @@
-# Whisk
+# Working on Whisk
 
-Read [HANDOFF.md](HANDOFF.md) for the current release, development status, and test commands. Check `git status -sb` before editing. Preserve work already in progress. Keep one shared `main` branch. Obtain owner approval before publication, tagging, or release.
+Whisk is one Rust engine with two thin front ends: the `whisk` command and the Mac app. Read [how the engine works](docs/engine.md) first. It has the source map and the rules that every change must keep.
 
-## Transfer invariants
+Check `git status -sb` before editing, and keep work already in progress. Ask the owner before you push, tag, release, or replace an installed app. A push to `main` also deploys the website.
 
-- Build one Rust CLI, `whisk`. Keep the `ptar` and `ring` Cargo examples buildable against the same library. Preserve stream order across worker counts and batch sizes.
-- Ship one Mac app from `macos/` against the same library. Keep `whisk` (public command), `whisk-engine` (private helper), and `WhiskApp` as separate executables. `Whisk` and `whisk` are one name on a standard Mac disk.
-- Follow [the copy design](docs/design.md) for destination slashes, exact selection, SSH paths, staging, and no-replace publication. Never follow a symlink found during the walk or open a special file for its payload.
-- Keep SSH authentication and helper setup separate from the encrypted data route. Fail closed on a lost pinned connection. Never retry a partially transmitted stream automatically.
-- Treat the bootstrap protocol, CLI options, and JSON events as shared interfaces. Check both endpoints and the Mac app when changing them. Document incompatible changes in [CHANGELOG.md](CHANGELOG.md).
+## Where code goes
 
-## Verification
+- **Transfer rules belong in `src/sync/`,** once. The front ends build a request, show the review, and apply it. If the command and the app need the same thing, it goes into `src/transfer.rs`.
+- **The app has no engine of its own.** [`include/whisk.h`](include/whisk.h) is its whole contract. Change the header, `src/ffi.rs`, and `macos/Sources/WhiskJob.swift` together.
+- **Whatever the app can do, the command can do** with an option of the same name. `SyncPlan.command` turns one into the other, and a test runs the result.
+- **Change the number in `PROTOCOL`** in `src/ssh/connection.rs` whenever the two ends would no longer understand each other.
+- Prefer removing code to adding a mode. Speed is a feature: run `scripts/bench.zsh` after changing a comparison, a copy, or the connection.
 
-- Use disposable fixtures. Never test on a real backup or active source tree. Keep host identifiers, credentials, private paths, archives, and local notes out of commits.
-- Run the [checks for the affected components](HANDOFF.md#run-the-checks). Check both push and pull after transport changes. Verify restored bytes, links, and metadata independently of the transfer report.
-- Keep anonymized measurements in [docs/benchmarks.md](docs/benchmarks.md). Time through receiver acknowledgment, measure verification separately, and distinguish file rates from wire rates. Label prototypes and historical builds.
-- Keep the CLI guide, design, verification steps, and handoff consistent. Preserve historical release notes. Follow [website/README.md](website/README.md) for changes to the public site.
+## Checks
 
-## Mac app checks
+```sh
+scripts/check.sh              # Format, lints, engine, command, app, a second disk
+scripts/check.sh studio.local # The same, and a real copy to another Mac
+```
 
-Read the [maintainer guide](macos/HANDOFF.md). Use a logged-in Apple silicon Mac with the macOS 27 SDK, Swift 6, Rust, and CMake. Run `macos/Scripts/test-remote.sh -c release -Xswiftc -warnings-as-errors` for transfer changes. On shared build Macs, serialize heavy work through Ripsaw, e.g. `~/.local/bin/ripsaw run -j whisk:check --max-job 1 -t 20m -- <command>`. Physical peer and foreground checks need a trusted test Mac or a quiet desktop.
+Use disposable folders only, never a real backup. The app’s SSH tests start their own server on this Mac. On a shared build Mac, run heavy work through Ripsaw, such as `~/.local/bin/ripsaw run -j whisk:check --max-job 1 -t 20m -- <command>`.
 
-## Mac app transfer rules
+Engine rules are tested in Rust, in `tests/engine` and next to the code. Swift tests cover the app, the bridge, and connections. Look at rendered screens before calling a change to the app done: `website/capture.py` draws the real views without opening a window.
 
-- Keep direction separate from the action. An empty selection always requires whole-folder confirmation. Copy authorizes additions only. Keep extras by default and require review for deletions and type replacements.
-- Skip and report source FIFOs, Unix sockets, character devices, and block devices. Protect the corresponding destination paths and their children.
-- Keep the approved scope, identity checks, private staging, recovery lock, staging and metadata checks, and receiver receipt intact. Preserve existing recovery archives and private slots, including those created by PairSync. Require fresh inspection and explicit confirmation to acknowledge an interruption. Never authorize a deletion from a cached comparison. Stop on ambiguity. Never retry a write on another route after publication starts.
+Keep host names, private paths, and credentials out of commits.
 
-## macOS keyboard focus
+## Words
 
-Use `:focus-visible` behavior throughout the app. Hide focus rings after mouse clicks, show a subtle outline for keyboard navigation, and preserve keyboard focus and accessibility.
+Write for someone who has never seen the code. Say copy, sync, skip, and delete, not stage, publish, or receipt. Show sizes in MB and GB. Update the [README](README.md), the [app guide](docs/app.md), the [changelog](CHANGELOG.md), and `whisk --help` with the behavior.
 
-- Keep indicators off until the user enables **Settings → General → Show keyboard focus**. Remember the choice across launches and apply it to windows, sheets, dialogs, and file lists.
-- Preserve tab order, keyboard shortcuts, focus restoration, text carets, selection, and VoiceOver. Leave macOS keyboard and accessibility settings alone.
-- Test both preference states with Tab, Shift-Tab, mouse clicks, and sheet dismissal.
+## Keyboard focus in the app
+
+Focus rings stay off until the person turns on **Settings → General → Show keyboard focus**. Then show them for keyboard use and hide them after a click. Keep the tab order, shortcuts, focus after closing a sheet, and VoiceOver working with either setting.
