@@ -79,7 +79,7 @@ pub(super) fn build_from(
 ) -> io::Result<Review> {
     cancel.check()?;
     let destination = Root::open(&request.destination)?;
-    source.check_pair(&destination)?;
+    source.check_pair(&destination, request)?;
     super::raise_file_limit();
     let mut planner = Planner::new(request, cancel, &source, &destination)?;
     planner.pending.push(Directory {

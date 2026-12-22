@@ -221,6 +221,7 @@ pub(super) fn put_request(
         }
         wire::path(&mut data, OsStr::new(""))?;
     }
+    wire::path(&mut data, req.rename.as_deref().unwrap_or_default())?;
     send(w, b"SYNC", &data)
 }
 
@@ -262,6 +263,7 @@ pub(super) fn request(r: &mut impl Read) -> io::Result<(Direction, Request)> {
         Scope::Selected(selected)
     };
     let excluded = names()?;
+    let rename = Some(path(r)?.into_os_string()).filter(|n| !n.is_empty());
     Ok((
         direction,
         Request {
@@ -269,11 +271,42 @@ pub(super) fn request(r: &mut impl Read) -> io::Result<(Direction, Request)> {
             destination,
             scope,
             excluded,
+            rename,
             mode,
             quick_mode,
             verify_content,
         },
     ))
+}
+
+pub(super) fn put_paths(data: &mut Vec<u8>, paths: &[PathBuf]) -> io::Result<()> {
+    data.extend_from_slice(&(paths.len() as u32).to_be_bytes());
+    paths.iter().try_for_each(|path| put_path(data, path))
+}
+
+pub(super) fn paths(r: &mut impl Read) -> io::Result<Vec<PathBuf>> {
+    let count = u32::from_be_bytes(wire::read(r)?);
+    (0..count).map(|_| path(r)).collect()
+}
+
+pub(super) fn put_question(w: &mut impl Write, question: &Question) -> io::Result<()> {
+    let (kind, paths) = question.parts();
+    let mut data = vec![kind];
+    put_paths(&mut data, &paths)?;
+    send(w, b"FIND", &data)
+}
+
+pub(super) fn question(r: &mut impl Read) -> io::Result<Question> {
+    let kind = wire::read::<1>(r)?[0];
+    let mut paths = paths(r)?;
+    // The sender's shell leaves "~" to the computer that has the home folder.
+    // This program starts there.
+    for path in &mut paths {
+        if let Ok(rest) = path.strip_prefix("~") {
+            *path = Path::new(".").join(rest);
+        }
+    }
+    Question::from_parts(kind, paths).ok_or_else(invalid)
 }
 
 pub(super) fn put_summary(data: &mut Vec<u8>, s: &Summary) {

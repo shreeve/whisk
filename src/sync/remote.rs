@@ -18,6 +18,7 @@ pub(super) use listing::Far;
 pub(super) use source::Source;
 
 use super::approve::Approval;
+use super::place::{Question, Renamed};
 use super::scan::{Keeps, Kind, Root, Stamp};
 use super::*;
 use crate::job::Progress;
@@ -69,9 +70,13 @@ impl Channel {
         f(guard.as_mut().ok_or_else(invalid)?)
     }
 
+    /// Close the connection, unless a session keeps it for another job.
     fn finish(self) -> io::Result<()> {
-        let mut guard = self.0.lock().map_err(|_| invalid())?;
-        guard.take().ok_or_else(invalid)?.finish()
+        let Some(last) = Arc::into_inner(self.0) else {
+            return Ok(());
+        };
+        let io = last.into_inner().map_err(|_| invalid())?;
+        io.ok_or_else(invalid)?.finish()
     }
 }
 
@@ -80,6 +85,14 @@ enum Plan {
     Pull(Box<Review>),
     /// The other computer does, and sent a copy of its review.
     Push(Box<Root>, store::Store, Summary),
+}
+
+/// A connection that can answer questions about paths and run several jobs.
+pub struct Session {
+    channel: Channel,
+    transport: Transport,
+    direction: Direction,
+    cancel: Cancellation,
 }
 
 pub struct RemoteReview {
@@ -105,7 +118,31 @@ impl Endpoint {
         })
     }
 
-    pub fn compare(&self, request: &Request, cancel: &Cancellation) -> io::Result<RemoteReview> {
+    pub fn open(&self, cancel: &Cancellation) -> io::Result<Session> {
+        let io = self.connect(cancel)?;
+        Ok(Session {
+            transport: io.transport(),
+            channel: Channel::new(io),
+            direction: self.direction,
+            cancel: cancel.clone(),
+        })
+    }
+}
+
+impl Session {
+    /// Ask the other computer where typed paths lead.
+    pub(crate) fn find(&self, question: &Question) -> io::Result<Vec<PathBuf>> {
+        let answer = self.channel.with(|io| {
+            put_question(io, question)?;
+            expect(io, b"HERE")?;
+            paths(io)
+        });
+        self.cancel.check()?;
+        answer
+    }
+
+    pub fn compare(&self, request: &Request) -> io::Result<RemoteReview> {
+        let cancel = &self.cancel;
         cancel.check()?;
         #[cfg(target_os = "macos")]
         let _policy = scan::inhibit_hydration()?;
@@ -113,48 +150,51 @@ impl Endpoint {
         if !request.source.is_absolute() || !request.destination.is_absolute() {
             return Err(io::Error::other("remote sync requires absolute paths"));
         }
-        let root = match self.direction {
-            Direction::Push => Some(Box::new(Root::open(&request.source)?)),
-            Direction::Pull => None,
-        };
-        let mut io = self.connect(cancel)?;
-        let transport = io.transport();
-        put_request(&mut io, self.direction, request)?;
-        let channel = Channel::new(io);
-        let compared = match root {
-            None => Source::open(channel.clone(), request)
+        let channel = self.channel.clone();
+        let compared = match self.direction {
+            Direction::Pull => channel
+                .with(|io| put_request(io, self.direction, request))
+                .and_then(|()| Source::open(channel.clone(), request))
                 .and_then(|source| plan::build_from(request, cancel, source))
                 .map(|review| Plan::Pull(Box::new(review))),
-            Some(root) => channel.with(|io| {
-                source::offer(io, &root, request)?;
-                let command = answer(io, &root, request, cancel)?;
-                let (store, summary) = receive_plan(io, command, cancel)?;
-                Ok(Plan::Push(root, store, summary))
-            }),
+            Direction::Push => {
+                let root = Box::new(Root::open(&request.source)?);
+                channel.with(|io| {
+                    put_request(io, self.direction, request)?;
+                    source::offer(io, &root, request)?;
+                    let command = answer(io, &root, request, cancel)?;
+                    let (store, summary) = receive_plan(io, command, cancel)?;
+                    Ok(Plan::Push(root, store, summary))
+                })
+            }
         };
         cancel.check()?;
         Ok(RemoteReview {
             channel,
             cancel: cancel.clone(),
             request: request.clone(),
-            transport,
+            transport: self.transport,
             plan: compared?,
         })
     }
 
     /// Copy a selection to names that are free at the destination, in one pass
     /// and without a review. Anything left out is listed.
-    pub fn copy(
-        &self,
-        request: &Request,
-        cancel: &Cancellation,
-    ) -> io::Result<(Outcome, Transport)> {
+    pub fn copy(&self, request: &Request) -> io::Result<(Outcome, Transport)> {
         if request.mode != Mode::Copy || request.scope == Scope::All {
             return Err(io::Error::other("Copy needs a selection"));
         }
-        let review = self.compare(request, cancel)?;
-        let transport = review.transport;
-        Ok((review.run(request, Approval::New)?, transport))
+        // The computer with the destination makes room for a new name.
+        let renamed = match self.direction {
+            Direction::Push => None,
+            Direction::Pull => Renamed::begin(request)?,
+        };
+        let copy = |request: &Request| self.compare(request)?.run(request, Approval::New);
+        let outcome = match renamed {
+            None => copy(request),
+            Some((inner, renamed)) => renamed.finish(copy(&inner)),
+        };
+        Ok((outcome?, self.transport))
     }
 }
 
@@ -334,6 +374,23 @@ fn receive_plan(
 
 /// The other end of a push. Compare, show the review, and apply it if asked.
 fn receive(channel: &Channel, req: &Request, cancel: &Cancellation) -> io::Result<()> {
+    let outcome = match Renamed::begin(req)? {
+        None => review(channel, req, cancel)?,
+        Some((inner, renamed)) => {
+            let result = review(channel, &inner, cancel);
+            let left = result.as_ref().is_ok_and(Option::is_none);
+            let outcome = renamed.finish(result.map(Option::unwrap_or_default))?;
+            (!left).then_some(outcome)
+        }
+    };
+    match outcome {
+        None => Ok(()),
+        Some(outcome) => channel.with(|io| put_outcome(io, &outcome)),
+    }
+}
+
+/// `None` if the person left the review.
+fn review(channel: &Channel, req: &Request, cancel: &Cancellation) -> io::Result<Option<Outcome>> {
     let source = Source::open(channel.clone(), req)?;
     let mut review = plan::build_from(req, cancel, source)?;
     loop {
@@ -342,7 +399,7 @@ fn receive(channel: &Channel, req: &Request, cancel: &Cancellation) -> io::Resul
             review_command(io)
         })?;
         match command.as_ref().map(|c| &c[..]) {
-            None => return Ok(()),
+            None => return Ok(None),
             Some(b"SKIP") => {
                 let conflicts = channel.with(number)? as usize;
                 review = review.skip_conflicts(req, conflicts)?;
@@ -350,38 +407,46 @@ fn receive(channel: &Channel, req: &Request, cancel: &Cancellation) -> io::Resul
             Some(b"PASS") => {
                 let approval = channel.with(|io| get_approval(io, review.summary()))?;
                 let approved = review.approve(req, approval)?;
-                return channel.with(|io| {
-                    let outcome = pass::receive(&approved, io)?;
-                    put_outcome(io, &outcome)
-                });
+                return channel.with(|io| pass::receive(&approved, io)).map(Some);
             }
             _ => return Err(invalid()),
         }
     }
 }
 
+/// Answer until the other end closes the connection.
 fn respond(channel: &Channel) -> io::Result<()> {
     let cancel = Cancellation::default();
-    let command = channel.with(tag)?;
-    if matches!(&command, b"BROW" | b"LOOK") {
-        return channel.with(|io| browse::serve(io, &command, &cancel));
+    let mut held = Vec::new();
+    while let Some(command) = channel.with(review_command)? {
+        match &command {
+            b"BROW" | b"LOOK" => channel.with(|io| browse::serve(io, &command, &cancel))?,
+            b"FIND" => channel.with(|io| {
+                let mut data = Vec::new();
+                put_paths(&mut data, &question(io)?.answer(&mut held)?)?;
+                send(io, b"HERE", &data)
+            })?,
+            b"SYNC" => sync(channel, &cancel)?,
+            _ => return Err(invalid()),
+        }
     }
-    if &command != b"SYNC" {
-        return Err(invalid());
-    }
+    Ok(())
+}
+
+fn sync(channel: &Channel, cancel: &Cancellation) -> io::Result<()> {
     let (direction, req) = channel.with(request)?;
     if !req.source.is_absolute() || !req.destination.is_absolute() {
         return Err(invalid());
     }
     if direction == Direction::Push {
-        return receive(channel, &req, &cancel);
+        return receive(channel, &req, cancel);
     }
     channel.with(|io| {
         let root = Root::open(&req.source)?;
         source::offer(io, &root, &req)?;
-        match answer(io, &root, &req, &cancel)?.as_ref().map(|c| &c[..]) {
+        match answer(io, &root, &req, cancel)?.as_ref().map(|c| &c[..]) {
             None => Ok(()),
-            Some(b"PASS") => pass::send(&root, io, &req, &cancel, (0, 0)),
+            Some(b"PASS") => pass::send(&root, io, &req, cancel, (0, 0)),
             _ => Err(invalid()),
         }
     })

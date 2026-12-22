@@ -3,15 +3,100 @@
 //! This is what a front end uses. Without a peer both folders are on this
 //! computer. With one, the peer has the source or the destination.
 use crate::job::Cancellation;
-use crate::sync::remote::{Endpoint, RemoteReview};
-use crate::sync::{self, Consent, Outcome, Request, Row, Summary};
+use crate::sync::remote::{self, Direction, Endpoint, RemoteReview};
+use crate::sync::{self, Consent, Outcome, Place, Purpose, Question, Request, Row, Summary};
 use crate::{Skipped, Transport};
 use std::io;
+use std::path::PathBuf;
 
 /// Everything that a sync would do. Nothing has changed yet.
 pub enum Review {
     Local(Box<sync::Review>),
     Remote(Box<RemoteReview>),
+}
+
+/// The way to both folders. A command keeps one for paths that a person typed
+/// and for several copies in a row. An app that lists folders itself needs only
+/// [`compare`] and [`copy`].
+///
+/// It connects when it first needs the other computer.
+pub struct Session {
+    peer: Option<Endpoint>,
+    connection: Option<remote::Session>,
+    cancel: Cancellation,
+    /// Empty folders that stand in for a missing destination.
+    held: Vec<tempfile::TempDir>,
+}
+
+impl Session {
+    pub fn new(peer: Option<Endpoint>, cancel: &Cancellation) -> Self {
+        Self {
+            peer,
+            connection: None,
+            cancel: cancel.clone(),
+            held: Vec::new(),
+        }
+    }
+
+    /// `None` if both folders are on this computer.
+    fn connect(&mut self) -> io::Result<Option<&remote::Session>> {
+        if let (Some(peer), None) = (&self.peer, &self.connection) {
+            self.connection = Some(peer.open(&self.cancel)?);
+        }
+        Ok(self.connection.as_ref())
+    }
+
+    fn find(&mut self, question: Question) -> io::Result<Vec<PathBuf>> {
+        let side = match question {
+            Question::Destination(..) => Direction::Push,
+            _ => Direction::Pull,
+        };
+        if self.peer.as_ref().is_some_and(|p| p.direction == side) {
+            if let Some(connection) = self.connect()? {
+                return connection.find(&question);
+            }
+        }
+        question.answer(&mut self.held)
+    }
+
+    /// Items to copy, each with its folder spelled out.
+    pub fn items(&mut self, typed: Vec<PathBuf>) -> io::Result<Vec<PathBuf>> {
+        self.find(Question::Items(typed))
+    }
+
+    /// A folder to sync from.
+    pub fn folder(&mut self, typed: PathBuf) -> io::Result<PathBuf> {
+        let found = self.find(Question::Folder(typed))?;
+        found.into_iter().next().ok_or_else(unanswered)
+    }
+
+    /// The folder to write to. Unless this is a preview, make it if necessary.
+    pub fn destination(&mut self, typed: PathBuf, purpose: Purpose) -> io::Result<Place> {
+        let found = self.find(Question::Destination(typed, purpose))?;
+        let mut found = found.into_iter();
+        Ok(Place {
+            folder: found.next().ok_or_else(unanswered)?,
+            rename: found.next().map(PathBuf::into_os_string),
+        })
+    }
+
+    pub fn compare(&mut self, request: &Request) -> io::Result<Review> {
+        Ok(match self.connect()? {
+            Some(connection) => Review::Remote(Box::new(connection.compare(request)?)),
+            None => Review::Local(Box::new(request.compare(&self.cancel)?)),
+        })
+    }
+
+    pub fn copy(&mut self, request: &Request) -> io::Result<(Outcome, Transport)> {
+        match self.connect()? {
+            Some(connection) => connection.copy(request),
+            None => Ok((request.copy(&self.cancel)?, Transport::Local)),
+        }
+    }
+}
+
+fn unanswered() -> io::Error {
+    io::Error::other("the other computer did not find the folder")
 }
 
 /// Compare the two folders without changing anything.
@@ -20,10 +105,7 @@ pub fn compare(
     peer: Option<&Endpoint>,
     cancel: &Cancellation,
 ) -> io::Result<Review> {
-    Ok(match peer {
-        None => Review::Local(Box::new(request.compare(cancel)?)),
-        Some(peer) => Review::Remote(Box::new(peer.compare(request, cancel)?)),
-    })
+    Session::new(peer.cloned(), cancel).compare(request)
 }
 
 /// Copy a selection to names that are free at the destination. There is
@@ -33,10 +115,7 @@ pub fn copy(
     peer: Option<&Endpoint>,
     cancel: &Cancellation,
 ) -> io::Result<(Outcome, Transport)> {
-    match peer {
-        None => Ok((request.copy(cancel)?, Transport::Local)),
-        Some(peer) => peer.copy(request, cancel),
-    }
+    Session::new(peer.cloned(), cancel).copy(request)
 }
 
 impl Review {

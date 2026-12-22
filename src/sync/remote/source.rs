@@ -165,12 +165,15 @@ impl Source {
         }
     }
 
-    pub(in crate::sync) fn check_pair(&self, other: &Root) -> io::Result<()> {
+    pub(in crate::sync) fn check_pair(&self, other: &Root, req: &Request) -> io::Result<()> {
         match self {
             Self::Local(root)
             | Self::Peer {
                 here: Some(root), ..
-            } => root.check_pair(other),
+            } => match &req.scope {
+                Scope::Selected(names) if req.mode == Mode::Copy => root.check_copy(other, names),
+                _ => root.check_pair(other),
+            },
             Self::Peer { .. } => Ok(()),
         }
     }

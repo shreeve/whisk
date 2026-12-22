@@ -24,12 +24,15 @@ mod compare;
 mod copy;
 mod direct;
 mod files;
+mod place;
 mod plan;
 pub mod remote;
 mod scan;
 mod store;
 
 pub use approve::Consent;
+pub(crate) use place::Question;
+pub use place::{Place, Purpose};
 
 use crate::job::Cancellation;
 use std::ffi::OsString;
@@ -159,6 +162,8 @@ pub struct Request {
     pub verify_content: bool,
     /// Literal basenames protected at every depth.
     pub excluded: Vec<OsString>,
+    /// For a copy of a single item, its name at the destination.
+    pub rename: Option<OsString>,
 }
 
 impl Request {
@@ -171,6 +176,7 @@ impl Request {
             quick_mode: true,
             verify_content: false,
             excluded: Vec::new(),
+            rename: None,
         }
     }
 

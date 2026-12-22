@@ -462,8 +462,28 @@ impl Root {
 
     pub(super) fn check_pair(&self, other: &Self) -> io::Result<()> {
         self.check_mount(other)?;
-        self.require_outside(other)?;
-        other.require_outside(self)
+        if self.is_within(&[other.id()])? || other.is_within(&[self.id()])? {
+            return Err(io::Error::other(
+                "One folder is inside the other. Choose two separate folders.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// A copy only adds names, so just the selected folders must not contain
+    /// the destination.
+    pub(super) fn check_copy(&self, destination: &Self, names: &[OsString]) -> io::Result<()> {
+        self.check_mount(destination)?;
+        let found = names.iter().filter_map(|n| lookup(&self.fd, n).ok());
+        let ids: Vec<_> = found.map(|s| (s.dev, s.ino)).collect();
+        if destination.is_within(&ids)? {
+            return Err(io::Error::other("A folder cannot be copied into itself."));
+        }
+        Ok(())
+    }
+
+    fn id(&self) -> (u64, u64) {
+        (self.initial.dev, self.initial.ino)
     }
 
     fn check_mount(&self, other: &Self) -> io::Result<()> {
@@ -490,25 +510,23 @@ impl Root {
         Ok(())
     }
 
-    pub(super) fn require_outside(&self, peer: &Self) -> io::Result<()> {
+    /// Whether this is one of those folders, or somewhere inside one.
+    fn is_within(&self, folders: &[(u64, u64)]) -> io::Result<bool> {
         let mut dir = self.fd.try_clone()?;
-        let mut id = (self.initial.dev, self.initial.ino);
+        let mut id = self.id();
         loop {
-            if id == (peer.initial.dev, peer.initial.ino) {
-                return Err(io::Error::other(
-                    "One folder is inside the other. Choose two separate folders.",
-                ));
+            if folders.contains(&id) {
+                return Ok(true);
             }
             let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
             dir = fs::openat(&dir, "..", flags, Mode::empty())?.into();
             let parent = fs::fstat(&dir)?;
             let next = (device(&parent), parent.st_ino);
             if next == id {
-                break;
+                return Ok(false);
             }
             id = next;
         }
-        Ok(())
     }
 
     /// For the end of a pass. When a drive goes away, its items only look as

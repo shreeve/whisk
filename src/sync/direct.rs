@@ -816,7 +816,7 @@ pub(super) fn run(Approved { review, count }: &Approved) -> io::Result<Outcome> 
     let destination = &review.destination;
     source.still_there()?;
     destination.still_there()?;
-    source.check_pair(destination)?;
+    review.source.check_pair(destination, &review.request)?;
     let plan = Plan::of(review, *count);
     let job = Job::new(Some(&source.fd), &destination.fd, &review.cancel, plan);
     review.cancel.report(Progress::default());

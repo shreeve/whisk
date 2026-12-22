@@ -5,6 +5,7 @@
 //! wherever a clone keeps everything. There is no review: nothing at the
 //! destination is replaced or removed, and anything skipped is listed.
 use super::direct::{fatal, folder, parent, retry_unfit, Job, Plan};
+use super::place::Renamed;
 use super::scan::{self, Kind, Root, Stamp};
 use super::{threads, Action, Outcome, Reason, Record, Request, Row, Scope};
 use crate::job::Cancellation;
@@ -363,6 +364,9 @@ impl Request {
     /// Copy the selection now. A name that already exists is left alone and listed.
     pub fn copy(&self, cancel: &Cancellation) -> io::Result<Outcome> {
         cancel.check()?;
+        if let Some((inner, renamed)) = Renamed::begin(self)? {
+            return renamed.finish(inner.copy(cancel));
+        }
         #[cfg(target_os = "macos")]
         let _policy = scan::inhibit_hydration()?;
         let Scope::Selected(names) = &self.scope else {
@@ -372,7 +376,7 @@ impl Request {
         let excluded: HashSet<_> = self.excluded.iter().map(OsString::as_os_str).collect();
         let source = Root::open(&self.source)?;
         let destination = Root::open(&self.destination)?;
-        source.check_pair(&destination)?;
+        source.check_copy(&destination, names)?;
         let mut skipped = Vec::new();
         let (mut top, mut files) = (Vec::new(), Vec::new());
         for name in names.iter().collect::<BTreeSet<_>>() {

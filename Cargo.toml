@@ -11,10 +11,6 @@ publish = false
 [lib]
 crate-type = ["rlib", "staticlib"]
 
-[[bin]]
-name = "whisk-engine"
-path = "src/bin/whisk-engine.rs"
-
 [dependencies]
 libc = "0.2"
 aws-lc-rs = { version = "1", default-features = false }

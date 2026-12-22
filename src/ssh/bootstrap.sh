@@ -1,5 +1,5 @@
 # Fixed command, run by /bin/sh on the other computer. $1 names this exact
-# version of Whisk, such as whisk/0.4.0/engine-16. Only the binary travels here.
+# version of Whisk, such as whisk/0.4.0/engine-17. Only the binary travels here.
 set -eu
 cd "$HOME"
 lib="$HOME/.local/lib"

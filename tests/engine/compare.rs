@@ -319,7 +319,8 @@ fn an_invalid_host_or_login_is_refused_before_connecting() {
     ] {
         peer.host = host.into();
         peer.control = control.map(Into::into);
-        assert!(peer.compare(&request, &Cancellation::default()).is_err());
+        let cancel = Cancellation::default();
+        assert!(transfer::compare(&request, Some(&peer), &cancel).is_err());
     }
 }
 

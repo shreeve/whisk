@@ -10,7 +10,7 @@ use std::path::Path;
 
 /// Both ends must be the same build of the engine. Raise the number whenever
 /// either side changes what it sends or accepts.
-pub(crate) const PROTOCOL: &str = concat!("whisk/", env!("CARGO_PKG_VERSION"), "/engine-16");
+pub(crate) const PROTOCOL: &str = concat!("whisk/", env!("CARGO_PKG_VERSION"), "/engine-17");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Route {
