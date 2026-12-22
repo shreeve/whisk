@@ -115,7 +115,7 @@ final class FileBrowserViewModel {
         guard isReady else { return }
         ascending = column == sortColumn ? !ascending : column == .name
         sortColumn = column
-        updateVisibleItems()
+        updateVisibleItems(recheckSelection: false)
     }
 
     var breadcrumbs: [(name: String, path: String)] {
@@ -135,10 +135,18 @@ final class FileBrowserViewModel {
         revision = UUID()
     }
 
-    private func updateVisibleItems() {
+    private func updateVisibleItems(recheckSelection: Bool = true) {
         resetRange()
         rows = showHidden ? items : items.filter { !$0.isHidden }
-        if sortColumn != .name || !ascending {
+        // Both listings arrive in Finder order, folders first. Swift's stable
+        // sort preserves this order on ties without repeating localized compares.
+        if sortColumn == .name {
+            if !ascending {
+                let split = rows.firstIndex { !$0.isDirectory } ?? rows.endIndex
+                rows[..<split].reverse()
+                rows[split...].reverse()
+            }
+        } else {
             let column = sortColumn, ascending = ascending
             rows.sort { a, b in
                 if a.isDirectory != b.isDirectory { return a.isDirectory }
@@ -149,11 +157,11 @@ final class FileBrowserViewModel {
                     let left = a.modified ?? .distantPast, right = b.modified ?? .distantPast
                     return ascending ? left < right : left > right
                 }
-                return column == .name ? FileItem.displayOrder(b, a) : FileItem.displayOrder(a, b)
+                return false
             }
         }
-        if !selection.isEmpty {
-            selection.formIntersection(rows.map(\.id))
+        if recheckSelection, !selection.isEmpty {
+            selection.formIntersection(rows.lazy.map(\.id))
             // Losing the last selection on refresh or hiding dotfiles must not
             // silently turn a targeted transfer into a whole-folder mirror.
             selectionNeedsReview = selection.isEmpty
@@ -236,6 +244,12 @@ final class FileBrowserViewModel {
     }
 
     func refresh() { open(path) }
+    /// Fires only after this specific listing is usable. A superseding load,
+    /// cancellation, or failed refresh cannot supply a completion time.
+    func refresh(whenReady: @escaping @MainActor () -> Void) {
+        guard !editingConnection else { return }
+        load(endpoint, whenReady: whenReady)
+    }
     func goUp() { open((path as NSString).deletingLastPathComponent) }
     func goHome() { open(home) }
 
@@ -252,7 +266,8 @@ final class FileBrowserViewModel {
         if navigationNotice?.id == id { navigationNotice = nil }
     }
 
-    private func load(_ next: SyncEndpoint, restoringSelection: Bool = false) {
+    private func load(_ next: SyncEndpoint, restoringSelection: Bool = false,
+                      whenReady: (@MainActor () -> Void)? = nil) {
         loadTask?.cancel()
         indicatorTask?.cancel()
         showsLoadingIndicator = false
@@ -315,6 +330,7 @@ final class FileBrowserViewModel {
             self?.showsLoadingIndicator = false
             self?.loadingFrom = nil
             self?.isLoading = false
+            if self?.isReady == true { whenReady?() }
         }
     }
 

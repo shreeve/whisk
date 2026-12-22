@@ -17,6 +17,110 @@ final class RemoteTests: XCTestCase {
         return host
     }
 
+    func testSkipConflictsRechecksNestedMirrorOnBothSSHReceivers() async throws {
+        let host = try await connect()
+        for push in [true, false] {
+            let pair = try localPlan()
+            let src = SyncEndpoint(host: push ? nil : host, dir: pair.source.dir)
+            let dst = SyncEndpoint(host: push ? host : nil, dir: pair.destination.dir)
+            try createFolder(src.dir + "/parent")
+            try createFolder(dst.dir + "/parent/conflict")
+            try write(src.dir + "/parent/conflict", "incoming")
+            try FileManager.default.linkItem(atPath: src.dir + "/parent/conflict", toPath: src.dir + "/alias")
+            try write(src.dir + "/parent/new", "copy")
+            try write(dst.dir + "/parent/conflict/old", "keep")
+            try write(dst.dir + "/parent/extra", "delete")
+            let plan = try SyncPlan(from: src, to: dst, mode: .mirror, scope: .folder)
+            let review = try await plan.preview()
+            XCTAssertEqual(review.summary.conflicts, 1)
+            let reduced = try await review.job.skipConflicts(review.request, count: 1)
+            XCTAssertEqual(reduced.conflicts, 0)
+            XCTAssertEqual(reduced.deletions, 1)
+            XCTAssertEqual(reduced.skippedConflicts, 2)
+            XCTAssertEqual(reduced.bytes, 4)
+            let protected = try await review.job.page(offset: 0, limit: 10, action: "Protect")
+            XCTAssertEqual(protected.map(\.path), ["alias", "parent/conflict"])
+            let consent = WhiskConsent(quiescent: true, deletions: 1, skippedConflicts: 2)
+            let id = try await review.job.approve(review.request, consent: consent)
+            let storage = try privateStore()
+            let receipt = try await review.job.execute(review.request, recovery: storage)
+            XCTAssertTrue(receipt.complete)
+            XCTAssertEqual(receipt.skipped.map(\.kind), [.conflictAlias, .conflict])
+            XCTAssertEqual(receipt.skipped.map(\.path), protected.map(\.path))
+            let check = try WhiskJob()
+            let recovered = try await check.checkReceipt(dst, recovery: storage, id: id, helper: host.ssh.helper)
+            XCTAssertEqual(recovered, receipt)
+            let omissions = try await check.skippedPage(offset: 0, limit: 256)
+            XCTAssertEqual(omissions, receipt.skipped)
+            let inspector = try WhiskJob()
+            let inspected = try await inspector.inspect(dst, recovery: storage, id: id, helper: host.ssh.helper)
+            XCTAssertEqual(receipt, inspected)
+            let page = try await inspector.skippedPage(offset: 1, limit: 1)
+            XCTAssertEqual(page, [SkippedItem(path: "parent/conflict", kind: .conflict)])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: dst.dir + "/alias"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: dst.dir + "/parent/extra"))
+            XCTAssertEqual(try String(contentsOfFile: dst.dir + "/parent/new", encoding: .utf8), "copy")
+            XCTAssertEqual(try String(contentsOfFile: dst.dir + "/parent/conflict/old", encoding: .utf8), "keep")
+        }
+    }
+
+    func testNewFoldersBesideMatchingFileOnBothSSHReceivers() async throws {
+        let host = try await connect()
+        let fm = FileManager.default
+        let stamp = Date(timeIntervalSince1970: 1_700_000_000)
+        for push in [true, false] {
+            let pair = try localPlan()
+            let src = SyncEndpoint(host: push ? nil : host, dir: pair.source.dir)
+            let dst = SyncEndpoint(host: push ? host : nil, dir: pair.destination.dir)
+            for endpoint in [src, dst] {
+                let path = endpoint.dir + "/same"
+                try write(path, "keep")
+                try fm.setAttributes([.modificationDate: stamp], ofItemAtPath: path)
+            }
+            let file = dst.dir + "/same"
+            let original = try XCTUnwrap(fm.attributesOfItem(atPath: file)[.systemFileNumber] as? NSNumber)
+            for name in ["first", "last"] {
+                try createFolder(src.dir + "/" + name)
+                try write(src.dir + "/" + name + "/data", name)
+            }
+            let plan = try SyncPlan(from: src, to: dst, mode: .mirror, scope: .selection(["first", "same", "last"]))
+            let review = try await plan.preview()
+            XCTAssertEqual(review.rows.first { $0.path == "same" }?.action, "Skip")
+            let receipt = try await apply(review)
+            XCTAssertEqual(receipt.published, 4)
+            XCTAssertEqual(try fm.attributesOfItem(atPath: file)[.systemFileNumber] as? NSNumber, original)
+            XCTAssertEqual(try String(contentsOfFile: file, encoding: .utf8), "keep")
+            for name in ["first", "last"] {
+                XCTAssertEqual(try String(contentsOfFile: dst.dir + "/" + name + "/data", encoding: .utf8), name)
+            }
+        }
+    }
+
+    func testUnselectedSourceAliasSurvivesUnrelatedConflictReduction() async throws {
+        let host = try await connect()
+        for push in [true, false] {
+            let pair = try localPlan()
+            let src = SyncEndpoint(host: push ? nil : host, dir: pair.source.dir)
+            let dst = SyncEndpoint(host: push ? host : nil, dir: pair.destination.dir)
+            try write(src.dir + "/incoming", "copy")
+            try FileManager.default.linkItem(atPath: src.dir + "/incoming", toPath: src.dir + "/outside")
+            try write(src.dir + "/occupied", "new")
+            try write(dst.dir + "/occupied", "keep")
+            let plan = try SyncPlan(from: src, to: dst, mode: .update, scope: .selection(["incoming", "occupied"]))
+            let review = try await plan.preview(intent: .copy)
+            let reduced = try await review.job.skipConflicts(review.request, count: 1)
+            XCTAssertEqual(reduced.skippedConflicts, 1)
+            XCTAssertEqual(reduced.bytes, 4)
+            _ = try await review.job.approve(review.request, consent: WhiskConsent(skippedConflicts: 1))
+            let receipt = try await review.job.execute(review.request, recovery: privateStore())
+            XCTAssertTrue(receipt.complete)
+            XCTAssertEqual(receipt.skipped.map(\.path), ["occupied"])
+            XCTAssertEqual(try String(contentsOfFile: dst.dir + "/incoming", encoding: .utf8), "copy")
+            XCTAssertEqual(try String(contentsOfFile: dst.dir + "/occupied", encoding: .utf8), "keep")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: dst.dir + "/outside"))
+        }
+    }
+
     func testMixedTransferRequiresReviewAndLeavesLateArrivalsAlone() async throws {
         let host = try await connect()
         for push in [true, false] {
@@ -123,6 +227,71 @@ final class RemoteTests: XCTestCase {
 
     func testCancelInFlightSSHPullConfirmsCleanup() async throws {
         try await cancelInFlight(push: false)
+    }
+
+    func testStreamingDisconnectBeforeFinalListingPreservesBothSides() async throws {
+        try await checkStreamingDisconnect(stagedFiles: 0)
+    }
+
+    func testStreamingDisconnectAfterTwoThousandPrivateFiles() async throws {
+        try await checkStreamingDisconnect(stagedFiles: 2_048)
+    }
+
+    private func checkStreamingDisconnect(stagedFiles: Int) async throws {
+        let host = try await connect()
+        for push in [true, false] {
+            let pair = try localPlan()
+            let dir = pair.source.dir + "/Code"
+            try createFolder(dir)
+            try createFolder(dir + "/z")
+            try write(dir + "/z/later", "later")
+            try write(dir + "/a", "private")
+            // Full 128-entry pages sort ahead of the marker. The receiver
+            // must finish staging them before it can request the marker.
+            for i in 0..<stagedFiles { try write(dir + "/0-\(i)", "file \(i)") }
+            // A large payload and more names than the bounded queue keep
+            // z undiscovered when the first page reaches private storage.
+            try Data(repeating: 0x42, count: 64_000_000).write(to: URL(fileURLWithPath: dir + "/b"))
+            for i in 0..<768 { try write(dir + "/f\(i)", "data") }
+            let plan = try SyncPlan(from: .init(host: push ? nil : host, dir: pair.source.dir),
+                                    to: .init(host: push ? host : nil, dir: pair.destination.dir),
+                                    mode: .update, scope: .selection(["Code"]))
+            let review = try await plan.preview(intent: .copy, streamCopy: true)
+            XCTAssertTrue(review.summary.streaming)
+            let id = try await review.approve()
+            let storage = try privateStore()
+            let privateRoot = storage + "/.whisk-preparing-" + id
+            let task = Task { try await review.job.execute(review.request, recovery: storage) }
+            defer { task.cancel() }
+            try await waitFor { (try? String(contentsOfFile: privateRoot + "/tree/Code/a", encoding: .utf8)) == "private" }
+            if stagedFiles > 0 {
+                let staged = try FileManager.default.contentsOfDirectory(atPath: privateRoot + "/tree/Code")
+                XCTAssertEqual(staged.filter { $0.hasPrefix("0-") }.count, stagedFiles)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: pair.destination.dir + "/Code"))
+            XCTAssertEqual(review.job.progress()?.phase, .streaming)
+            let start = ContinuousClock.now
+            task.cancel()
+            do {
+                _ = try await task.value
+                XCTFail("Cancelled folder published")
+            } catch let failure as WhiskJob.Failure {
+                XCTAssertTrue(failure.cancelled)
+                XCTAssertEqual(failure.unpublished, !push)
+            }
+            let stopped = ContinuousClock.now - start
+            XCTAssertLessThan(stopped, .seconds(1))
+            try await waitFor { !FileManager.default.fileExists(atPath: privateRoot) }
+            if ProcessInfo.processInfo.environment["PAIRSYNC_WORKSPACE_PROFILE"] == "1" {
+                print("WORKSPACE streaming cancel push=\(push) staged=\(stagedFiles) stopped=\(stopped) cleanup=\(ContinuousClock.now - start)")
+            }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: pair.destination.dir), [])
+            XCTAssertEqual(try String(contentsOfFile: dir + "/z/later", encoding: .utf8), "later")
+            for i in 0..<stagedFiles {
+                XCTAssertEqual(try String(contentsOfFile: dir + "/0-\(i)", encoding: .utf8), "file \(i)")
+            }
+            try XCTUnwrap(host.master).check()
+        }
     }
 
     private func cancelInFlight(push: Bool) async throws {

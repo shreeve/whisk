@@ -149,7 +149,7 @@ struct WhiskRequest: Encodable, Sendable {
     }
 
     init(_ plan: SyncPlan, intent: SyncIntent, verify: Bool, left: UUID, right: UUID,
-         helper: String = WhiskJob.installed, thunderbolt: Bool = false) throws {
+         helper: String = WhiskJob.installed, thunderbolt: Bool = false, streamCopy: Bool = false) throws {
         if let host = plan.source.host ?? plan.destination.host {
             remote = try Peer(host, helper: helper, push: plan.destination.host != nil, thunderbolt: thunderbolt)
         } else {
@@ -157,7 +157,12 @@ struct WhiskRequest: Encodable, Sendable {
         }
         source = plan.source.enginePath
         destination = plan.destination.enginePath
-        mode = intent == .copy ? "copy" : plan.mode == .mirror ? "mirror" : "update"
+        if intent == .copy, streamCopy, case .selection(let names) = plan.scope, names.count == 1 {
+            // The receiver establishes absence and eligibility under pinned roots.
+            mode = "copyTree"
+        } else {
+            mode = intent == .copy ? "copy" : plan.mode == .mirror ? "mirror" : "update"
+        }
         guard intent != .copy || plan.scope != .folder else { throw UserError("Review the selection again.") }
         scope = plan.scope
         quick = !plan.checksum
@@ -172,8 +177,8 @@ struct WhiskRequest: Encodable, Sendable {
 }
 
 struct WhiskSummary: Decodable, Sendable {
-    let rows, deletions, conflicts, skipped, quickMatches: Int
-    let quickAvailable, emptySource: Bool
+    let rows, deletions, conflicts, skipped, skippedConflicts, quickMatches: Int
+    let quickAvailable, emptySource, streaming: Bool
     let counts: [String: Int]
     let bytes: Int64
 
@@ -196,6 +201,8 @@ struct SkippedItem: Equatable, Sendable, Decodable {
         case special = "special file"
         case changed = "changed source"
         case missing = "missing source"
+        case conflict
+        case conflictAlias = "conflict alias"
     }
 
     let path: String
@@ -206,10 +213,40 @@ struct SkippedItem: Equatable, Sendable, Decodable {
 struct WhiskReceipt: Decodable, Sendable, Equatable {
     let planned, published, staged, uncertain: Int
     let bytes, publishedBytes: Int64
-    let skippedCount: Int
+    let skippedCount, skippedConflicts: Int
     let sourceChanged: Bool
     let skipped: [SkippedItem]
     let complete, pending: Bool
+    var needsReview: Bool { sourceChanged || skippedConflicts > 0 }
+
+    var publicationSummary: String {
+        // An unfinished folder scan can report just the approved root and
+        // zero planned bytes. Only the published amounts are certain.
+        if !complete && uncertain > 0 && bytes == 0 {
+            return "\(published.formatted()) published · \(publishedBytes.exactFileSize)"
+        }
+        return "\(published.formatted()) of \(planned.formatted()) published · \(publishedBytes.exactFileSize) of \(bytes.exactFileSize)"
+    }
+}
+
+struct WhiskRecoveryInfo: Decodable, Sendable {
+    let path: String
+    let archive: String?
+    let archived, disposable: Bool
+    let journalBytes, retainedBytes: Int64
+    let retainedCount, entries: Int
+}
+
+struct WhiskRecoveryEntry: Decodable, Sendable {
+    let path, action, state, expected: String
+    let observed, `private`: String?
+    let installed: Bool
+    let live, retained: Int64?
+    let slot: String?
+}
+
+enum RecoveryOperation {
+    case acknowledge, archive, dispose
 }
 
 /// Persist only a locator. Inspection and consent must be repeated after relaunch.
@@ -251,17 +288,28 @@ struct InterruptionReview: Identifiable {
     let record: WhiskRecord
     let target: SyncEndpoint
     let receipt: WhiskReceipt
-    var canAcknowledge: Bool { receipt.pending && !receipt.complete && receipt.uncertain == 0 }
+    let info: WhiskRecoveryInfo
+    var operation: RecoveryOperation? {
+        if receipt.pending, !receipt.complete, info.archive != nil {
+            return receipt.uncertain == 0 ? .acknowledge : .archive
+        }
+        if info.disposable, receipt.complete, !receipt.pending, receipt.uncertain == 0, receipt.staged == 0,
+           info.retainedCount == 0 { return .dispose }
+        return nil
+    }
+    var canAcknowledge: Bool { operation == .acknowledge }
 }
 
 struct WhiskConsent: Sendable {
     var quiescent = false
     var deletions = 0
     var confirmEmpty = false
+    var skippedConflicts = 0
 }
 
 struct WhiskProgress: Decodable, Sendable, Equatable {
     enum Phase: String, Decodable, Sendable {
+        case streaming = "Streaming"
         case preparing = "Preparing", staging = "Staging", publishing = "Publishing", verifying = "Verifying"
     }
     let phase: Phase
@@ -274,6 +322,12 @@ struct WhiskProgress: Decodable, Sendable, Equatable {
         case .publishing where entries > 0: Double(published) / Double(entries)
         default: nil
         }
+    }
+
+    // All bytes are staged before a streaming folder's final checks.
+    // Its single rename has no intermediate published count.
+    func displayFraction(streamingCopy: Bool) -> Double? {
+        streamingCopy ? nil : fraction
     }
 }
 
@@ -347,10 +401,23 @@ final class WhiskJob: @unchecked Sendable {
         return try await run { try whisk_compare($0, request.json) }
     }
 
+    func skipConflicts(_ request: WhiskRequest, count: Int) async throws -> WhiskSummary {
+        try await run { try whisk_skip_conflicts($0, request.json, count) }
+    }
+
     func page(offset: Int, limit: Int, action: String = "") async throws -> [WhiskRow] {
         try await run(cancelJob: false) {
             action.isEmpty ? whisk_page($0, offset, limit) : whisk_action_page($0, action, offset, limit)
         }
+    }
+
+    struct Candidates: Decodable, Sendable {
+        let offset: Int
+        let rows: [WhiskRow]
+    }
+
+    func candidates(action: String, term: String, offset: Int) async throws -> Candidates {
+        try await run(cancelJob: false) { whisk_search_page($0, action, term, offset) }
     }
 
     func skippedPage(offset: Int, limit: Int) async throws -> [SkippedItem] {
@@ -359,7 +426,8 @@ final class WhiskJob: @unchecked Sendable {
 
     func approve(_ request: WhiskRequest, consent: WhiskConsent) async throws -> String {
         let approval: Approval = try await run {
-            try whisk_approve($0, request.json, consent.quiescent ? 1 : 0, consent.deletions, consent.confirmEmpty ? 1 : 0)
+            try whisk_approve($0, request.json, consent.quiescent ? 1 : 0, consent.deletions,
+                              consent.confirmEmpty ? 1 : 0, consent.skippedConflicts)
         }
         return approval.id
     }
@@ -374,6 +442,13 @@ final class WhiskJob: @unchecked Sendable {
 
     func execute(_ request: WhiskRequest, recovery: String) async throws -> WhiskReceipt {
         try await run(executing: true) { try whisk_execute($0, request.json, recovery) }
+    }
+
+    func checkReceipt(_ destination: SyncEndpoint, recovery: String, id: String, helper: String) async throws -> WhiskReceipt {
+        guard destination.host != nil else {
+            return try await run { whisk_check_receipt($0, nil, whiskRoot(destination.dir), whiskRoot(recovery), id) }
+        }
+        return try await control(destination, helper: helper) { whisk_check_receipt($0, $1, $2, recovery, id) }
     }
 
     func inspect(destination: String, recovery: String, id: String) async throws -> WhiskReceipt {
@@ -408,6 +483,26 @@ final class WhiskJob: @unchecked Sendable {
         struct Result: Decodable { let acknowledged: Bool }
         let result: Result = try await run { whisk_acknowledge_interrupted_copy($0, id, confirmed ? 1 : 0) }
         guard result.acknowledged else { throw UserError("Inspect the interrupted job again.") }
+    }
+
+    func recoveryInfo() async throws -> WhiskRecoveryInfo {
+        try await run { whisk_recovery_info($0) }
+    }
+
+    func recoveryPage(offset: Int, limit: Int) async throws -> [WhiskRecoveryEntry] {
+        try await run(cancelJob: false) { whisk_recovery_page($0, offset, limit) }
+    }
+
+    func archiveUncertain(id: String, confirmed: Bool) async throws {
+        struct Result: Decodable { let archived: Bool }
+        let result: Result = try await run { whisk_archive_uncertain_copy($0, id, confirmed ? 1 : 0) }
+        guard result.archived else { throw UserError("Inspect the interrupted job again.") }
+    }
+
+    func disposeCompleted(id: String, confirmed: Bool) async throws {
+        struct Result: Decodable { let disposed: Bool }
+        let result: Result = try await run { whisk_dispose_completed_copy($0, id, confirmed ? 1 : 0) }
+        guard result.disposed else { throw UserError("Inspect the completed job again.") }
     }
 }
 
@@ -463,10 +558,12 @@ struct WhiskReview: Identifiable {
     let leftRevision, rightRevision: UUID
     let summary: WhiskSummary
     let firstPage: [WhiskRow]
+    var comparisonTime: Duration = .zero
     static let pageSize = 256
 
     func permits(_ consent: WhiskConsent) -> Bool {
         summary.conflicts == 0 && summary.changes > 0 && consent.deletions == summary.deletions &&
+            consent.skippedConflicts == summary.skippedConflicts &&
             (!summary.requiresQuiet || consent.quiescent) &&
             (!summary.requiresEmptyConfirmation || consent.confirmEmpty)
     }

@@ -20,11 +20,11 @@ struct NativeReview {
 
 extension SyncPlan {
     func preview(intent: SyncIntent = .preview, thunderbolt: Bool = false, summaryOnly: Bool = false,
-                 verify: Bool = true) async throws -> NativeReview {
+                 verify: Bool = true, streamCopy: Bool = false) async throws -> NativeReview {
         let env = ProcessInfo.processInfo.environment
         let helper = env["PAIRSYNC_TEST_ENGINE"] ?? env["PAIRSYNC_TEST_WHISK"] ?? WhiskJob.installed
         let request = try WhiskRequest(self, intent: intent, verify: verify, left: UUID(), right: UUID(),
-                                       helper: helper, thunderbolt: thunderbolt)
+                                       helper: helper, thunderbolt: thunderbolt, streamCopy: streamCopy)
         let job = try WhiskJob()
         let summary = try await job.compare(request)
         if summaryOnly { return NativeReview(target: destination, job: job, request: request, summary: summary, rows: []) }

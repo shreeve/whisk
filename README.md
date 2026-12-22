@@ -70,9 +70,13 @@ The Copy confirmation shows the selected names and available file sizes from the
 
 PairSync counts selected top-level items and checks names against the destination listing, including hidden entries. A Copy authorizes additions only. If an item appears at the destination, PairSync requires review or stops. Use the Sync menu or keyboard shortcuts for a full preview of any selection.
 
-When you select one new folder with owner write permission, Whisk prepares and checks the whole selection privately. The folder appears in a single step, including any hard links within it. Names outside the selection stay behind. Other selections can appear one entry at a time. For a point-in-time copy, stop writers first.
+For one new folder with owner write permission, **Copy** checks the folder name and starts moving files into private storage while Whisk scans the rest. **Copying while scanning** shows bytes processed and a growing item count. Once the scan finishes, **Checking the copy** shows the totals. The progress bar stays indeterminate while Whisk checks the files and places the folder in the destination in one step, including any hard links within it. A late conflict stops publication. For a point-in-time copy, stop writers first.
 
-During copying, the rate beside the byte count shows how much file data Whisk processes per second, including APFS clones. **Placing items in destination** means Whisk is moving prepared items into their final locations on the receiving volume. This step shows items per second. Both rates use the last two seconds of progress. Wait for **Sync completed** before disconnecting a drive.
+If you select up to 128 new writable folders without hard links, each folder can appear in one step. An interruption can leave some folders delivered and others staged. Names outside the selection stay behind. Other selections can appear one entry at a time.
+
+During Update or Mirror, selecting matching regular files alongside those folders still lets each folder appear in one step. The matching files stay untouched.
+
+During copying, the rate beside the byte count shows how much file data Whisk processes per second, including APFS clones. **Placing items in destination** means Whisk is moving prepared items into their final locations on the receiving volume. This step shows items per second. Both rates use the last two seconds of progress. Wait for **Copy completed** or **Sync completed** before ejecting a drive. The copied item count includes folders and links.
 
 With nothing selected, confirm the whole folder first. Option-click can start additions immediately. Changes to existing items still require review.
 
@@ -83,27 +87,42 @@ Check the **From** and **To** paths. The preview lists additions, replacements, 
 - **Quick Mode** starts on. Matching sizes and precise modification times can skip content comparison. This can miss edits with restored timestamps. Turn it off to compare contents. **Settings → Sync → Verify contents after transfer** controls an independent check of copied data.
 - **Delete Extras** starts off. Turn it on to mirror within the selected scope, including hidden children. Unselected siblings remain outside the scope. Changing either option closes the preview and requires a fresh comparison.
 - **Occupied items** require confirmation that nobody else will write to either tree during the sync. Confirm the exact deletion count separately. An empty source requires an additional confirmation before removing destination contents. Deletions bypass the Trash. Keep a separate backup.
-- **Conflicts**, including a file opposite a directory, block the entire operation. Resolve them and preview again. Whisk preserves symlink text, including dangling targets. It skips special files such as sockets and named pipes and protects the corresponding destination paths.
+- **Update Details** appears when a complete preview contains only changes to details such as dates or permissions. Choosing it confirms that nobody else will write to either folder during the update. File contents stay intact.
+- **Conflicts**, including a file opposite a directory, block the original preview. Resolve them or choose **Skip Conflicts & Review…** when independent changes remain. Whisk compares again and protects conflicting paths, their children, and affected hard links. Check the reduced preview, confirm the omissions, and review any remaining deletions separately. Skipped conflicts appear in the result. Whisk preserves symlink text, including dangling targets. It skips special files such as sockets and named pipes and protects the corresponding destination paths.
 
 ## How PairSync chooses a transfer
 
 The development build uses the Whisk Rust library for local transfers and for transfers with one SSH endpoint. It uses the authenticated SSH connection for control and can install a matching private helper under `~/.local/lib/pairsync/` on the peer. The packaged helper targets Apple silicon Macs. A different platform needs a matching peer build. New profiles enable **Settings → Sync → Use a verified Thunderbolt data connection**. PairSync remembers your choice and uses the direct route only after verifying the bridge.
 
+### First large transfer
+
+1. Choose an empty destination folder on a volume with room for the entire copy and its metadata. Leave **Delete Extras** off. Stop apps that write to the source if you need a consistent snapshot.
+2. Enable **Settings → Sync → Verify contents after transfer**. This adds independent reads and takes extra time. Select the source items, check the arrow and destination, and choose **Copy**.
+3. Keep the originals. Check the completion message and any skipped items in **Show Log**. For a second comparison, turn **Quick Mode** off and preview the same selection. Review any differences before approving another transfer.
+
 ## Follow a transfer
 
 **Show Log** displays the job ID, destination recovery location, and outcome. Receipts report published items, logical bytes, and the full skipped count. PairSync warns when a source item changed or disappeared and keeps the selection for review. The live log shows the last 256 skipped paths and how many earlier entries it omitted. Click the skipped count to page through all recorded paths and types.
 
-**Esc** requests cancellation. **Destination unchanged** means the job stopped before publication and left no private job to inspect. Otherwise a stopped transfer can leave published files. Inspect the destination before starting a fresh preview. PairSync keeps unresolved jobs available for inspection and never retries a failed write on another route.
+**Esc** requests cancellation. **Stopping…** can last several seconds when Whisk needs to check and remove thousands of private files. **Destination unchanged** means the job stopped before publication and left no private job to inspect. Otherwise a stopped transfer can leave published files. Inspect the destination before starting a fresh preview. PairSync keeps unresolved jobs available for inspection and never retries a failed write on another route.
+
+If the receiver runs out of space, check **Show Log**. When PairSync reports **Destination unchanged**, free space on the receiving volume and start a fresh copy with the preserved selection. If it says **Check the destination**, inspect the job first. Leave private recovery files in place.
+
+If the app or peer stops during a folder scan, inspection can show the folder as **Uncertain**. Its inventory and total size are incomplete. Keep its private folder intact. This inspection is read-only.
+
+If a reply is lost, PairSync checks the receipt without repeating the transfer. Only a verified completion clears the outstanding job after a lost reply. The timer includes preparing the selection, comparing, transferring, and refreshing the destination. It pauses while you review or confirm.
 
 Whisk needs private recovery storage on the destination volume outside both trees. On the receiver’s home volume, local jobs and SSH downloads use `~/Library/Application Support/PairSync/Recovery`. SSH uploads use `~/.pairsync-recovery` on the receiving host. On a separate volume, the receiver uses `.pairsync-recovery-<uid>` at the volume root. Choose a destination folder inside that volume and make sure your account can create the private directory. **Show Log** gives the exact location. **Sync → Show Recovery Files** opens local storage, including existing dated archives.
 
 ### Review an interrupted transfer
 
 1. Choose **Sync → Inspect Last Job** or select an earlier attempt under **Sync → Inspect Unresolved Job**. For an upload, reconnect to the receiving account first. Downloads can be inspected offline. If the job is missing from this Mac’s history, open the original destination folder, point the transfer arrow toward it, and choose **Sync → Inspect Job by ID…**. Enter the pending job’s 32 hexadecimal digits from the receiver message or original log.
-2. Check the job ID, destination, recovery folder, published bytes, and item counts against the files on the receiver. If any entries are uncertain, preserve the recovery folder. PairSync blocks acknowledgment.
-3. A pending job keeps subsequent writes to that recovery folder locked. To release the lock after review, check the confirmation and choose **Acknowledge Interruption**. Cancel leaves the lock in place. If the evidence changed or acknowledgment failed, inspect again.
+2. Check the job ID, destination, recovery folder, and affected paths. Compare the expected item with the destination and private copies. The private byte count shows logical sizes. Shared storage, compression, and sparse files affect actual disk usage.
+3. A pending job blocks subsequent writes using that recovery folder. If all entries are accounted for, confirm **Acknowledge Interruption**. If some are uncertain, check the files carefully. When available, **Archive and Release Lock** preserves the evidence and allows a fresh preview. Cancel leaves the lock in place. If the evidence changes, inspect again. Unresolved directory delete protection requires repair before release.
 
-Acknowledgment preserves all private files and visible changes. The job stays incomplete. PairSync won’t resume or undo it. Start a fresh preview for further changes.
+Both actions preserve all private files and visible changes. The job stays incomplete. PairSync won’t resume or undo it. Start a fresh preview for further changes. For an eligible completed job, **Delete Receipt** permanently removes the two logs after confirmation. You lose the ability to inspect that receipt. This operation leaves your destination files and interrupted jobs alone.
+
+If a message identifies `.stage-` entries, leave them in place and check their origin and contents in the receiver’s recovery folder. They block new transfers there and cannot be cleared with a Whisk job ID.
 
 ## Use SSH
 
@@ -117,7 +136,9 @@ Click **SSH**, enter `user@host` or a `~/.ssh/config` alias, then press Return. 
 
 **Prefer Thunderbolt when available** is on by default. Plug in the cable before connecting, then enter the other Mac’s name (for example, `studio.local`). PairSync first logs in normally. If both Macs have active Thunderbolt Bridges on the same IPv4 network, it verifies a direct SSH route to the same Mac and account. A **Thunderbolt** label beside the host shows when PairSync selected that route. Browsing and transfers share the verified route. Reconnect after attaching the cable. If the SSH pane says **This Mac**, disconnect that pane and use a local folder there.
 
-If the check fails, PairSync keeps the original connection. Enter a literal IP address or clear the checkbox in the SSH dialog to use your chosen route. Custom ports, jump hosts, proxies and explicit SSH interface bindings keep their configured routes. To switch after plugging or unplugging the cable, disconnect and reconnect. If a transfer was interrupted, check the destination and preview again.
+If the check fails, PairSync keeps the original connection. Enter a literal IP address or clear the checkbox in the SSH dialog to use your chosen route. Custom ports, jump hosts, proxies, and explicit SSH interface bindings keep their configured routes. To switch after plugging or unplugging the cable, disconnect and reconnect. If a transfer was interrupted, check the destination and preview again.
+
+If browsing works but the Thunderbolt data connection reports **No route to host**, check the cable and **System Settings → Privacy & Security → Local Network** on the Mac running PairSync. To send the data through SSH, turn off **Settings → Sync → Use a verified Thunderbolt data connection** and start a fresh preview. PairSync never replays a transfer automatically.
 
 If a name ending in `.local` fails, check the other Mac’s local hostname under **System Settings → General → Sharing**. A hostname can have a numeric suffix. For an unfamiliar host, confirm its fingerprint with the owner before trusting it. If the identity has changed, stop and investigate. **Details** shows the original message from SSH.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env swift
-// Run against the actual bundle. No test-only switches in the app, global
-// keystrokes, user-chosen transfer paths or changes to accessibility settings.
+// Run a private copy of the packaged app. No test-only switches in the app,
+// global keystrokes, user-chosen transfer paths, or changes to accessibility settings.
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
@@ -48,20 +48,34 @@ extension AXUIElement {
     }
 
     func find(_ name: String) -> AXUIElement? {
-        let identifier = id
-        if identifier == name { return self }
-        // Do not ask SwiftUI to materialize thousands of offscreen rows.
-        if identifier == "review.changes" || identifier == "log.entries" { return nil }
-        if identifier.hasSuffix(".files") && !name.hasPrefix(identifier.dropLast(5) + "item.") { return nil }
-        for child in children {
-            if let result = child.find(name) { return result }
+        // Accessibility children can lead back to an element already seen.
+        // Walk each element once, preserving depth-first order.
+        var pending = [self]
+        var seen = Set<AXUIElement>()
+        while let element = pending.popLast() {
+            guard seen.insert(element).inserted else { continue }
+            let identifier = element.id
+            if identifier == name { return element }
+            // Do not ask SwiftUI to materialize thousands of offscreen rows.
+            if identifier == "review.changes" || identifier == "log.entries" { continue }
+            if identifier.hasSuffix(".files") && !name.hasPrefix(identifier.dropLast(5) + "item.") { continue }
+            pending.append(contentsOf: element.children.reversed())
         }
         return nil
     }
 
     func containsPreviewText(_ expected: String) -> Bool {
-        if role == kAXTextAreaRole { return text.contains(expected) }
-        return children.contains { $0.containsPreviewText(expected) }
+        var pending = [self]
+        var seen = Set<AXUIElement>()
+        while let element = pending.popLast() {
+            guard seen.insert(element).inserted else { continue }
+            if element.role == kAXTextAreaRole {
+                if element.text.contains(expected) { return true }
+            } else {
+                pending.append(contentsOf: element.children.reversed())
+            }
+        }
+        return false
     }
 
     func press() throws {
@@ -158,6 +172,7 @@ struct Window {
     }
 
     func measure(_ label: String, _ work: () throws -> Void) rethrows {
+        FileHandle.standardError.write(Data("Testing • \(label)\n".utf8))
         let start = ProcessInfo.processInfo.systemUptime
         try work()
         let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1_000
@@ -208,19 +223,21 @@ struct Fixture {
     let home = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
         .appendingPathComponent("PairSync-window-\(UUID())", isDirectory: true)
     let large: Bool
+    let streaming: Bool
     let peer: Peer?
     var source: URL { home.appendingPathComponent("1-Input") }
     var target: URL { home.appendingPathComponent("2-Output") }
     var before: [String: String] { large ? [".hidden": "keep"] : ["Report": "old", "Trash": "obsolete"] }
     var incoming: [String: String] {
-        if !large { return ["Add.txt": "added", "Report": "updated"] }
+        if !large && !streaming { return ["Add.txt": "added", "Report": "updated"] }
         return Dictionary(uniqueKeysWithValues: (0..<10_000).map {
             (String(format: "Source %05d.txt", $0), "Row \($0)\n")
         })
     }
 
     func prepare(_ files: [String: String]) throws {
-        for (url, entries) in [(source, files), (target, before)] {
+        let input = streaming ? source.appendingPathComponent("Code") : source
+        for (url, entries) in [(input, files), (target, before)] {
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
             for (name, value) in entries {
@@ -256,7 +273,7 @@ struct Fixture {
                     "Quick Mode should default on")
         try require(try ui.element("review.deleteExtras").attribute(kAXValueAttribute) as? Bool == false,
                     "Delete Extras should default off")
-        if !large {
+        if !large && !streaming {
             try ui.measure("Update menu and automatic checks") {
                 func updateCommand() -> AXUIElement? {
                     guard let bar = ui.app.attribute(kAXMenuBarAttribute),
@@ -331,7 +348,50 @@ struct Fixture {
                 try ui.key(kVK_Return)
             }
             try wait("opening the test source") { ui.main?.find("left.host")?.help == from }
-            _ = try ui.element("left.count", containing: "\(files.count.formatted()) items", seconds: 30)
+            let count = streaming ? "1 item" : "\(files.count.formatted()) items"
+            _ = try ui.element("left.count", containing: count, seconds: 30)
+        }
+
+        if streaming {
+            _ = try ui.element("left.item.Code")
+            try ui.key(kVK_ANSI_1, .maskCommand, focus: "left.files")
+            try ui.key(kVK_Space)
+            _ = try ui.element("left.selected", containing: "1 selected")
+            try ui.element("sync.preview", containing: "Copy 1 item…").press()
+            try require(try ui.element("copy.from").help == from && ui.element("copy.to").help == to,
+                        "Unexpected folder Copy endpoints")
+            try check(target, before)
+            let apply = try ui.element("copy.apply")
+            let start = ProcessInfo.processInfo.systemUptime
+            try apply.press()
+            let pressed = ProcessInfo.processInfo.systemUptime - start
+            let activity = try ui.element("activity")
+            let first = ProcessInfo.processInfo.systemUptime - start
+            let firstTitle = activity.text
+            if !firstTitle.contains("Copying while scanning") {
+                _ = try ui.element("activity", containing: "Copying while scanning")
+            }
+            let streamingAt = ProcessInfo.processInfo.systemUptime - start
+            let progress = try ui.element("transfer.bytes", containing: "scanned")
+            try require(!progress.text.contains("%"), "Unknown total has a percentage")
+            _ = try ui.element("result.title", containing: "Copy completed", seconds: 90)
+            _ = try ui.element("result.detail", containing: "\((files.count + 1).formatted()) items copied")
+            _ = try ui.element("right.item.Code")
+            let listed = ProcessInfo.processInfo.systemUptime - start
+            try require(ui.main?.find("left.selected") == nil, "Folder Copy left the source checked")
+            let receipts = try FileManager.default.contentsOfDirectory(atPath: recovery.path)
+            try require(receipts.filter { $0.hasPrefix(".whisk-complete-") }.count == 1, "Missing Copy receipt")
+            try check(source.appendingPathComponent("Code"), files)
+            try check(target.appendingPathComponent("Code"), files)
+            let names = try FileManager.default.contentsOfDirectory(atPath: target.path)
+            try require(Set(names) == Set(before.keys).union(["Code"]), "Unexpected destination entries")
+            for (name, value) in before {
+                let data = try Data(contentsOf: target.appendingPathComponent(name))
+                try require(data == Data(value.utf8), "Copy changed \(name)")
+            }
+            print(String(format: "Accessibility • press returned %.0f ms, activity %.0f ms, streaming %.0f ms, destination listed %.0f ms",
+                         pressed * 1000, first * 1000, streamingAt * 1000, listed * 1000))
+            return
         }
 
         try ui.key(kVK_ANSI_1, .maskCommand, focus: "left.files")
@@ -529,7 +589,7 @@ struct Fixture {
                     try check(target, before)
                     return
                 }
-                let checkbox = try ui.element("review.deletions", containing: "Delete 1 reviewed")
+                let checkbox = try ui.element("review.deletions", containing: "Delete the reviewed item, even if hidden.")
                 try require(checkbox.attribute(kAXValueAttribute) as? Bool == false, "Deletion approval must start unchecked")
                 try require(apply.attribute(kAXEnabledAttribute) as? Bool == false, "Missing deletion approval")
                 let initial = try layout()
@@ -555,14 +615,20 @@ struct Fixture {
             let field = try ui.element("review.filter")
             if large {
                 var timings = [Double]()
-                for query in ["0", "00", "000", "0000", "00004", "0", "9", "99", "9999"] {
-                    let total = files.keys.filter { $0.contains(query) }.count
+                // Alternate partial and full pages. An unchanged count can
+                // pass the wait before SwiftUI even starts filtering.
+                var previous = min(files.count, 256)
+                for query in ["000", "0", "0000", "00", "00004", "9", "999", "99", "9999"] {
+                    let shown = min(files.keys.filter { $0.contains(query) }.count, 256)
+                    try require(shown != previous, "Filter \(query) cannot distinguish the preceding page")
                     let start = ProcessInfo.processInfo.systemUptime
                     try field.fill(query)
                     try wait("filter \(query)") {
-                        ui.main?.find("review.matches")?.text.contains("\(min(total, 256).formatted()) shown · Page 1") == true
+                        guard let text = ui.main?.find("review.matches")?.text else { return false }
+                        return text.trimmingCharacters(in: .whitespaces).hasPrefix("\(shown.formatted()) shown · Page 1")
                     }
                     timings.append((ProcessInfo.processInfo.systemUptime - start) * 1_000)
+                    previous = shown
                 }
                 print(String(format: "Nine verified searches • median %.0f ms, slowest %.0f ms",
                              timings.sorted()[4], timings.max() ?? 0))
@@ -585,7 +651,12 @@ struct Fixture {
         _ = try ui.element("log.follow")
         if !large {
             try review()
-            try ui.element("review.deleteExtras").press()
+            // The main window has the same toggle, disabled behind the sheet.
+            guard let sheet = ui.main?.children.first(where: { $0.role == kAXSheetRole }),
+                  let toggle = sheet.find("review.deleteExtras") else {
+                throw Failure("Missing Delete Extras in the review sheet")
+            }
+            try toggle.press()
             try wait("invalidating review") { ui.main?.find("review.filter") == nil }
             try check(target, before)
         }
@@ -649,7 +720,8 @@ struct Fixture {
                             "Refusing to copy between unexpected endpoints")
                 try ui.element("copy.dontAskAgain").press()
                 try ui.element("copy.apply").press()
-                _ = try ui.element("result.title", containing: "Sync completed", seconds: 60)
+                _ = try ui.element("result.title", containing: "Copy completed", seconds: 60)
+                _ = try ui.element("result.detail", containing: "1 item copied")
                 try check(target, before.merging(["Add.txt": "added"]) { _, value in value })
                 try ui.element("settings").press()
                 let confirm = try ui.element("settings.confirmNewCopies")
@@ -674,22 +746,58 @@ struct Fixture {
     }
 }
 
+// HOME isolates the files, but cfprefsd can still share the installed
+// app's settings and last-job locator. Give each test its own defaults domain.
+func windowBundle(_ original: URL, in directory: URL, id: String) throws -> URL {
+    func runTool(_ tool: String, _ arguments: [String]) throws {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/" + tool)
+        task.arguments = arguments
+        try task.run()
+        task.waitUntilExit()
+        try require(task.terminationStatus == 0, "\(tool) failed preparing the test bundle")
+    }
+    let app = directory.appendingPathComponent("PairSync.app")
+    let plist = app.appendingPathComponent("Contents/Info.plist")
+    try runTool("codesign", ["--verify", "--deep", "--strict", original.path])
+    try FileManager.default.copyItem(at: original, to: app)
+    try require(plist.resolvingSymlinksInPath().path == plist.path, "Unexpected test bundle layout")
+    try runTool("plutil", ["-replace", "CFBundleIdentifier", "-string", id, plist.path])
+    try runTool("codesign", ["--force", "--sign", "-", "--identifier", id, app.path])
+    try runTool("codesign", ["--verify", "--deep", "--strict", app.path])
+    try require(Bundle(url: app)?.bundleIdentifier == id, "Expected an isolated test bundle")
+    return app
+}
+
 @MainActor
 func run() async throws {
     let args = CommandLine.arguments.dropFirst()
     let large = args.contains("--large")
-    let paths = args.filter { $0 != "--large" }
-    try require(paths.count <= 1, "Usage: Scripts/test-window.swift [--large] [path/to/PairSync.app]")
+    let streaming = args.contains("--stream")
+    let paths = args.filter { $0 != "--large" && $0 != "--stream" }
+    try require(paths.count <= 1 && !(large && streaming),
+                "Usage: Scripts/test-window.swift [--large | --stream] [path/to/PairSync.app]")
     let url = URL(fileURLWithPath: paths.first ?? "dist/PairSync.app").standardizedFileURL
     let id = "com.pairsync.app"
     try require(Bundle(url: url)?.bundleIdentifier == id, "Build the app first with Scripts/build-app.sh")
     try require(AXIsProcessTrusted(), "This test needs Accessibility permission for the terminal running it.")
+    let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+    try require(session?[kCGSessionOnConsoleKey] as? Bool == true &&
+                session?["CGSSessionScreenIsLocked"] as? Bool != true,
+                "This test needs an unlocked foreground desktop.")
+    // This default applies only to AX calls made by this test process.
+    try require(AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 2) == .success,
+                "Cannot set the window test's Accessibility timeout.")
     try require(NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty,
                 "Quit PairSync before running the window test.")
     let peer = ProcessInfo.processInfo.environment["PAIRSYNC_TEST_PEER"].map { Peer(name: $0) }
-    try require(peer == nil || !large, "Run the large local test separately from the SSH test")
-    let fixture = Fixture(large: large, peer: peer)
+    try require(peer == nil || !(large || streaming), "Run the large local tests separately from the SSH test")
+    let fixture = Fixture(large: large, streaming: streaming, peer: peer)
     let files = fixture.incoming
+    let testID = "com.pairsync.window-test." + UUID().uuidString
+    let directory = fixture.home.deletingLastPathComponent().appendingPathComponent(testID)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                            attributes: [.posixPermissions: 0o700])
     var launched: NSRunningApplication?
     var remotePath: String?
     defer {
@@ -713,9 +821,13 @@ func run() async throws {
             launched.terminate()
             try? wait("test app to quit", seconds: 5, until: stopped)
         }
-        if stopped() { try? FileManager.default.removeItem(at: fixture.home) }
-        else { print("Fixture retained at \(fixture.home.path)") }
+        if stopped() {
+            UserDefaults.standard.removePersistentDomain(forName: testID)
+            try? FileManager.default.removeItem(at: directory)
+            try? FileManager.default.removeItem(at: fixture.home)
+        } else { print("Fixture retained at \(fixture.home.path)") }
     }
+    let isolated = try windowBundle(url.resolvingSymlinksInPath(), in: directory, id: testID)
     try fixture.prepare(files)
     remotePath = try peer?.create()
     let config = NSWorkspace.OpenConfiguration()
@@ -723,12 +835,15 @@ func run() async throws {
     var environment = ["HOME": fixture.home.path, "CFFIXED_USER_HOME": fixture.home.path]
     environment["LLVM_PROFILE_FILE"] = ProcessInfo.processInfo.environment["LLVM_PROFILE_FILE"]
     config.environment = environment
-    let process = try await NSWorkspace.shared.openApplication(at: url, configuration: config)
+    let process = try await NSWorkspace.shared.openApplication(at: isolated, configuration: config)
+    try require(process.bundleIdentifier == testID && process.bundleURL?.resolvingSymlinksInPath().path == isolated.path,
+                "Refusing to send events to another app")
     launched = process
     print("Testing PairSync pid \(process.processIdentifier)")
     let ui = Window(process: process, app: AXUIElementCreateApplication(process.processIdentifier))
     try fixture.exercise(ui, files: files, peerPath: remotePath)
-    print("PASS • Cancellation, Whisk sync, and receiver receipt verified")
+    print(streaming ? "PASS • Streaming Copy and receiver receipt verified" :
+          "PASS • Cancellation, Whisk sync, and receiver receipt verified")
 }
 
 do {

@@ -207,9 +207,13 @@ private extension XCTestCase {
             XCTAssertEqual(copy.request.remote?.route, route)
             XCTAssertEqual(copy.request.remote?.direction, root.host == nil ? nil : outbound ? "push" : "pull")
             XCTAssertEqual(copy.summary.counts, ["Add": entries])
+            let stream = try await plan.preview(intent: .copy, thunderbolt: direct, streamCopy: true)
+            XCTAssertTrue(stream.summary.streaming)
+            XCTAssertEqual(stream.rows.map(\.path), ["Desktop"])
+            XCTAssertEqual(stream.request.remote?.route, route)
             let bridge = direct ? try XCTUnwrap(root.host?.ssh.thunderbolt) : nil
             let before = if let bridge { try await bridgeBytes(bridge, outbound: outbound) } else { Int64(0) }
-            let receipt = try await apply(copy, recovery: history)
+            let receipt = try await apply(stream, recovery: history)
             if let bridge {
                 let after = try await bridgeBytes(bridge, outbound: outbound)
                 XCTAssertGreaterThanOrEqual(after - before, Int64(denseBytes), direction.label)

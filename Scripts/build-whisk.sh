@@ -14,6 +14,15 @@ export MACOSX_DEPLOYMENT_TARGET=27.0
 cargo build --locked --release --lib --bin whisk-engine --manifest-path "$whisk_src/Cargo.toml" --target-dir "$whisk_target"
 helper="$whisk_target/release/whisk-engine"
 archive="$whisk_target/release/libwhisk.a"
+whisk_header="$whisk_src/include/whisk.h"
+whisk_header_sha=$(shasum -a 256 "$whisk_header" | cut -d' ' -f1)
+whisk_revision=unknown
+if [[ -e "$whisk_src/.git" ]]; then
+    whisk_revision=$(git -C "$whisk_src" rev-parse --verify HEAD)
+    if [[ -n "$(git -C "$whisk_src" status --porcelain)" ]]; then
+        whisk_revision="$whisk_revision (modified)"
+    fi
+fi
 
 # Query the Rust library. Never infer a private protocol revision
 # from the package version or accept the helper as its own reference.
@@ -27,7 +36,7 @@ engine_protocol=$(
     done
     rustc --edition 2021 --extern "whisk=$whisk_target/release/libwhisk.rlib" \
         "${search[@]}" Scripts/whisk-protocol.rs -o "$probe/protocol" || exit 1
-    "$probe/protocol"
+    "$probe/protocol" "$whisk_header"
 )
 verify_helper() {
     [[ -n "$engine_protocol" && "$(lipo -archs "$1")" == arm64 &&

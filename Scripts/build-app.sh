@@ -73,12 +73,16 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Framewor
 cp "$bin/PairSync" "$app/Contents/MacOS/"
 cp "$helper" "$app/Contents/MacOS/whisk"
 cp Resources/Info.plist "$app/Contents/"
+plutil -insert WhiskRevision -string "$whisk_revision" "$app/Contents/Info.plist"
+plutil -insert WhiskHeaderSHA256 -string "$whisk_header_sha" "$app/Contents/Info.plist"
+plutil -insert WhiskEngineProtocol -string "$engine_protocol" "$app/Contents/Info.plist"
 cp Resources/AppIcon.icns "$app/Contents/Resources/"
 # AppKit displays this resource below the version in the standard About panel.
 # A source archive inside another checkout must not inherit its parent's ID.
 if [[ -e .git ]] && revision=$(git rev-parse --verify --short=7 HEAD 2>/dev/null); then
     changes=$(git status --porcelain)
     if [[ -n "$changes" ]]; then revision="$revision (modified)"; fi
+    plutil -insert PairSyncRevision -string "$revision" "$app/Contents/Info.plist"
     # Match the version label: 10-point system font and adaptive control text.
     cat > "$app/Contents/Resources/Credits.rtf" <<EOF
 {\rtf1\ansi\cocoartf2908{\fonttbl{\f0\fnil .AppleSystemUIFont;}}

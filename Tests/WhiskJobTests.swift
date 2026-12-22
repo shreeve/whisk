@@ -119,6 +119,68 @@ final class WhiskJobTests: XCTestCase {
         try await waitFor { !ws.isWorking }
         XCTAssertNil(ws.error)
         XCTAssertEqual(ws.status, "Whisk job completed")
+        ws.dismissSheet(id: try XCTUnwrap(ws.sheet).id)
+
+        // Only fill the script's disposable 256 MB image. The receiver must
+        // be able to stop mid-stream without taking down the native caller.
+        let fm = FileManager.default
+        let volume = try fm.attributesOfFileSystem(forPath: mount)
+        guard let capacity = volume[.systemSize] as? NSNumber, capacity.uint64Value <= 300_000_000 else {
+            throw UserError("Expected the small disposable test image.")
+        }
+        try requireFixtureSpace(ws.left.path, bytes: 540_000_000)
+        let path = ws.left.path + "/oversized"
+        XCTAssertTrue(fm.createFile(atPath: path, contents: nil))
+        let file = try FileHandle(forWritingTo: URL(fileURLWithPath: path))
+        let block = Data(repeating: 0x31, count: 1_000_000)
+        // Leave more unsent data than can fit in either endpoint's buffers.
+        for _ in 0..<540 { try file.write(contentsOf: block) }
+        try file.close()
+        try write(ws.left.path + "/queued", "queued after oversized")
+        let tree = ws.left.path + "/Code"
+        try createFolder(tree)
+        try write(tree + "/a", "private")
+        try fm.copyItem(atPath: path, toPath: tree + "/oversized")
+        try write(tree + "/queued", "queued after oversized")
+        ws.left.refresh()
+        try await waitFor { ws.canPreview }
+        let oversized = try XCTUnwrap(ws.left.items.first { $0.name == "oversized" })
+        let queued = try XCTUnwrap(ws.left.items.first { $0.name == "queued" })
+        let folder = try XCTUnwrap(ws.left.items.first { $0.name == "Code" })
+        for selection in [[oversized], [oversized, queued], [folder]] {
+            ws.left.deselectAll()
+            for item in selection { ws.left.toggle(item) }
+            ws.copySelection(skippingConfirmation: true)
+            try await waitFor(seconds: 60) { !ws.isWorking && ws.right.isReady }
+            let failed = try XCTUnwrap(ws.transferResult)
+            XCTAssertFalse(failed.verified)
+            XCTAssertTrue(failed.unpublished, ws.error ?? ws.status)
+            XCTAssertTrue(ws.error?.localizedCaseInsensitiveContains("space") == true, ws.error ?? ws.status)
+            XCTAssertEqual(ws.lastJob, record)
+            XCTAssertTrue(ws.outstandingJobs.isEmpty)
+            XCTAssertEqual(ws.left.selection.count, selection.count)
+            XCTAssertFalse(fm.fileExists(atPath: dst + "/oversized"))
+            XCTAssertFalse(fm.fileExists(atPath: dst + "/queued"))
+            XCTAssertFalse(fm.fileExists(atPath: dst + "/Code"))
+            XCTAssertEqual(try String(contentsOfFile: dst + "/upload", encoding: .utf8), "over ssh")
+            XCTAssertFalse(try fm.contentsOfDirectory(atPath: record.recovery).contains { $0.contains(failed.id) })
+            try XCTUnwrap(ws.right.remote?.master).check()
+            ws.error = nil
+        }
+        // A new explicit copy should work over the same pinned login.
+        ws.left.deselectAll()
+        ws.left.toggle(queued)
+        ws.copySelection(skippingConfirmation: true)
+        try await waitFor { !ws.isWorking && ws.right.isReady }
+        XCTAssertTrue(try XCTUnwrap(ws.transferResult).verified, ws.error ?? ws.status)
+        XCTAssertEqual(try String(contentsOfFile: dst + "/queued", encoding: .utf8), "queued after oversized")
+    }
+
+    private func requireFixtureSpace(_ path: String, bytes: UInt64) throws {
+        let info = try FileManager.default.attributesOfFileSystem(forPath: path)
+        guard let free = info[.systemFreeSize] as? NSNumber, free.uint64Value >= bytes + 1_000_000_000 else {
+            throw UserError("Insufficient local space for the test fixture and a 1 GB reserve.")
+        }
     }
 
     func testSSHCopyAcrossLargeFileBoundary() async throws {
@@ -128,6 +190,7 @@ final class WhiskJobTests: XCTestCase {
         let remote = ws.destination.path
         let block = Data((0..<65536).map { UInt8(truncatingIfNeeded: $0) })
         let boundary = 268_435_456
+        try requireFixtureSpace(root, bytes: UInt64(6 * boundary))
         let names = ["below", "above"]
         for (name, length) in zip(names, [boundary - 1, boundary + 1]) {
             let file = root + "/" + name
@@ -151,6 +214,59 @@ final class WhiskJobTests: XCTestCase {
             for name in names {
                 let target = (push ? remote : back) + "/" + name
                 XCTAssertTrue(FileManager.default.contentsEqual(atPath: root + "/" + name, andPath: target))
+            }
+        }
+    }
+
+    func testStreamingFolderProgressThroughDestinationRefresh() async throws {
+        let (ws, _, _) = try await fixture()
+        defer { ws.stop() }
+        let tree = ws.source.path + "/Code"
+        try createFolder(tree)
+        for n in 0..<32 {
+            try createFolder(tree + "/p\(n)")
+            for file in 0..<64 { try write(tree + "/p\(n)/f\(file)", "copy") }
+        }
+        ws.source.refresh()
+        try await waitFor { ws.canPreview }
+        ws.source.toggle(try XCTUnwrap(ws.source.items.first { $0.name == "Code" }))
+        let start = ContinuousClock.now
+        ws.copySelection(skippingConfirmation: true)
+        var first: Duration?
+        var firstBytes: Duration?
+        try await waitFor(seconds: 90) {
+            if let p = ws.transferProgress {
+                first = first ?? (ContinuousClock.now - start)
+                if p.phase == .streaming && p.processed > 0 && firstBytes == nil {
+                    firstBytes = .now - start
+                    XCTAssertNil(p.fraction)
+                    XCTAssertEqual(p.published, 0)
+                    XCTAssertEqual(ws.transfer?.summary.streaming, true)
+                    XCTAssertEqual(ws.lastJob?.id, ws.outstandingJobs.last?.id)
+                    XCTAssertNotNil(ws.lastJob)
+                }
+            }
+            return !ws.isWorking && ws.destination.isReady
+        }
+        let result = try XCTUnwrap(ws.transferResult, ws.error ?? ws.status)
+        XCTAssertTrue(result.verified, ws.error ?? ws.status)
+        XCTAssertEqual(result.bytes, 8192)
+        XCTAssertEqual(result.receipt?.published, 2081)
+        XCTAssertEqual(result.title, "Copy completed")
+        XCTAssertEqual(ws.status, result.title)
+        XCTAssertTrue(result.detail.hasSuffix("\(2081.formatted()) items copied"), result.detail)
+        XCTAssertFalse(result.detail.contains("0 uncertain"))
+        let elapsed = try XCTUnwrap(result.listingElapsed)
+        XCTAssertGreaterThanOrEqual(elapsed, result.receiptElapsed)
+        XCTAssertTrue(ws.destination.items.contains { $0.name == "Code" })
+        XCTAssertTrue(ws.outstandingJobs.isEmpty)
+        let initial = try XCTUnwrap(first)
+        let copying = try XCTUnwrap(firstBytes)
+        print("WORKSPACE streaming first=\(initial) bytes=\(copying) receipt=\(result.receiptElapsed) refresh=\(elapsed)")
+        for n in 0..<32 {
+            for file in 0..<64 {
+                let path = ws.destination.path + "/Code/p\(n)/f\(file)"
+                XCTAssertEqual(try String(contentsOfFile: path, encoding: .utf8), "copy")
             }
         }
     }
@@ -187,6 +303,10 @@ final class WhiskJobTests: XCTestCase {
         let result = try XCTUnwrap(ws.transferResult, ws.error ?? ws.status)
         XCTAssertTrue(result.verified)
         XCTAssertNotEqual(previous, ws.destination.revision)
+        let listingTime = try XCTUnwrap(result.listingElapsed)
+        XCTAssertGreaterThanOrEqual(listingTime, result.receiptElapsed)
+        XCTAssertEqual(result.elapsed, listingTime)
+        XCTAssertLessThanOrEqual(listingTime, (end - start) / .seconds(1))
         XCTAssertEqual(Set(ws.destination.items.map(\.name)), Set(names))
         XCTAssertEqual(result.bytes, Int64(names.count * payload.count))
         XCTAssertNil(ws.transferProgress)
@@ -284,7 +404,8 @@ final class WhiskJobTests: XCTestCase {
         let result = try XCTUnwrap(ws.transferResult, ws.error ?? ws.status)
         XCTAssertTrue(result.verified)
         XCTAssertEqual(result.skippedCount, 1025)
-        XCTAssertEqual(result.title, "Sync completed with skips")
+        XCTAssertEqual(result.title, "Copy completed with skips")
+        XCTAssertTrue(result.detail.hasSuffix("2 items copied"), result.detail)
         XCTAssertFalse(result.needsAttention)
         XCTAssertFalse(result.detail.contains("changed or disappeared"))
         XCTAssertEqual(result.skippedItems.count, 256)
@@ -311,6 +432,43 @@ final class WhiskJobTests: XCTestCase {
                 rows += page
             }
             XCTAssertEqual(rows, (0..<1025).map { SkippedItem(path: String(format: "tree/%04d", $0), kind: .pipe) })
+            if inspect {
+                do {
+                    _ = try await report.job.recoveryInfo()
+                    XCTFail("Closing a completed inspection must retire recovery authority")
+                } catch {}
+            }
+        }
+        let record = try XCTUnwrap(ws.lastJob)
+        for dispose in [false, true] {
+            ws.inspectJob(record, manageCompleted: true)
+            try await waitFor { !ws.isWorking }
+            let review = try XCTUnwrap(ws.interruption, ws.error ?? ws.status)
+            XCTAssertEqual(review.operation, .dispose)
+            if dispose {
+                ws.manage(review, operation: .dispose, confirmed: true)
+                try await waitFor { !ws.isWorking }
+                XCTAssertNil(ws.lastJob)
+            } else {
+                ws.dismissSheet(id: review.id)
+                XCTAssertEqual(ws.lastJob, record)
+            }
+            XCTAssertNil(ws.sheet)
+            XCTAssertNil(ws.error)
+            let history = try XCTUnwrap(ws.log.skippedReport)
+            do {
+                var rows = [SkippedItem]()
+                for offset in stride(from: 0, to: 1025, by: 256) {
+                    rows += try await history.job.skippedPage(offset: offset, limit: 256)
+                }
+                XCTAssertEqual(rows, (0..<1025).map { SkippedItem(path: String(format: "tree/%04d", $0), kind: .pipe) })
+            } catch {
+                XCTFail("Skipped history unavailable after \(dispose ? "disposal" : "dismissal"): \(error)")
+            }
+            do {
+                try await history.job.disposeCompleted(id: record.id, confirmed: true)
+                XCTFail("History must never authorize receipt deletion")
+            } catch {}
         }
         ws.log.clear()
         XCTAssertNil(ws.log.skippedReport)
@@ -403,12 +561,30 @@ final class WhiskJobTests: XCTestCase {
             let pending = expected + "/.whisk-transaction"
             let archive = expected + "/.whisk-interrupted-" + record.id
             let complete = expected + "/.whisk-complete-" + record.id
-            // Recreate an interruption between publishing two hard links,
-            // before the installed log is flushed. Keep the real intent and inodes.
+            // Stop after both aliases have recorded versions, before receipt rename.
             try fm.moveItem(atPath: complete, toPath: pending)
             defer {
                 if fm.fileExists(atPath: pending) { try? fm.moveItem(atPath: pending, toPath: archive) }
             }
+            ws.inspectLastJob()
+            try await waitFor { !ws.isWorking }
+            let recorded = try XCTUnwrap(ws.interruption, ws.error ?? ws.status)
+            XCTAssertTrue(recorded.canAcknowledge)
+            XCTAssertEqual(recorded.receipt.published, 2)
+            XCTAssertEqual(recorded.receipt.uncertain, 0)
+            XCTAssertFalse(recorded.receipt.complete)
+            ws.acknowledge(recorded, confirmed: false)
+            XCTAssertEqual(ws.interruption?.id, recorded.id)
+            ws.acknowledge(recorded, confirmed: true)
+            try await waitFor { !ws.isWorking }
+            XCTAssertNil(ws.error)
+            XCTAssertNil(ws.interruption)
+            XCTAssertFalse(ws.outstandingJobs.contains(record))
+            XCTAssertEqual(try FileID.read(visible), try FileID.read(visible + "2"))
+
+            // Recreate the earlier stop between renames with no installed
+            // version. Both aliases share the unverified change time.
+            try fm.moveItem(atPath: archive, toPath: pending)
             try Data().write(to: URL(fileURLWithPath: pending + "/installed"))
             try fm.moveItem(atPath: visible + "2", toPath: pending + "/1")
             let slot = try XCTUnwrap(FileID.read(pending + "/1"))
@@ -455,7 +631,8 @@ final class WhiskJobTests: XCTestCase {
                 fresh.inspectJob(id: record.id, prompt: prompt)
                 try await waitFor { !fresh.isWorking }
                 XCTAssertEqual(fresh.interruption?.record, record, fresh.error ?? fresh.status)
-                XCTAssertEqual(fresh.interruption?.canAcknowledge, true)
+                XCTAssertEqual(fresh.interruption?.canAcknowledge, false)
+                XCTAssertEqual(fresh.interruption?.operation, .archive)
                 XCTAssertTrue(fresh.outstandingJobs.contains(record))
                 XCTAssertEqual(fresh.outstandingJobs.map(\.id), [record.id])
                 XCTAssertEqual(try FileID.read(pending + "/1"), slot)
@@ -464,12 +641,20 @@ final class WhiskJobTests: XCTestCase {
             ws.inspectLastJob()
             try await waitFor { !ws.isWorking }
             let first = try XCTUnwrap(ws.interruption, ws.error ?? ws.status)
-            XCTAssertTrue(first.canAcknowledge)
+            XCTAssertFalse(first.canAcknowledge)
+            XCTAssertEqual(first.operation, .archive)
             XCTAssertTrue(ws.locked)
-            XCTAssertEqual(first.receipt.published, 1)
-            XCTAssertEqual(first.receipt.staged, 1)
+            XCTAssertEqual(first.receipt.published, 0)
+            XCTAssertEqual(first.receipt.staged, 0)
+            XCTAssertEqual(first.receipt.uncertain, 2)
+            let evidence = try await first.job.recoveryPage(offset: 0, limit: 2)
+            XCTAssertEqual(evidence.map(\.state), ["Uncertain", "Uncertain"])
+            XCTAssertEqual(evidence.map(\.path), [name, name + "2"])
+            XCTAssertEqual(evidence.map(\.slot), [nil, "1"])
+            XCTAssertEqual(evidence.map(\.live), [13, nil])
+            XCTAssertEqual(evidence.map(\.retained), [nil, 13])
             XCTAssertFalse(first.receipt.complete)
-            ws.acknowledge(first, confirmed: false)
+            ws.manage(first, operation: .archive, confirmed: false)
             XCTAssertEqual(ws.interruption?.id, first.id)
             ws.dismissSheet(id: first.id)
             XCTAssertEqual(try FileID.read(pending + "/1"), slot)
@@ -480,7 +665,10 @@ final class WhiskJobTests: XCTestCase {
             try await waitFor { !ws.isWorking }
             let ambiguous = try XCTUnwrap(ws.interruption, ws.error ?? ws.status)
             XCTAssertFalse(ambiguous.canAcknowledge)
-            XCTAssertEqual(ambiguous.receipt.uncertain, 1)
+            XCTAssertEqual(ambiguous.receipt.uncertain, 2)
+            let changed = try await ambiguous.job.recoveryPage(offset: 1, limit: 1)
+            XCTAssertEqual(changed.first?.live, 9)
+            XCTAssertEqual(changed.first?.retained, 13)
             ws.acknowledge(ambiguous, confirmed: true)
             XCTAssertEqual(ws.interruption?.id, ambiguous.id)
             XCTAssertEqual(try String(contentsOfFile: visible + "2", encoding: .utf8), "unrelated")
@@ -490,9 +678,11 @@ final class WhiskJobTests: XCTestCase {
             ws.inspectLastJob()
             try await waitFor { !ws.isWorking }
             let current = try XCTUnwrap(ws.interruption, ws.error ?? ws.status)
-            ws.acknowledge(first, confirmed: true)
+            ws.manage(first, operation: .archive, confirmed: true)
             XCTAssertEqual(ws.interruption?.id, current.id)
             ws.acknowledge(current, confirmed: true)
+            XCTAssertEqual(ws.interruption?.id, current.id)
+            ws.manage(current, operation: .archive, confirmed: true)
             try await waitFor { !ws.isWorking }
             XCTAssertNil(ws.error)
             XCTAssertNil(ws.transferResult)
@@ -509,6 +699,8 @@ final class WhiskJobTests: XCTestCase {
             try await waitFor { !ws.isWorking }
             let archived = try XCTUnwrap(ws.interruption, ws.error ?? ws.status)
             XCTAssertFalse(archived.canAcknowledge)
+            XCTAssertTrue(archived.info.archived)
+            XCTAssertNil(archived.operation)
             XCTAssertFalse(archived.receipt.complete)
             ws.dismissSheet(id: archived.id)
         }

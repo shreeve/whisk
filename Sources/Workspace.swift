@@ -4,26 +4,30 @@ import Observation
 enum Activity: String {
     case idle = "Ready"
     case previewing = "Preparing preview…"
+    case preparingCopy = "Preparing copy…"
     case planning = "Planning sync…"
     case inspectingJob = "Inspecting Whisk job…"
-    case acknowledging = "Acknowledging interruption…"
+    case acknowledging = "Updating recovery files…"
     case transferring = "Syncing…"
     case stopping = "Stopping…"
     case inspecting = "Checking item…"
     case deleting = "Removing item…"
 
-    var canCancel: Bool { [.previewing, .planning, .transferring, .inspectingJob].contains(self) }
+    var isPreparing: Bool { self == .previewing || self == .preparingCopy || self == .planning }
+    var canCancel: Bool { isPreparing || self == .transferring || self == .inspectingJob }
 }
 
 enum SyncIntent {
     case preview, copy, syncNow
+
+    var actionName: String { self == .copy ? "Copy" : "Sync" }
 
     static let quickHint = "Option-click skips review for additions. Changes to existing items require review on every connection."
 
     func actionTitle(count: Int, quick: Bool) -> String {
         if count == 0 { return quick ? "Sync Folder Now…" : "Sync Folder…" }
         let items = count == 1 ? "1 item" : "\(count.formatted()) items"
-        return (self == .copy ? "Copy " : "Sync ") + items + (quick ? "" : "…")
+        return "\(actionName) " + items + (quick ? "" : "…")
     }
 }
 
@@ -34,6 +38,7 @@ struct SyncPrompt: Identifiable {
     let items: [FileItem]
     let leftRevision: UUID
     let rightRevision: UUID
+    let preparationTime: Duration
 }
 
 struct InspectionPrompt: Identifiable {
@@ -85,12 +90,16 @@ final class Workspace {
     }
     private(set) var activity = Activity.idle
     private(set) var transfer: WhiskReview?
-    var transferBytes: Int64? { transferProgress?.bytes ?? transfer?.summary.bytes }
+    var transferBytes: Int64? {
+        if transferProgress?.phase == .streaming { return nil }
+        return transferProgress?.bytes ?? transfer?.summary.bytes
+    }
     private(set) var transferProgress: WhiskProgress?
     private(set) var transferRate: String?
     private var result: TransferResult?
     private(set) var statusNeedsAttention = false
     private(set) var started = Date()
+    @ObservationIgnored private var operationStart = ContinuousClock.now
     private(set) var status = "Ready"
     private(set) var direction = SyncDirection.leftToRight
     var error: String?
@@ -133,7 +142,7 @@ final class Workspace {
             status = "Settings changed • Preview again"
         default: break
         }
-        if activity == .previewing || activity == .planning { cancel() }
+        if activity.isPreparing { cancel() }
     }
     var confirmNewCopies: Bool {
         didSet { defaults.set(confirmNewCopies, forKey: "confirmNewCopies") }
@@ -221,6 +230,7 @@ final class Workspace {
     }
 
     private func start(direction requested: SyncDirection?, intent: SyncIntent, skippingConfirmation: Bool = false) {
+        let begin = ContinuousClock.now
         guard canPreview else { return }
         result = nil
         if let requested { direction = requested }
@@ -231,9 +241,10 @@ final class Workspace {
                                     mode: mode(for: intent), scope: scope, direction: direction, checksum: checksum)
             if scope == .folder || (intent == .copy && confirmNewCopies && !skippingConfirmation) {
                 sheet = .prompt(SyncPrompt(plan: plan, intent: intent, items: items,
-                                           leftRevision: left.revision, rightRevision: right.revision))
+                                           leftRevision: left.revision, rightRevision: right.revision,
+                                           preparationTime: .now - begin))
             } else {
-                prepareReview(plan, intent: intent)
+                prepareReview(plan, intent: intent, since: begin)
             }
         } catch {
             self.error = error.localizedDescription
@@ -255,19 +266,25 @@ final class Workspace {
 
     func confirm(_ presented: SyncPrompt, dontAskAgain: Bool = false) {
         guard case .prompt(let prompt) = sheet, prompt.id == presented.id else { return }
+        let start = ContinuousClock.now - prompt.preparationTime
         sheet = nil
         guard !locked, matches(prompt.plan, intent: prompt.intent, leftID: prompt.leftRevision, rightID: prompt.rightRevision) else {
             error = "The folders or settings changed. Review the transfer again."
             return
         }
         if prompt.intent == .copy && dontAskAgain { confirmNewCopies = false }
-        prepareReview(prompt.plan, intent: prompt.intent)
+        prepareReview(prompt.plan, intent: prompt.intent, since: start)
     }
 
-    private func prepareReview(_ plan: SyncPlan, intent: SyncIntent) {
+    private func prepareReview(_ plan: SyncPlan, intent: SyncIntent, since start: ContinuousClock.Instant) {
         let leftID = left.revision, rightID = right.revision
         let verify = verifyContents
-        launch(intent == .preview ? .previewing : .planning) {
+        let preparation: Activity = switch intent {
+        case .copy: .preparingCopy
+        case .preview: .previewing
+        case .syncNow: .planning
+        }
+        launch(preparation, since: start) {
             try Task.checkCancellation()
             self.log.append((intent == .preview ? "Preview" : intent == .copy ? "Copy" : "Quick sync") + " • " + plan.title)
             self.log.append("\(plan.source.label.displayPath) → \(plan.destination.label.displayPath)")
@@ -285,14 +302,23 @@ final class Workspace {
         } catch { self.error = error.localizedDescription }
     }
 
+    var lastJob: WhiskRecord? {
+        (defaults.dictionary(forKey: "lastWhiskJob") as? [String: String]).flatMap(WhiskRecord.init(saved:))
+    }
+
     func inspectLastJob() {
         guard !locked else { return }
-        guard let saved = defaults.dictionary(forKey: "lastWhiskJob") as? [String: String],
-              let record = WhiskRecord(saved: saved) else {
+        guard let record = lastJob else {
             error = "There is no saved Whisk job to inspect."
             return
         }
         inspectJob(record)
+    }
+
+    func manageLastJob(_ prompt: InspectionPrompt) {
+        guard case .inspection(let current) = sheet, current.id == prompt.id, let record = lastJob else { return }
+        sheet = nil
+        inspectJob(record, manageCompleted: true)
     }
 
     func requestInspection() {
@@ -308,7 +334,7 @@ final class Workspace {
             error = "Check the destination and enter the 32-digit hexadecimal job ID again."
             return
         }
-        inspect(id: id.lowercased(), target: current.target, saved: nil)
+        inspect(id: id.lowercased(), target: current.target, saved: nil, manageCompleted: true)
     }
 
     private func receiver(_ record: WhiskRecord) throws -> SyncEndpoint {
@@ -326,16 +352,18 @@ final class Workspace {
         return SyncEndpoint(host: host, dir: record.destination)
     }
 
-    func inspectJob(_ record: WhiskRecord) {
+    func inspectJob(_ record: WhiskRecord, manageCompleted: Bool = false) {
         guard !locked else { return }
         do {
-            inspect(id: record.id, target: try receiver(record), saved: record)
+            inspect(id: record.id, target: try receiver(record), saved: record, manageCompleted: manageCompleted)
         } catch {
             self.error = error.localizedDescription
         }
     }
 
-    private func inspect(id: String, target: SyncEndpoint, saved: WhiskRecord?) {
+    private func inspect(id: String, target: SyncEndpoint, saved: WhiskRecord?, manageCompleted: Bool) {
+        // A saved locator alone cannot distinguish Copy from Sync.
+        let intent = result?.id == id && result?.destination == target ? result?.intent : nil
         launch(.inspectingJob) {
             let job = try WhiskJob()
             let storage: String
@@ -351,41 +379,78 @@ final class Workspace {
             self.log.isVisible = true
             self.log.append("Whisk job \(id) • \(target.label.displayPath) • \(storage.displayPath)")
             let receipt = try await job.inspect(target, recovery: storage, id: id, helper: self.whiskExecutable)
+            let info = try await job.recoveryInfo()
             try Task.checkCancellation()
-            self.status = receipt.complete
-                ? (receipt.skippedCount == 0 ? "Whisk job completed" : receipt.completionTitle)
-                : "Incomplete Whisk job • Check the destination"
-            self.statusNeedsAttention = !receipt.complete || receipt.sourceChanged
-            self.log.append("\(self.status) • \(receipt.published) of \(receipt.planned) published • \(receipt.publishedBytes.formattedFileSize) • \(receipt.staged) staged • \(receipt.uncertain) uncertain • \(receipt.skippedCount) skipped",
+            if receipt.complete {
+                self.status = receipt.skippedCount == 0 ? "Whisk job completed" : receipt.completionTitle(for: intent)
+            } else if info.archived {
+                self.status = "Archived interruption • Job incomplete"
+            } else if receipt.pending {
+                self.status = receipt.uncertain == 0 ? "Interrupted job • All entries accounted for" : "Interrupted job • Uncertain changes"
+            } else {
+                self.status = "Incomplete Whisk job • Check the destination"
+            }
+            self.statusNeedsAttention = !receipt.complete || receipt.needsReview
+            self.log.append("\(self.status) • \(receipt.publicationSummary) • \(receipt.staged) staged • \(receipt.uncertain) uncertain • \(receipt.skippedCount) skipped",
                             isError: !receipt.complete)
             self.log.reportSkippedItems(receipt, job: job)
-            if receipt.complete {
+            self.log.append("\(info.path.displayPath) • Journal: \(info.journalBytes.exactFileSize) • \(info.retainedCount) retained: \(info.retainedBytes.exactFileSize) logical")
+            if receipt.complete || info.archived {
                 self.outstandingJobs.removeAll { $0 == record }
-                return
+                if receipt.complete && !manageCompleted {
+                    // Only a visible management review may keep recovery authority.
+                    job.cancel()
+                    return
+                }
             }
             if receipt.pending && !self.outstandingJobs.contains(record) { self.outstandingJobs.append(record) }
-            self.sheet = .interruption(InterruptionReview(job: job, record: record, target: target, receipt: receipt))
+            self.sheet = .interruption(InterruptionReview(job: job, record: record, target: target, receipt: receipt, info: info))
         }
     }
 
     func acknowledge(_ review: InterruptionReview, confirmed: Bool) {
+        manage(review, operation: .acknowledge, confirmed: confirmed)
+    }
+
+    func manage(_ review: InterruptionReview, operation: RecoveryOperation, confirmed: Bool) {
         guard !isWorking, case .interruption(let current) = sheet, current.id == review.id,
-              confirmed, current.canAcknowledge else { return }
+              confirmed, current.operation == operation else { return }
         sheet = nil
         launch(.acknowledging) {
+            defer { current.job.cancel() }
             let record = current.record
-            guard self.outstandingJobs.contains(record), try self.receiver(record) == current.target else {
+            guard (operation == .dispose || self.outstandingJobs.contains(record)),
+                  try self.receiver(record) == current.target else {
                 throw UserError("The receiver changed. Inspect the job again.")
             }
             do {
-                try await current.job.acknowledge(id: record.id, confirmed: confirmed)
+                switch operation {
+                case .acknowledge:
+                    try await current.job.acknowledge(id: record.id, confirmed: confirmed)
+                case .archive:
+                    try await current.job.archiveUncertain(id: record.id, confirmed: confirmed)
+                case .dispose:
+                    try await current.job.disposeCompleted(id: record.id, confirmed: confirmed)
+                }
             } catch {
-                throw UserError("Couldn’t confirm acknowledgment. Inspect the job again. \(error.localizedDescription)")
+                if operation == .dispose {
+                    throw UserError("Couldn’t confirm receipt deletion. Check the recovery folder. \(error.localizedDescription)")
+                }
+                throw UserError("Couldn’t confirm the recovery action. Inspect the job again. \(error.localizedDescription)")
             }
             self.outstandingJobs.removeAll { $0 == record }
-            self.status = "Interruption acknowledged • Preview again before syncing"
+            if operation == .dispose {
+                if self.lastJob == record { self.defaults.removeObject(forKey: "lastWhiskJob") }
+                self.status = "Completed job receipt deleted"
+                self.log.append("\(self.status) • \(current.info.path.displayPath)")
+                return
+            }
+            self.status = operation == .archive
+                ? "Uncertain job archived • Preview again before syncing"
+                : "Interruption acknowledged • Preview again before syncing"
             self.statusNeedsAttention = true
             self.log.append("Whisk job \(record.id) remains incomplete. The receiver preserved all private files. \(self.status)")
+            if let archive = current.info.archive { self.log.append("Archive: \(archive.displayPath)") }
         }
     }
 
@@ -393,15 +458,21 @@ final class Workspace {
 
     private func sampleProgress(_ engine: WhiskJob) -> Task<Void, Never> {
         Task { @MainActor in
+            // A short folder copy can finish streaming between regular samples.
+            // Look for its first bytes during the first 125 ms of execution.
+            var startup = transfer?.summary.streaming == true ? 5 : 0
             var rate = TransferRate()
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(125)) } catch { return }
                 guard !Task.isCancelled, activity != .stopping else { return }
                 if let snapshot = engine.progress() {
                     if snapshot != transferProgress { transferProgress = snapshot }
                     let speed = rate.sample(snapshot, at: .now)
                     if speed != transferRate { transferRate = speed }
                 }
+                if startup > 0, (transferProgress?.processed ?? 0) > 0 { startup = 0 }
+                let interval = startup > 0 ? 25 : 125
+                if startup > 0 { startup -= 1 }
+                do { try await Task.sleep(for: .milliseconds(interval)) } catch { return }
             }
         }
     }
@@ -416,7 +487,7 @@ final class Workspace {
                          leftID: UUID, rightID: UUID) async throws {
         let engine = try WhiskJob()
         let request = try WhiskRequest(plan, intent: intent, verify: verify, left: leftID, right: rightID,
-                                       helper: whiskExecutable, thunderbolt: useThunderboltData)
+                                       helper: whiskExecutable, thunderbolt: useThunderboltData, streamCopy: true)
         let summary: WhiskSummary
         do {
             let updates = sampleProgress(engine)
@@ -426,9 +497,13 @@ final class Workspace {
         let display = intent == .preview || summary.requiresQuiet || summary.conflicts > 0 ||
             (summary.changes == 0 && summary.skipped > 0)
         let rows = display ? try await engine.page(offset: 0, limit: WhiskReview.pageSize) : []
-        let review = WhiskReview(job: engine, plan: plan, intent: intent, verify: verify,
+        var review = WhiskReview(job: engine, plan: plan, intent: intent, verify: verify,
                                  leftRevision: leftID, rightRevision: rightID, summary: summary, firstPage: rows)
-        log.append("Whisk • \(summary.changes.formatted()) changes • \(summary.bytes.formattedFileSize) • \(summary.conflicts) conflicts")
+        if summary.streaming {
+            log.append("Whisk • Copying a new folder while scanning its contents")
+        } else {
+            log.append("Whisk • \(summary.changes.formatted()) changes • \(summary.bytes.formattedFileSize) • \(summary.conflicts) conflicts")
+        }
         if !display && summary.changes > 0 {
             try await execute(review, consent: WhiskConsent())
             return
@@ -439,6 +514,9 @@ final class Workspace {
             log.append(status)
             return
         }
+        // Only a displayed review crosses two launch() calls. Automatic Copy
+        // already includes comparison in its uninterrupted operation clock.
+        review.comparisonTime = .now - operationStart
         sheet = .review(review)
         status = intent == .preview ? "Preview complete • No changes made" : "Review required • No changes made"
     }
@@ -450,13 +528,36 @@ final class Workspace {
             throw UserError("The folders or settings changed. Review the transfer again.")
         }
         return try WhiskRequest(review.plan, intent: review.intent, verify: verifyContents, left: left.revision,
-                                right: right.revision, helper: whiskExecutable, thunderbolt: useThunderboltData)
+                                right: right.revision, helper: whiskExecutable, thunderbolt: useThunderboltData, streamCopy: true)
+    }
+
+    func skipConflicts(_ presented: WhiskReview) {
+        guard !isWorking, case .review(let current) = sheet, current.id == presented.id,
+              current.summary.conflicts > 0, current.summary.changes > 0 else { return }
+        sheet = nil
+        launch(current.intent == .copy ? .preparingCopy : .previewing, since: .now - current.comparisonTime) {
+            let updates = self.sampleProgress(current.job)
+            defer { self.stopProgress(updates) }
+            let summary = try await current.job.skipConflicts(self.currentRequest(current), count: current.summary.conflicts)
+            let rows = try await current.job.page(offset: 0, limit: WhiskReview.pageSize)
+            _ = try self.currentRequest(current)
+            guard summary.conflicts == 0, summary.skippedConflicts >= current.summary.conflicts else {
+                throw UserError("Incomplete conflict review. Preview again.")
+            }
+            let reduced = WhiskReview(job: current.job, plan: current.plan, intent: current.intent, verify: current.verify,
+                                      leftRevision: current.leftRevision, rightRevision: current.rightRevision,
+                                      summary: summary, firstPage: rows,
+                                      comparisonTime: .now - self.operationStart)
+            self.sheet = .review(reduced)
+            self.status = "Review remaining changes • No changes made"
+            self.log.append("Whisk • Remaining changes: \(summary.changes.formatted()) • Protected due to conflicts: \(summary.skippedConflicts.formatted())")
+        }
     }
 
     func apply(_ approved: WhiskReview, consent: WhiskConsent = WhiskConsent()) {
         guard !isWorking, case .review(let current) = sheet, current.id == approved.id, current.permits(consent) else { return }
         sheet = nil
-        launch(.planning) { try await self.execute(current, consent: consent) }
+        launch(.planning, since: .now - current.comparisonTime) { try await self.execute(current, consent: consent) }
     }
 
     private func execute(_ review: WhiskReview, consent: WhiskConsent) async throws {
@@ -483,9 +584,16 @@ final class Workspace {
         var unpublished = false
         defer {
             stopProgress(updates)
-            destination.refresh()
-            result = TransferResult(destination: plan.destination, id: id, receipt: receipt,
-                                    elapsed: Date().timeIntervalSince(started),
+            let start = operationStart
+            let receiptTime = ContinuousClock.now
+            destination.refresh { [weak self] in
+                guard let self, self.result?.id == id else { return }
+                // Keep the final diagnostic or skipped path at the end of
+                // the log. The result bar owns elapsed-time updates.
+                self.result?.listingElapsed = (ContinuousClock.now - start) / .seconds(1)
+            }
+            result = TransferResult(intent: review.intent, destination: plan.destination, id: id, receipt: receipt,
+                                    receiptElapsed: (receiptTime - start) / .seconds(1),
                                     skippedJob: receipt.flatMap { $0.skippedCount > $0.skipped.count ? receiptJob : nil },
                                     leftRevision: left.revision, rightRevision: right.revision, unpublished: unpublished)
             if let receipt { log.reportSkippedItems(receipt, job: receiptJob) }
@@ -505,7 +613,7 @@ final class Workspace {
             if !unpublished && !Task.isCancelled {
                 do {
                     receiptJob = try WhiskJob()
-                    receipt = try await receiptJob.inspect(plan.destination, recovery: storage, id: id, helper: whiskExecutable)
+                    receipt = try await receiptJob.checkReceipt(plan.destination, recovery: storage, id: id, helper: whiskExecutable)
                 } catch {
                     log.append("Could not inspect Whisk job \(id): \(error.localizedDescription)", isError: true)
                 }
@@ -526,13 +634,13 @@ final class Workspace {
         outstandingJobs.removeAll { $0 == record }
         if !keepSelection, !Task.isCancelled, case .selection = plan.scope,
            source.revision == (plan.direction == .leftToRight ? review.leftRevision : review.rightRevision),
-           !receipt.sourceChanged {
+           !receipt.needsReview {
             source.clearAfterSync()
         }
-        status = receipt.completionTitle
-        statusNeedsAttention = receipt.sourceChanged
+        status = receipt.completionTitle(for: review.intent)
+        statusNeedsAttention = receipt.needsReview
         log.append("Whisk • \(receipt.published.formatted()) published • \(receipt.publishedBytes.formattedFileSize) • \(receipt.skippedCount) skipped")
-        log.append((receipt.sourceChanged ? "⚠ " : "✓ ") + status, isError: receipt.sourceChanged)
+        log.append((receipt.needsReview ? "⚠ " : "✓ ") + status, isError: receipt.needsReview)
     }
 
     // MARK: - Individual file actions
@@ -570,11 +678,15 @@ final class Workspace {
 
     // MARK: - Operation lifecycle
 
-    private func launch(_ activity: Activity, operation: @escaping @MainActor () async throws -> Void) {
+    private func launch(_ activity: Activity, since start: ContinuousClock.Instant = .now,
+                        operation: @escaping @MainActor () async throws -> Void) {
         self.activity = activity
         result = nil
         statusNeedsAttention = false
-        started = Date()
+        // Resume from elapsed machine time across prompts and reviews.
+        // Only the native status timer needs a wall-clock date.
+        operationStart = start
+        started = Date().addingTimeInterval((start - .now) / .seconds(1))
         job = Task {
             defer {
                 self.transfer = nil
@@ -587,13 +699,21 @@ final class Workspace {
                 statusNeedsAttention = true
                 if activity == .previewing { status = "Preview cancelled" }
                 else if activity == .inspectingJob { status = "Inspection cancelled" }
-                else if result?.unpublished == true { status = "Sync cancelled • Destination unchanged" }
-                else if transfer != nil { status = "Sync cancelled • Check for partial changes" }
-                else { status = "Cancelled before transfer • Destination unchanged" }
+                else if let transfer {
+                    let outcome = result?.unpublished == true ? "Destination unchanged" : "Check for partial changes"
+                    status = "\(transfer.intent.actionName) cancelled • \(outcome)"
+                } else { status = "Cancelled before transfer • Destination unchanged" }
                 log.append(status, isError: true)
             } catch {
                 statusNeedsAttention = true
-                status = result?.unpublished == true ? "Operation failed • Destination unchanged" : "Operation failed"
+                if result?.unpublished == true { status = "Operation failed • Destination unchanged" }
+                else if activity == .inspectingJob || activity == .acknowledging {
+                    status = "Job outcome unknown • Inspect again"
+                } else if transfer != nil, result?.receipt == nil {
+                    status = "Transfer outcome unknown • Inspect the job"
+                } else if let receipt = result?.receipt, receipt.pending {
+                    status = receipt.uncertain == 0 ? "Interrupted job • All entries accounted for" : "Interrupted job • Uncertain changes"
+                } else { status = "Operation failed" }
                 self.error = error.localizedDescription
                 log.append("✗ \(error.localizedDescription)", isError: true)
             }

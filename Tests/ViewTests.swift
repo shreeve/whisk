@@ -6,6 +6,19 @@ import XCTest
 /// window on the user's desktop or sending events to another application.
 @MainActor
 final class ViewTests: XCTestCase {
+    func testReviewExplainsContentAndMetadataDecisions() {
+        func label(_ action: String, _ reason: String) -> String {
+            WhiskRow(path: "example", action: action, reason: reason, bytes: 0).explanation
+        }
+        XCTAssertEqual(label("Skip", "QuickMatch"), "Size and date match")
+        XCTAssertEqual(label("Metadata", "QuickMatch"), "Update details only")
+        XCTAssertEqual(label("Metadata", "Directory"), "Update folder details")
+        XCTAssertEqual(label("Conflict", "PrivilegedMode"), "Privileged permissions")
+        XCTAssertEqual(label("Protect", "ConflictAlias"), "Linked to a conflict")
+        XCTAssertEqual(label("Replace", "TailMismatch"), "Contents differ")
+        XCTAssertEqual(label("Conflict", "Unknown"), "Unknown")
+    }
+
     private func fixtures() async throws -> Workspace {
         let root = try temporaryDirectory()
         try createFolder(root + "/source")
@@ -402,6 +415,61 @@ final class ViewTests: XCTestCase {
         }
     }
 
+    func testDetailsOnlyReviewConfirmsInOneClickWithoutBypassingHiddenReplacements() async throws {
+        for replacing in [false, true] {
+            let ws = try await fixtures()
+            defer { ws.stop() }
+            let src = ws.left.path + "/folder", dst = ws.right.path + "/folder"
+            let fm = FileManager.default
+            try createFolder(src)
+            try write(src + "/same", "unchanged")
+            try fm.copyItem(atPath: src, toPath: dst)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: src)
+            try fm.setAttributes([.posixPermissions: 0o750], ofItemAtPath: dst)
+            if replacing { try write(ws.right.path + "/notes", "previous contents") }
+            let original = try FileID.read(dst + "/same")
+            ws.left.refresh()
+            ws.right.refresh()
+            try await waitFor { ws.canPreview }
+            for item in ws.left.items where item.name == "folder" || (replacing && item.name == "notes") {
+                ws.left.toggle(item)
+            }
+            ws.preview()
+            try await waitFor { !ws.isWorking }
+            let review = try XCTUnwrap(ws.review, ws.error ?? "")
+            XCTAssertEqual(review.summary.counts["Metadata"], 1)
+            XCTAssertEqual(review.summary.changes, replacing ? 2 : 1)
+            XCTAssertFalse(review.permits(WhiskConsent()))
+            try await withView(WhiskReviewSheet(review: review).environment(ws),
+                               size: NSSize(width: 840, height: 680)) { view in
+                let window = try XCTUnwrap(view.window)
+                window.alphaValue = 0
+                window.ignoresMouseEvents = true
+                window.orderBack(nil)
+                defer { window.orderOut(nil) }
+                let picker = try XCTUnwrap(view.firstControl(NSSegmentedControl.self))
+                let table = try XCTUnwrap(view.firstControl(NSTableView.self))
+                picker.selectedSegment = try XCTUnwrap((0..<picker.segmentCount).first { picker.label(forSegment: $0) == "Metadata 1" })
+                XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
+                try await waitFor { table.numberOfRows == 1 }
+                try await click(window, at: NSPoint(x: 774, y: 37))
+                try await waitFor { !ws.isWorking && ws.right.isReady }
+                if replacing {
+                    XCTAssertEqual(ws.review?.id, review.id)
+                    XCTAssertNil(ws.transferResult)
+                    XCTAssertEqual(try String(contentsOfFile: ws.right.path + "/notes", encoding: .utf8), "previous contents")
+                    ws.dismissSheet(id: review.id)
+                } else {
+                    XCTAssertNil(ws.sheet?.id)
+                    XCTAssertEqual(ws.transferResult?.verified, true, ws.error ?? ws.status)
+                }
+                XCTAssertEqual(try fm.attributesOfItem(atPath: dst)[.posixPermissions] as? Int, replacing ? 0o750 : 0o700)
+                XCTAssertEqual(try FileID.read(dst + "/same"), original)
+                XCTAssertEqual(try String(contentsOfFile: dst + "/same", encoding: .utf8), "unchanged")
+            }
+        }
+    }
+
     func testReviewCountsAndFilterLeaveApprovedScopeIntact() async throws {
         let ws = try await fixtures()
         defer { ws.stop() }
@@ -568,6 +636,22 @@ final class ViewTests: XCTestCase {
         XCTAssertNil(ws.error)
         XCTAssertEqual(ws.right.items.map(\.name), ["report"])
         XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/report/old"))
+        XCTAssertNil(try FileID.read(ws.recovery.root.path))
+        ws.skipConflicts(review)
+        try await waitFor { !ws.isWorking }
+        let reduced = try XCTUnwrap(ws.review, ws.error ?? "")
+        XCTAssertNotEqual(reduced.id, review.id)
+        let remaining = WhiskReviewSheet(review: reduced).environment(ws)
+        try await withView(remaining, size: NSSize(width: 820, height: 650)) { view in
+            let picker = try XCTUnwrap(view.firstControl(NSSegmentedControl.self))
+            let table = try XCTUnwrap(view.firstControl(NSTableView.self))
+            XCTAssertEqual((0..<picker.segmentCount).compactMap(picker.label(forSegment:)),
+                           ["All 2", "Add 1", "Protect 1"])
+            XCTAssertEqual(table.numberOfRows, 2)
+            XCTAssertFalse(reduced.permits(WhiskConsent()))
+            XCTAssertTrue(reduced.permits(WhiskConsent(skippedConflicts: 1)))
+        }
+        ws.dismissSheet(id: reduced.id)
         XCTAssertNil(try FileID.read(ws.recovery.root.path))
     }
 

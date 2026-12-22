@@ -48,6 +48,37 @@ final class PlannerTests: XCTestCase {
         XCTAssertTrue(current.changes.isEmpty)
     }
 
+    func testSearchCandidatesPreserveLocalizedMatchesAndActionOffsets() async throws {
+        let plan = try localPlan(mode: .mirror)
+        for n in 0..<1100 {
+            let dir = n.isMultiple(of: 4) ? plan.destination.dir : plan.source.dir
+            try write(dir + "/item-\(n)")
+        }
+        for name in ["z-Café", "z-Kelvin-K", "z-LINE\nBreak", "z-\\literal", "z-123ABC"] {
+            try write(plan.source.dir + "/" + name)
+        }
+        let preview = try await plan.preview()
+        let review = WhiskReview(job: preview.job, plan: plan, intent: .preview, verify: true,
+                                 leftRevision: UUID(), rightRevision: UUID(), summary: preview.summary,
+                                 firstPage: Array(preview.rows.prefix(WhiskReview.pageSize)))
+        for action in ["", "Add", "Delete"] {
+            for term in ["item", "ITEM-99", "no such path", "CAFÉ", "n-B", "in-K", #"E\nB"#, #"\\l"#, "123abc"] {
+                var cursor: Int? = 0
+                var matches: [WhiskRow] = []
+                while let offset = cursor {
+                    let page = try await review.filteredPage(action: action, search: term, offset: offset)
+                    matches += page.rows
+                    if let next = page.next { XCTAssertGreaterThan(next, offset) }
+                    cursor = page.next
+                }
+                let expected = preview.rows.filter {
+                    (action.isEmpty || action == $0.action) && $0.path.displayPath.localizedCaseInsensitiveContains(term)
+                }
+                XCTAssertEqual(matches, expected, "\(action) \(term)")
+            }
+        }
+    }
+
     func testMillionRows() async throws {
         guard ProcessInfo.processInfo.environment["PAIRSYNC_PROFILE"] == "1" else { throw XCTSkip("Opt-in scale benchmark") }
         let plan = try localPlan()

@@ -99,7 +99,8 @@ extension BenchmarkTests {
         let plan = try SyncPlan(from: .init(dir: source), to: .init(host: peer, dir: remote + "/data"),
                                 mode: .update, scope: .selection(["Code"]))
         let begin = ContinuousClock.now
-        let review = try await plan.preview(intent: .copy, thunderbolt: true, summaryOnly: true, verify: verify)
+        let review = try await plan.preview(intent: .copy, thunderbolt: true, summaryOnly: true, verify: verify, streamCopy: true)
+        XCTAssertTrue(review.summary.streaming)
         XCTAssertEqual(review.request.verify, verify)
         let files = branches * 10_000
         print("SCALE files=\(files) verify=\(verify) review=\((ContinuousClock.now - begin) / .seconds(1))")

@@ -3,6 +3,39 @@ import XCTest
 
 @MainActor
 final class ProgressTests: XCTestCase {
+    func testStreamingFolderChecksAndRenameDoNotJumpFromFullToEmpty() {
+        for phase in [WhiskProgress.Phase.staging, .publishing] {
+            let progress = WhiskProgress(phase: phase, entries: 1_001_101, published: 0,
+                                         bytes: 6_000_000, processed: 6_000_000)
+            XCTAssertNil(progress.displayFraction(streamingCopy: true))
+            XCTAssertEqual(progress.displayFraction(streamingCopy: false), phase == .staging ? 1 : 0)
+        }
+    }
+
+    func testStreamingShowsWorkWithoutAPrematurePercentage() async throws {
+        var rate = TransferRate()
+        let first = WhiskProgress(phase: .streaming, entries: 2, published: 0, bytes: 100, processed: 100)
+        let next = WhiskProgress(phase: .streaming, entries: 90, published: 0, bytes: 2_000_000, processed: 1_000_100)
+        let start = ContinuousClock.now
+        XCTAssertNil(first.fraction)
+        XCTAssertNil(next.fraction)
+        XCTAssertNil(rate.sample(first, at: start))
+        XCTAssertEqual(rate.sample(next, at: start + .milliseconds(500)), "2.0MB/s")
+        let pair = try localPlan()
+        try createFolder(pair.source.dir + "/Code")
+        try write(pair.source.dir + "/Code/file", "new")
+        let plan = try SyncPlan(from: pair.source, to: pair.destination, mode: .update, scope: .selection(["Code"]))
+        let review = try await plan.preview(intent: .copy, streamCopy: true)
+        XCTAssertTrue(review.summary.streaming)
+        XCTAssertEqual(review.rows.map(\.path), ["Code"])
+        let receipt = try await apply(review)
+        XCTAssertEqual(receipt.published, 2)
+        XCTAssertEqual(receipt.bytes, 3)
+        let occupied = try await plan.preview(intent: .copy, streamCopy: true)
+        XCTAssertFalse(occupied.summary.streaming)
+        XCTAssertEqual(occupied.summary.conflicts, 1)
+    }
+
     func testLiveRateTracksRecentWorkAndResetsOnCorrectionsAndPhaseChanges() {
         var rate = TransferRate()
         let start = ContinuousClock.now
