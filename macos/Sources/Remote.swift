@@ -255,7 +255,7 @@ struct SSHMaster: Equatable, Sendable {
 }
 
 /// A route belongs to a single connection. Keep the original SSH name for
-/// config matching, host key verification, display and recovery receipts.
+/// config matching, host key verification and display.
 struct ThunderboltRoute: Equatable, Sendable {
     let local: String
     let peer: String

@@ -536,7 +536,7 @@ final class ViewTests: XCTestCase {
                 window.orderBack(nil)
                 defer { window.orderOut(nil) }
                 try await Task.sleep(for: .milliseconds(100))
-                let checkbox = NSPoint(x: 34, y: 96)
+                let checkbox = NSPoint(x: 34, y: 138)
                 try await click(window, at: checkbox)
                 try await waitFor { !ws.isWorking && ws.review?.id != kept.id }
                 try await Task.sleep(for: .milliseconds(100))
