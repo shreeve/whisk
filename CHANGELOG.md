@@ -2,7 +2,7 @@
 
 Dates use Mountain Time.
 
-## 0.4.0 · Unreleased
+## 0.4.0 · December 22, 2026
 
 Whisk and PairSync are now one app, with a new engine that the app and the `whisk` command share. The app needs macOS 27. On macOS 13 to 26, stay with 0.3.0.
 
