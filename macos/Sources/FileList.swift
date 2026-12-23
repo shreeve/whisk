@@ -29,6 +29,9 @@ struct FileList: View {
                         // that was scrolled down can leave a shorter folder blank.
                         .id(pane.displayedEndpoint.label)
                         .overlay { emptyState }
+                        .contentShape(Rectangle())
+                        .contextMenu { newFolder }
+                        .onChange(of: pane.shown) { bringIntoView(pane.shown, scroller: scroller) }
                         .transaction { $0.animation = nil }
                 }
             }
@@ -56,6 +59,17 @@ struct FileList: View {
                 if focused, let current { scroller.scrollTo(current.id) }
             }
         }
+    }
+
+    private func bringIntoView(_ path: String?, scroller: ScrollViewProxy) {
+        guard let path, let index = pane.visibleItems.firstIndex(where: { $0.id == path }) else { return }
+        cursor = index
+        scroller.scrollTo(path)
+    }
+
+    private var newFolder: some View {
+        Button("New Folder…", systemImage: "folder.badge.plus") { workspace.requestNewFolder(on: side) }
+            .disabled(!pane.isReady)
     }
 
     private func rows(compact: Bool) -> some View {
@@ -227,6 +241,7 @@ struct FileList: View {
                 } else if item.canPreview {
                     Button("Quick Look") { workspace.previewFile(item, on: side) }
                 }
+                Button("Rename") { workspace.requestRename(item, on: side) }
             }
             .contextMenu {
                 if item.isDirectory {
@@ -237,6 +252,9 @@ struct FileList: View {
                 Button(selected ? "Deselect" : "Select", systemImage: selected ? "circle" : "checkmark.circle") {
                     toggle(item, at: index)
                 }
+                Divider()
+                Button("Rename…", systemImage: "pencil") { workspace.requestRename(item, on: side) }
+                newFolder
                 Divider()
                 Button(pane.remote == nil ? "Move to Trash…" : "Delete Permanently…",
                        systemImage: "trash", role: .destructive) {

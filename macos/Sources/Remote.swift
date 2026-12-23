@@ -149,10 +149,47 @@ struct RemoteHost: Equatable, Sendable {
         return String(output.dropLast())
     }
 
-    /// Compare both stamps and remove the item in a single SSH command, so
-    /// a reconnect or a changed working directory can't redirect a deletion.
+    /// Compare both stamps and change the item in a single SSH command, so
+    /// a reconnect or a changed working directory can't redirect it.
     func remove(_ item: String, in dir: String, matching versions: String) async throws {
         guard item.isItemName else { throw UserError("Invalid item to delete.") }
+        try await change(item, in: dir, matching: versions, "rm -rf -- \(shellQuote("./" + item))")
+    }
+
+    /// Never replaces another item, or moves this one into a folder of that name.
+    func rename(_ item: String, to name: String, in dir: String, matching versions: String) async throws {
+        guard item.isItemName, name.isItemName else { throw UserError("Invalid item to rename.") }
+        let script = #"""
+        from=\#(shellQuote("./" + item))
+        to=\#(shellQuote("./" + name))
+        inode() { ls -di -- "$1" | sed 's/^ *\([0-9]*\).*/\1/;q'; }
+        if [ -e "$to" ] || [ -L "$to" ]; then
+            # The same item under both spellings only needs its new one.
+            \#(Naming.respells(item, name)) && [ "$(inode "$from")" = "$(inode "$to")" ] || {
+                echo "This name is already taken." >&2
+                exit 1
+            }
+        fi
+        mv -- "$from" "$to"
+        """#
+        try await change(item, in: dir, matching: versions, script)
+    }
+
+    func makeFolder(_ name: String, in dir: String) async throws {
+        guard name.isItemName else { throw UserError("Invalid folder name.") }
+        let script = #"""
+        \#(try checkedDirectory(dir))
+        new=\#(shellQuote("./" + name))
+        if [ -e "$new" ] || [ -L "$new" ]; then
+            echo "This name is already taken." >&2
+            exit 1
+        fi
+        mkdir -- "$new"
+        """#
+        _ = try await shell(script)
+    }
+
+    private func change(_ item: String, in dir: String, matching versions: String, _ action: String) async throws {
         let script = #"""
         \#(try checkedDirectory(dir))
         read_versions() {
@@ -163,7 +200,7 @@ struct RemoteHost: Equatable, Sendable {
             echo "The item changed. Refresh the folder and try again." >&2
             exit 1
         }
-        rm -rf -- \#(shellQuote("./" + item))
+        \#(action)
         """#
         _ = try await shell(script, input: ["./.", "./" + item].nulDelimited)
     }

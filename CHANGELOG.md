@@ -13,6 +13,7 @@ Whisk and PairSync are now one app, with a new engine that the app and the `whis
 - **The app shows the matching command** in the preview and the log. **Sync → Copy Command** copies it.
 - **Copy starts at once,** without a preview or stages. On one APFS volume it clones, which takes almost no time or space.
 - **Files may change while Whisk runs.** It copies each as it is, moves on, and lists what it could not copy. After a stop, sync again.
+- **Tidy up as you go.** Right-click to make a new folder or rename an item, in either pane. A menu on each folder’s name leads to your other drives.
 - **A quick repeat.** Files of the same size and date count as unchanged. Whisk is several times faster than `rsync` for most work. See the [benchmarks](docs/benchmarks.md).
 - **A new icon.**
 

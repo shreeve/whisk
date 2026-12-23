@@ -5,6 +5,7 @@ import XCTest
 extension Workspace {
     var filePreview: FilePreview? { if case .preview(let value) = sheet { value } else { nil } }
     var deletion: Deletion? { if case .deletion(let value) = sheet { value } else { nil } }
+    var naming: Naming? { if case .naming(let value) = sheet { value } else { nil } }
     var folderPrompt: SyncPrompt? { if case .prompt(let p) = sheet, p.plan.scope == .folder { p } else { nil } }
     var copyPrompt: SyncPrompt? { if case .prompt(let p) = sheet, p.intent == .copy { p } else { nil } }
 }
@@ -1240,7 +1241,8 @@ final class WorkspaceTests: XCTestCase {
         ws.syncNow()
         try await waitFor { !ws.isWorking }
         XCTAssertEqual(ws.status, "Everything matches")
-        XCTAssertEqual(ws.left.selection, [file.id])
+        XCTAssertEqual(ws.left.selection, [], "A sync with nothing to do is finished too")
+        XCTAssertEqual(ws.transferResult?.title, "Everything matches")
         XCTAssertNil(ws.review)
     }
 
@@ -1504,6 +1506,73 @@ final class WorkspaceTests: XCTestCase {
         try await waitFor { !ws.isWorking && ws.right.isReady }
         XCTAssertNotNil(ws.error)
         XCTAssertEqual(try String(contentsOfFile: item.path, encoding: .utf8), "replacement")
+    }
+
+    func testNewFoldersAndNamesNeverReplaceAnything() async throws {
+        let ws = try await workspace()
+        defer { ws.stop() }
+        func give(_ name: String, to old: String?) async throws {
+            if let old { ws.requestRename(try XCTUnwrap(ws.left.items.first { $0.name == old }), on: .left) }
+            else { ws.requestNewFolder(on: .left) }
+            try await waitFor { !ws.isWorking }
+            ws.apply(try XCTUnwrap(ws.naming, ws.error ?? ""), name: name)
+            try await waitFor { !ws.isWorking && ws.left.isReady }
+        }
+        func names() throws -> [String] { try FileManager.default.contentsOfDirectory(atPath: ws.left.path).sorted() }
+
+        try await give("new folder", to: nil)
+        XCTAssertNil(ws.error)
+        XCTAssertEqual(ws.left.shown, ws.left.path + "/new folder")
+        XCTAssertTrue(try XCTUnwrap(ws.left.items.first { $0.name == "new folder" }).isDirectory)
+
+        // A renamed item stays checked, and nothing else becomes checked.
+        ws.left.toggle(try XCTUnwrap(ws.left.items.first { $0.name == "café" }))
+        try await give("tea.txt", to: "café")
+        XCTAssertEqual(ws.left.selection, [ws.left.path + "/tea.txt"])
+        XCTAssertFalse(ws.left.selectionNeedsReview)
+        XCTAssertEqual(try String(contentsOfFile: ws.left.path + "/tea.txt", encoding: .utf8), "new")
+
+        // Only the case changes, for a file and a folder.
+        try await give("Tea.txt", to: "tea.txt")
+        try await give("New Folder", to: "new folder")
+        XCTAssertNil(ws.error)
+        XCTAssertEqual(try names(), [".hidden", "New Folder", "Tea.txt"])
+
+        // Names that exist, seen in the list or not yet.
+        ws.requestNewFolder(on: .left)
+        try await waitFor { !ws.isWorking }
+        let request = try XCTUnwrap(ws.naming)
+        for bad in ["", "  ", ".", "..", "a/b", "Tea.txt", ".hidden", String(repeating: "é", count: 128)] {
+            XCTAssertFalse(request.accepts(bad), bad)
+        }
+        try write(ws.left.path + "/late", "keep")
+        ws.apply(request, name: "late")
+        try await waitFor { !ws.isWorking && ws.left.isReady }
+        XCTAssertEqual(ws.error, "This name is already taken.")
+        ws.error = nil
+        ws.requestRename(try XCTUnwrap(ws.left.items.first { $0.name == "Tea.txt" }), on: .left)
+        try await waitFor { !ws.isWorking }
+        try createFolder(ws.left.path + "/later")
+        ws.apply(try XCTUnwrap(ws.naming), name: "later")
+        try await waitFor { !ws.isWorking && ws.left.isReady }
+        XCTAssertEqual(ws.error, "This name is already taken.")
+        XCTAssertEqual(try names(), [".hidden", "New Folder", "Tea.txt", "late", "later"])
+        XCTAssertEqual(try String(contentsOfFile: ws.left.path + "/late", encoding: .utf8), "keep")
+    }
+
+    func testARenameReachesOnlyTheItemThatWasPicked() async throws {
+        let ws = try await workspace()
+        defer { ws.stop() }
+        let item = try XCTUnwrap(ws.right.items.first)
+        ws.requestRename(item, on: .right)
+        try await waitFor { !ws.isWorking }
+        let request = try XCTUnwrap(ws.naming)
+        try FileManager.default.moveItem(atPath: item.path, toPath: item.path + ".previous")
+        try write(item.path, "replacement")
+        ws.apply(request, name: "renamed")
+        try await waitFor { !ws.isWorking && ws.right.isReady }
+        XCTAssertNotNil(ws.error)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: ws.right.path).sorted(), ["stale", "stale.previous"])
     }
 
     func testCancellingASyncThatHasStartedIsNotAnError() async throws {

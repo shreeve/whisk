@@ -27,6 +27,12 @@ final class ListingTests: XCTestCase {
         XCTAssertThrowsError(try JSONDecoder().decode([RemoteHost.ListingRow].self, from: Data("[{}]".utf8)))
     }
 
+    func testDrivesAreEasyToReach() async throws {
+        let volumes = try await listLocal("/").first { $0.name == "Volumes" }
+        XCTAssertEqual(volumes?.isHidden, false)
+        XCTAssertFalse(connectedDrives().contains { $0.path == "/" })
+    }
+
     func testDisplayKeepsPathsDistinctAndOnOneLine() {
         XCTAssertEqual("café 👨‍👩‍👧".displayPath, "café 👨‍👩‍👧")
         XCTAssertEqual("a\nb\tc\rd".displayPath, #"a\nb\tc\rd"#)

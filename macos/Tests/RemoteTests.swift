@@ -258,6 +258,45 @@ final class RemoteTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: NSHomeDirectory()), "quoting kept rm away from $HOME")
     }
 
+    func testMakesFoldersAndRenamesWithoutReplacing() async throws {
+        let host = try await connect()
+        let dir = try temporaryDirectory()
+        let endpoint = SyncEndpoint(host: host, dir: dir)
+        func give(_ name: String, to old: String?) async throws {
+            let items = try await host.list(dir)
+            let item = try old.map { old in try XCTUnwrap(items.first { $0.name == old }) }
+            _ = try await Naming(item, on: .left, endpoint: endpoint, revision: UUID(), taken: []).perform(name)
+        }
+        func refused(_ name: String, to old: String?) async throws {
+            do {
+                try await give(name, to: old)
+                XCTFail("\(old ?? "New folder") took the name \(name)")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("already taken"), error.localizedDescription) }
+        }
+        func names() throws -> Set<String> { Set(try FileManager.default.contentsOfDirectory(atPath: dir)) }
+
+        for name in ["-n it's $HOME", "new\nline", "star*"] {
+            try await give(name, to: nil)
+            try await give(name + " \"2\"", to: name)
+            XCTAssertEqual(try names(), [name + " \"2\""])
+            try FileManager.default.removeItem(atPath: dir + "/" + name + " \"2\"")
+        }
+        try write(dir + "/file", "file")
+        try createFolder(dir + "/folder")
+        try FileManager.default.createSymbolicLink(atPath: dir + "/link", withDestinationPath: "nowhere")
+        for name in ["file", "folder", "link"] {
+            try await refused(name, to: nil)
+            for other in ["file", "folder", "link"] where other != name { try await refused(name, to: other) }
+        }
+        XCTAssertEqual(try names(), ["file", "folder", "link"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir + "/folder"), [])
+
+        // Only the case changes.
+        for name in ["file", "folder", "link"] { try await give(name.uppercased(), to: name) }
+        XCTAssertEqual(try names(), ["FILE", "FOLDER", "LINK"])
+        XCTAssertEqual(try String(contentsOfFile: dir + "/FILE", encoding: .utf8), "file")
+    }
+
     func testWildcardNamesDoNotMatchSiblings() async throws {
         let host = try await connect()
         let root = try temporaryDirectory()

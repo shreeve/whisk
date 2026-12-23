@@ -108,6 +108,9 @@ final class FileBrowserViewModel {
         self.revision == revision || loadingFrom == revision
     }
 
+    /// The list moves its cursor to this item.
+    private(set) var shown: String?
+
     enum Column: String { case name = "Name", size = "Size", modified = "Modified" }
     private(set) var sortColumn: Column = .name
     private(set) var ascending = true
@@ -266,6 +269,17 @@ final class FileBrowserViewModel {
         guard !editingConnection else { return }
         load(endpoint, whenReady: whenReady)
     }
+    /// Keep a renamed item checked.
+    func follow(_ old: String, to new: String) {
+        if selection.remove(old) != nil { selection.insert(new) }
+    }
+
+    /// Read the folder again and bring this item into view.
+    func refresh(showing path: String) {
+        shown = nil
+        refresh { [weak self] in self?.shown = path }
+    }
+
     func goUp() { open((path as NSString).deletingLastPathComponent) }
     func goHome() { open(home) }
 

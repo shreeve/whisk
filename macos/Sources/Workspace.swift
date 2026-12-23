@@ -9,6 +9,7 @@ enum Activity: String {
     case stopping = "Stopping…"
     case inspecting = "Checking item…"
     case deleting = "Removing item…"
+    case naming = "Updating folder…"
 
     var isPreparing: Bool { self == .previewing || self == .planning }
     var canCancel: Bool { isPreparing || self == .transferring }
@@ -43,7 +44,7 @@ struct SyncPrompt: Identifiable {
 }
 
 enum WorkspaceSheet: Identifiable {
-    case prompt(SyncPrompt), review(WhiskReview), preview(FilePreview), deletion(Deletion)
+    case prompt(SyncPrompt), review(WhiskReview), preview(FilePreview), deletion(Deletion), naming(Naming)
 
     var id: UUID {
         switch self {
@@ -51,6 +52,7 @@ enum WorkspaceSheet: Identifiable {
         case .review(let value): value.id
         case .preview(let value): value.id
         case .deletion(let value): value.id
+        case .naming(let value): value.id
         }
     }
 }
@@ -486,7 +488,14 @@ final class Workspace {
         launch(.planning, since: .now - current.comparisonTime) { try await self.transfer(current, consent: consent) }
     }
 
+    private func clearSelection(after review: WhiskReview) {
+        guard !keepSelection, !Task.isCancelled, case .selection = review.plan.scope,
+              source.revision == (review.plan.direction == .leftToRight ? review.leftRevision : review.rightRevision) else { return }
+        source.clearAfterSync()
+    }
+
     private func reportMatch(_ review: WhiskReview) {
+        clearSelection(after: review)
         let receipt = WhiskReceipt(items: 0, bytes: 0, skippedCount: 0, skippedConflicts: 0, needsAttention: false,
                                    ssh: false, skipped: [])
         let done = TransferResult(intent: review.intent, destination: review.plan.destination, receipt: receipt,
@@ -552,11 +561,7 @@ final class Workspace {
             throw error
         }
         let elapsed = (ContinuousClock.now - operationStart) / .seconds(1)
-        if !keepSelection, !Task.isCancelled, case .selection = plan.scope,
-           source.revision == (plan.direction == .leftToRight ? review.leftRevision : review.rightRevision),
-           !receipt.needsAttention {
-            source.clearAfterSync()
-        }
+        if !receipt.needsAttention { clearSelection(after: review) }
         destination.refresh()
         let done = TransferResult(intent: review.intent, destination: plan.destination, receipt: receipt, elapsed: elapsed,
                                   skippedJob: receipt.skippedCount > receipt.skipped.count ? engine : nil,
@@ -598,6 +603,43 @@ final class Workspace {
             defer { pane.refresh() }
             try await request.perform()
             self.status = request.endpoint.host == nil ? "Moved to Trash" : "Deleted from remote host"
+        }
+    }
+
+    func requestNewFolder(on side: Side) { requestName(for: nil, on: side) }
+
+    func requestRename(_ item: FileItem, on side: Side) {
+        if browser(side).visibleItems.contains(item) { requestName(for: item, on: side) }
+    }
+
+    private func requestName(for item: FileItem?, on side: Side) {
+        let pane = browser(side)
+        guard !locked, pane.isReady else { return }
+        let revision = pane.revision, endpoint = pane.endpoint, taken = Set(pane.items.map(\.name))
+        launch(.inspecting) {
+            let request = try await Naming(item, on: side, endpoint: endpoint, revision: revision, taken: taken)
+            guard pane.revision == revision else { throw UserError("The folder changed. Try again.") }
+            self.sheet = .naming(request)
+        }
+    }
+
+    func apply(_ presented: Naming, name: String) {
+        guard !isWorking, case .naming(let request) = sheet, request.id == presented.id else { return }
+        sheet = nil
+        let pane = browser(request.side)
+        launch(.naming) {
+            guard pane.isReady, pane.revision == request.revision, pane.endpoint == request.endpoint else {
+                throw UserError("The folder changed. Try again.")
+            }
+            do {
+                let path = try await request.perform(name)
+                if let item = request.item { pane.follow(item.path, to: path) }
+                pane.refresh(showing: path)
+            } catch {
+                pane.refresh()
+                throw error
+            }
+            self.status = request.item == nil ? "Created “\(name.displayPath)”" : "Renamed to “\(name.displayPath)”"
         }
     }
 

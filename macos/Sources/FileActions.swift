@@ -218,7 +218,33 @@ private struct QuickLookView: NSViewRepresentable {
     }
 }
 
-// MARK: - Context menu deletion
+// MARK: - Context menu changes
+
+/// The item that a person picked, so that a change never reaches another one.
+private enum ItemIdentity: Equatable {
+    case local(folder: FileID, entry: FileVersion)
+    case remote(String)
+
+    static func read(_ item: FileItem, in endpoint: SyncEndpoint) async throws -> Self {
+        guard item.name.isItemName, item.path == endpoint.dir.withSlash + item.name else {
+            throw UserError("The item doesn't belong to this folder.")
+        }
+        if let host = endpoint.host {
+            return .remote(try await host.versions([".", item.name], in: endpoint.dir))
+        }
+        guard let folder = try FileID.read(endpoint.dir, follow: true) else {
+            throw UserError("The item no longer exists. Refresh the folder.")
+        }
+        return .local(folder: folder, entry: try FileVersion(item.path))
+    }
+
+    func check(_ item: FileItem, in endpoint: SyncEndpoint) async throws {
+        guard try await Self.read(item, in: endpoint) == self else {
+            throw UserError("The item changed after you selected it. Refresh the folder and try again.")
+        }
+        try Task.checkCancellation()
+    }
+}
 
 /// Confirmation is bound to the original host, directory and file identity.
 struct Deletion: Identifiable, Sendable {
@@ -227,32 +253,14 @@ struct Deletion: Identifiable, Sendable {
     let side: Side
     let endpoint: SyncEndpoint
     let revision: UUID
-    private let identity: Identity
-
-    private enum Identity: Equatable {
-        case local(folder: FileID, entry: FileVersion)
-        case remote(String)
-    }
+    private let identity: ItemIdentity
 
     init(item: FileItem, on side: Side, endpoint: SyncEndpoint, revision: UUID) async throws {
-        guard item.name.isItemName, item.path == endpoint.dir.withSlash + item.name else {
-            throw UserError("The item doesn't belong to this folder.")
-        }
         self.item = item
         self.side = side
         self.endpoint = endpoint
         self.revision = revision
-        identity = try await Self.inspect(item, in: endpoint)
-    }
-
-    private static func inspect(_ item: FileItem, in endpoint: SyncEndpoint) async throws -> Identity {
-        if let host = endpoint.host {
-            return .remote(try await host.versions([".", item.name], in: endpoint.dir))
-        }
-        guard let folder = try FileID.read(endpoint.dir, follow: true) else {
-            throw UserError("The item no longer exists. Refresh the folder.")
-        }
-        return .local(folder: folder, entry: try FileVersion(item.path))
+        identity = try await ItemIdentity.read(item, in: endpoint)
     }
 
     /// Returns the new location of a local item in the Trash.
@@ -263,10 +271,7 @@ struct Deletion: Identifiable, Sendable {
             try await host.remove(item.name, in: endpoint.dir, matching: versions)
             return nil
         } else {
-            guard try await Self.inspect(item, in: endpoint) == identity else {
-                throw UserError("The item changed after you selected it. Refresh the folder and try again.")
-            }
-            try Task.checkCancellation()
+            try await identity.check(item, in: endpoint)
             do {
                 return try trash()
             } catch let error as CocoaError where error.code == .fileWriteNoPermission {
@@ -392,5 +397,174 @@ struct DeleteSheet: View {
         .frame(width: 544)
         .background(Ink.canvas)
         .onExitCommand { workspace.dismissSheet(id: request.id) }
+    }
+}
+
+// MARK: - New folders and names
+
+/// Make a folder, or give an item another name. Neither replaces anything.
+struct Naming: Identifiable, Sendable {
+    let id = UUID()
+    /// Nil for a new folder.
+    let item: FileItem?
+    let side: Side
+    let endpoint: SyncEndpoint
+    let revision: UUID
+    /// The names in the folder when the person asked.
+    private let taken: Set<String>
+    private let identity: ItemIdentity?
+
+    /// Pass an item to rename it.
+    init(_ item: FileItem? = nil, on side: Side, endpoint: SyncEndpoint, revision: UUID, taken: Set<String>) async throws {
+        self.item = item
+        self.side = side
+        self.endpoint = endpoint
+        self.revision = revision
+        self.taken = taken
+        identity = if let item { try await ItemIdentity.read(item, in: endpoint) } else { nil }
+    }
+
+    /// Why this name can't be used, if there is something to explain.
+    func problem(with name: String) -> String? {
+        if name == item?.name { return nil }
+        if name.utf8.contains(47) { return "A name can’t contain a slash." }
+        if name == "." || name == ".." { return "This name is reserved." }
+        if name.utf8.count > 255 { return "This name is too long." }
+        if taken.contains(name) { return "This name is already taken." }
+        return nil
+    }
+
+    func accepts(_ name: String) -> Bool {
+        name.isItemName && name != item?.name && !name.allSatisfy(\.isWhitespace) && problem(with: name) == nil
+    }
+
+    /// Returns the path of the new or renamed item.
+    func perform(_ name: String) async throws -> String {
+        guard accepts(name) else { throw UserError(problem(with: name) ?? "Choose another name.") }
+        let path = endpoint.dir.withSlash + name
+        switch (item, identity) {
+        case (nil, _):
+            if let host = endpoint.host {
+                try await host.makeFolder(name, in: endpoint.dir)
+            } else if mkdir(path, 0o777) != 0 {
+                throw Self.failure("Couldn’t make the folder.")
+            }
+        case (let item?, .remote(let versions)?):
+            guard let host = endpoint.host else { throw UserError("Reconnect and try again.") }
+            try await host.rename(item.name, to: name, in: endpoint.dir, matching: versions)
+        case (let item?, let identity):
+            try await identity?.check(item, in: endpoint)
+            try Self.move(item.path, to: path)
+        }
+        return path
+    }
+
+    /// Only the spelling differs, so on many disks both names mean one item.
+    static func respells(_ old: String, _ new: String) -> Bool {
+        old.compare(new, options: .caseInsensitive) == .orderedSame
+    }
+
+    private static func move(_ old: String, to new: String) throws {
+        if renamex_np(old, new, UInt32(RENAME_EXCL)) == 0 { return }
+        switch errno {
+        case EEXIST:
+            guard respells(old, new), try FileID.read(old) == FileID.read(new) else { throw taken }
+        case ENOTSUP: // Such as exFAT.
+            guard try FileID.read(new) == nil || (respells(old, new) && FileID.read(old) == FileID.read(new)) else { throw taken }
+        default:
+            throw failure("Couldn’t rename the item.")
+        }
+        guard rename(old, new) == 0 else { throw failure("Couldn’t rename the item.") }
+    }
+
+    private static let taken = UserError("This name is already taken.")
+
+    private static func failure(_ what: String) -> UserError {
+        errno == EEXIST ? taken : UserError("\(what) \(String(cString: strerror(errno))).")
+    }
+}
+
+struct NameSheet: View {
+    @Environment(Workspace.self) private var workspace
+    let request: Naming
+    @State private var name: String
+    @State private var selection: TextSelection?
+    @FocusState private var editing: Bool
+
+    init(request: Naming) {
+        self.request = request
+        _name = State(initialValue: request.item?.name ?? "")
+    }
+
+    private func submit() {
+        if request.accepts(name) { workspace.apply(request, name: name) }
+    }
+
+    var body: some View {
+        let problem = request.problem(with: name)
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 16) {
+                    SheetIcon(symbol: request.item == nil ? "folder.badge.plus" : "pencil", tone: .neutral)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(request.item.map { "Rename “\($0.name.displayPath)”" } ?? "New folder")
+                            .font(.system(size: 20, weight: .semibold))
+                            .lineLimit(2).truncationMode(.middle)
+                            .accessibilityAddTraits(.isHeader)
+                        Text(request.endpoint.label.displayPath)
+                            .lineLimit(2).truncationMode(.middle).foregroundStyle(Ink.secondary)
+                    }
+                    .help(request.endpoint.label.displayPath)
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField(request.item == nil ? "Folder name" : "New name", text: $name, selection: $selection)
+                        .font(.system(size: 15))
+                        .textFieldStyle(.plain)
+                        .focused($editing)
+                        .onSubmit(submit)
+                        .accessibilityIdentifier("name.field")
+                        .padding(.horizontal, 14)
+                        .frame(height: 42)
+                        .background(Ink.surface, in: .rect(cornerRadius: 10))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10)
+                                .strokeBorder(problem == nil ? Ink.edge : Ink.danger)
+                                .allowsHitTesting(false)
+                            FocusOutline(active: editing, radius: 10, inset: 0)
+                        }
+                    Text(problem ?? " ")
+                        .font(.system(size: 13)).foregroundStyle(Ink.danger)
+                        .accessibilityHidden(problem == nil)
+                        .accessibilityIdentifier("name.problem")
+                }
+            }
+            .padding(.init(top: 26, leading: 26, bottom: 14, trailing: 26))
+            SheetFooter {
+                Spacer()
+                Button("Cancel") { workspace.dismissSheet(id: request.id) }
+                    .keyboardShortcut(.cancelAction)
+                    .buttonStyle(ActionStyle(.secondary))
+                    .accessibilityIdentifier("name.cancel")
+                Button(request.item == nil ? "Create" : "Rename", action: submit)
+                    .buttonStyle(ActionStyle())
+                    .disabled(!request.accepts(name))
+                    .accessibilityIdentifier("name.confirm")
+            }
+        }
+        .font(.system(size: 14))
+        .foregroundStyle(Ink.text)
+        .frame(width: 500)
+        .background(Ink.canvas)
+        .onExitCommand { workspace.dismissSheet(id: request.id) }
+        .task {
+            editing = true
+            // As in Finder, start with the part before the extension.
+            guard let item = request.item, !item.isDirectory else { return }
+            try? await Task.sleep(for: .milliseconds(50))
+            let stem = (item.name as NSString).deletingPathExtension
+            if !Task.isCancelled, name == item.name, !stem.isEmpty, stem != name, let end = name.range(of: stem)?.upperBound {
+                selection = TextSelection(range: name.startIndex..<end)
+            }
+        }
     }
 }

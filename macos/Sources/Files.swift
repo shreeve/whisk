@@ -116,13 +116,21 @@ func listLocal(_ dir: String) async throws -> [FileItem] {
             throw POSIXError(.init(rawValue: errno) ?? .EIO)
         }
         let type = info.st_mode & S_IFMT
-        let hidden = name.utf8.first == 46 || info.st_flags & UInt32(UF_HIDDEN) != 0
+        // macOS hides /Volumes, but it is the way to every other drive.
+        let hidden = name.utf8.first == 46 || (info.st_flags & UInt32(UF_HIDDEN) != 0 && !(dir == "/" && name == "Volumes"))
         let modified = TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000
         items.append(FileItem(path: dir.withSlash + name, name: name, isDirectory: type == S_IFDIR,
                               isHidden: hidden, size: info.st_size, modified: Date(timeIntervalSince1970: modified),
                               isSymbolicLink: type == S_IFLNK, canPreview: type == S_IFREG))
     }
     return items.sorted(by: FileItem.displayOrder)
+}
+
+/// The other drives that Finder shows, by name.
+func connectedDrives() -> [URL] {
+    let volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: .skipHiddenVolumes) ?? []
+    return volumes.filter { $0.path != "/" }
+        .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
 }
 
 // MARK: - Path and identity checks

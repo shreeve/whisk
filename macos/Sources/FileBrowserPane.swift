@@ -26,6 +26,7 @@ struct FileBrowserPane: View {
     let side: Side
     let focus: WorkspaceFocusBinding
     @State private var targeted = false
+    @State private var drives = connectedDrives()
 
     private var pane: FileBrowserViewModel { workspace.browser(side) }
     private var endpoint: SyncEndpoint { pane.displayedEndpoint }
@@ -43,6 +44,9 @@ struct FileBrowserPane: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Ink.canvas)
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in drives = connectedDrives() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in drives = connectedDrives() }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didRenameVolumeNotification)) { _ in drives = connectedDrives() }
         .overlay {
             if targeted, !workspace.locked, pane.remote == nil {
                 Rectangle().fill(Ink.accent.opacity(0.08)).strokeBorder(Ink.accent, lineWidth: 2)
@@ -90,6 +94,13 @@ struct FileBrowserPane: View {
                     Menu {
                         ForEach(pane.breadcrumbs.reversed(), id: \.path) { crumb in
                             Button(crumb.path.displayPath) { pane.open(crumb.path) }
+                        }
+                        if pane.remote == nil && !drives.isEmpty {
+                            Section("Drives") {
+                                ForEach(drives, id: \.path) { drive in
+                                    Button(drive.lastPathComponent.displayPath, systemImage: "externaldrive") { pane.open(drive.path) }
+                                }
+                            }
                         }
                     } label: {
                         HStack(spacing: 9) {

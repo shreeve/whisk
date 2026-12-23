@@ -6,7 +6,7 @@ Whisk shows two folders side by side, on your Mac or on another computer. Pick a
 
 ## Copy and sync
 
-1. **Open the two folders.** Double-click folders, use the path at the top, or drop a folder on a pane.
+1. **Open the two folders.** Double-click folders, use the path at the top, or drop a folder on a pane. Click the folder’s name to jump to a folder above it or to another drive.
 2. **Choose the direction** with **←** or **→** beside the center button. The receiving side says **To**.
 3. **Check items.** Click one, **Shift-click** for a range, **⌘-click** for one more. Items dropped from Finder are checked for you. Checking a folder includes everything in it, also hidden items.
 4. **Click the center button.**
@@ -90,7 +90,9 @@ A custom port, proxy, or jump host in your SSH settings keeps its own route.
 
 **Return** or a double-click opens a folder or shows a file in Quick Look. Files on another computer are downloaded for this and removed afterwards. Whisk asks before it downloads more than 25 MB.
 
-Right-click an item for more. **Move to Trash** works on this Mac. **Delete Permanently** on another computer cannot be undone. Both ask first.
+Right-click an item to rename or remove it, or anywhere in a list to make a new folder. All of this works in both panes, on this Mac and on another computer. A new name never replaces another item.
+
+**Move to Trash** works on this Mac. **Delete Permanently** on another computer cannot be undone. Both ask first.
 
 If macOS does not let Whisk read a folder, choose it once with **Choose Folder…**.
 

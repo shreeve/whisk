@@ -59,6 +59,7 @@ struct ContentView: View {
             switch sheet {
             case .preview(let file): returnFocus = .files(file.side)
             case .deletion(let request): returnFocus = .files(request.side)
+            case .naming(let request): returnFocus = .files(request.side)
             case .prompt, .review: returnFocus = .action
             }
         }
@@ -100,6 +101,7 @@ struct ContentView: View {
                 case .prompt(let prompt): SyncPromptView(prompt: prompt)
                 case .review(let review): WhiskReviewSheet(review: workspace.review ?? review)
                 case .deletion(let request): DeleteSheet(request: request)
+                case .naming(let request): NameSheet(request: request)
                 }
             }
             .alert("Whisk", isPresented: Binding(get: { workspace.error != nil }, set: { _ in workspace.error = nil })) {
