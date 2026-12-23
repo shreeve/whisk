@@ -569,7 +569,7 @@ final class ViewTests: XCTestCase {
         let result = try XCTUnwrap(ws.transferResult, ws.error ?? ws.status)
         XCTAssertEqual(result.title, "Everything matches")
         XCTAssertEqual(result.detail, "1 item is already the same")
-        XCTAssertFalse(result.receipt.needsAttention)
+        XCTAssertFalse(result.outcome.needsAttention)
         XCTAssertEqual(ws.status, result.title)
     }
 

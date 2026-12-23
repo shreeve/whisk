@@ -260,24 +260,6 @@ fn a_folder_cannot_be_synced_with_itself_or_its_contents() -> io::Result<()> {
     p.compare().map(drop)
 }
 
-/// PairSync and older versions of Whisk kept unfinished jobs like this.
-#[test]
-fn an_older_unfinished_job_is_never_deleted_or_synced() -> io::Result<()> {
-    everywhere(|p| {
-        let job = "extra/.whisk-transaction";
-        p.source(&[("file", "data")])?;
-        p.destination(&[("extra/.whisk-transaction/receipt", "inspect")])?;
-        p.request.mode = Mode::Mirror;
-        if let Ok(review) = p.compare() {
-            let _ = p.apply(review);
-        }
-        assert_eq!(fs::read(p.dst(job).join("receipt"))?, b"inspect");
-        p.request.destination = p.dst(job);
-        assert!(p.compare().is_err());
-        Ok(())
-    })
-}
-
 #[test]
 fn a_long_review_has_stable_pages_in_order() -> io::Result<()> {
     everywhere(|p| {

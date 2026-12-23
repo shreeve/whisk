@@ -124,12 +124,6 @@ If macOS does not let Whisk read a folder, choose it once with **Choose Folder�
 
 **Settings → General → Show keyboard focus** outlines the active control when you use the keyboard.
 
-## Moving from PairSync
-
-PairSync is now Whisk. When Whisk starts for the first time, it takes over PairSync’s settings. It does not change PairSync, so you can keep both for a while. macOS treats Whisk as a new app and asks again for access to folders and the local network.
-
-PairSync and earlier versions of Whisk could leave unfinished jobs behind. Whisk 0.4 no longer works that way, and cannot continue them. If there are any, **Sync → Unfinished Jobs from Older Versions** lists them. **Show Files in Finder** opens the folder with their files, and **Remove from List** forgets the job without touching any file. To finish or clear such a job properly, open the version that started it. To simply get the files across, sync again.
-
 ## Build from source
 
 You need an Apple silicon Mac with the macOS 27 SDK, stable Rust, and CMake.

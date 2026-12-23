@@ -26,7 +26,7 @@ void whisk_free(char *json);
 
 /* {phase:"Preparing"|"Syncing",items,bytes,itemsDone,bytesDone,waiting}.
  * Preparing counts the items found so far. waiting is null, or the folder that
- * has held up the comparison for two seconds. Only a receipt means that a job
+ * has held up the comparison for two seconds. Only an outcome means that a job
  * is finished. */
 char *whisk_job_progress(const WhiskJob *job);
 
@@ -39,8 +39,8 @@ char *whisk_job_progress(const WhiskJob *job);
  * direction:"push"|"pull"}. The other computer has the destination of a push
  * and the source of a pull. */
 
-/* Copy selected items to names that are free at the destination. Returns a
- * receipt, as whisk_apply does. */
+/* Copy selected items to names that are free at the destination. Returns the
+ * outcome, as whisk_apply does. */
 char *whisk_copy(const WhiskJob *job, const char *request);
 
 /* Compare without changing anything. Returns {rows,counts:{action:rows},bytes,
@@ -62,13 +62,13 @@ char *whisk_search_page(const WhiskJob *job, const char *action, const char *ter
 
 /* Make the destination match the review. Repeat its request, and the numbers
  * that the person agreed to. confirm_empty is 1 only if they also agreed to
- * delete everything because the source is empty. Returns the receipt
+ * delete everything because the source is empty. Returns the outcome
  * {items,bytes,skippedCount,skippedConflicts,needsAttention,ssh,
  * skipped:[{path,kind}]}, which lists at most the last 256 omissions. After a
  * failure or a cancellation, compare and apply again. */
 char *whisk_apply(const WhiskJob *job, const char *request, size_t deletions,
                   uint8_t confirm_empty, size_t skipped_conflicts);
-/* Any 1...256 of the omissions from the receipt, also after cancellation. */
+/* Any 1...256 of the omissions from the outcome, also after cancellation. */
 char *whisk_skipped_page(const WhiskJob *job, size_t offset, size_t limit);
 
 /* A folder on another computer: [{name,directory,symlink,size,seconds,nanos,

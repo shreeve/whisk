@@ -42,5 +42,3 @@ Two Apple silicon Macs with macOS 27, December 22, 2026. Both were busy with oth
 scripts/bench.zsh                    # On this Mac
 MB=4000 scripts/bench.zsh studio.local   # To and from another one
 ```
-
-Measurements of earlier engines are in this file’s history.

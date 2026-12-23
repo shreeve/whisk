@@ -212,7 +212,7 @@ struct WhiskSummary: Decodable, Sendable {
     /// Something at the destination is replaced, deleted, or gets new details.
     var changesExisting: Bool { changes > counts["Add", default: 0] }
     /// What a finished sync did, in plain words.
-    var outcome: String {
+    var tally: String {
         [("Add", "added"), ("Replace", "replaced"), ("Metadata", "with new dates or permissions only"), ("Delete", "deleted")]
             .compactMap { key, words in counts[key].flatMap { $0 > 0 ? "\($0.formatted()) \(words)" : nil } }
             .joined(separator: ", ")
@@ -254,7 +254,7 @@ struct SkippedItem: Equatable, Sendable, Decodable {
 }
 
 /// What a finished job did.
-struct WhiskReceipt: Decodable, Sendable, Equatable {
+struct WhiskOutcome: Decodable, Sendable, Equatable {
     let items: Int
     let bytes: Int64
     let skippedCount, skippedConflicts: Int
@@ -262,29 +262,6 @@ struct WhiskReceipt: Decodable, Sendable, Equatable {
     let needsAttention, ssh: Bool
     /// Only the last of them, if there are many.
     let skipped: [SkippedItem]
-}
-
-/// A job that a version before 0.4 left unfinished. Whisk no longer resumes
-/// those. It only remembers where they kept their files.
-struct OlderJob: Identifiable, Equatable {
-    let id, destination, recovery: String
-    let host: String?
-
-    init?(saved: [String: String]) {
-        guard let id = saved["id"], id.utf8.count == 32, id.allSatisfy({ $0.isASCII && $0.isHexDigit }),
-              let path = saved["destination"], path.isAbsoluteFolder,
-              let storage = saved["recovery"], storage.isAbsoluteFolder else { return nil }
-        self.id = id
-        destination = path
-        recovery = storage
-        host = saved["host"]
-    }
-
-    var saved: [String: String] {
-        var fields = ["id": id, "destination": destination, "recovery": recovery]
-        fields["host"] = host
-        return fields
-    }
 }
 
 struct WhiskConsent: Sendable {
@@ -397,14 +374,14 @@ final class WhiskJob: @unchecked Sendable {
     }
 
     /// Make the destination match, as reviewed.
-    func apply(_ request: WhiskRequest, consent: WhiskConsent) async throws -> WhiskReceipt {
+    func apply(_ request: WhiskRequest, consent: WhiskConsent) async throws -> WhiskOutcome {
         try await run {
             try whisk_apply($0, request.json, consent.deletions, consent.confirmEmpty ? 1 : 0, consent.skippedConflicts)
         }
     }
 
     /// Copy new items at once. A name that is taken stays as it is.
-    func copy(_ request: WhiskRequest) async throws -> WhiskReceipt {
+    func copy(_ request: WhiskRequest) async throws -> WhiskOutcome {
         try await request.remote?.verifyHelper()
         return try await run { try whisk_copy($0, request.json) }
     }
@@ -460,13 +437,13 @@ extension RemoteHost {
     }
 
     func preview(_ item: FileItem, version: String, in dir: String, output: String, allowLarge: Bool) async throws {
-        struct Receipt: Decodable, Sendable { let bytes: Int64 }
+        struct Download: Decodable, Sendable { let bytes: Int64 }
         guard item.name.isItemName, item.size >= 0, version == item.remoteVersion, !version.utf8.contains(0),
               output.isAbsoluteFolder else { throw UserError("Refresh the folder and select a file.") }
-        let receipt: Receipt = try await WhiskJob().ask(.init(host: self, dir: dir), helper: ssh.helper) {
+        let download: Download = try await WhiskJob().ask(.init(host: self, dir: dir), helper: ssh.helper) {
             whisk_preview($0, $1, $2, item.name, version, UInt64(item.size), allowLarge ? 1 : 0, whiskRoot(output))
         }
-        guard receipt.bytes == item.size else { throw UserError("Incomplete preview download.") }
+        guard download.bytes == item.size else { throw UserError("Incomplete preview download.") }
     }
 }
 

@@ -128,7 +128,7 @@ Install = component
     section id: 'install', class: 'wrap split'
       div
         img src: 'site/whisk.svg', class: 'install-icon', alt: ''
-        h2 'Get Whisk 0.4.'
+        h2 'Get Whisk.'
         p class: 'body', 'For Apple silicon Macs running macOS 27 or later. Homebrew installs the app and the whisk command together.'
         div class: 'command flex items-center justify-between'
           code BREW
@@ -136,16 +136,9 @@ Install = component
         p class: 'small'
           'Prefer a download? Get the '
           a href: RELEASE, 'signed, notarized app'
-          '. On macOS 13 to 26, use '
-          a href: "#{REPO}/releases/tag/v0.3.0", 'Whisk 0.3.0'
           '.'
       div class: 'answers'
         h3 'Good to know'
-        details
-          summary 'I use PairSync. What changes?'
-          p
-            'PairSync is now Whisk. It takes over your settings when it first starts. Unfinished jobs from older versions are listed, and their files stay where they are. macOS asks again for access to your folders and local network. '
-            a href: "#{GUIDE}#moving-from-pairsync", 'Moving from PairSync'
         details
           summary 'Can I undo a sync?'
           p 'No. The preview shows every change before anything happens. Replaced and deleted files bypass the Trash, so keep a separate backup.'
@@ -196,7 +189,7 @@ export Home = component
               a class: 'cta', href: '#install'
                 Icon name: 'terminal', class: 'size-5'
                 'Homebrew'
-            p class: 'required', 'Whisk 0.4 · Apple silicon · macOS 27+'
+            p class: 'required', 'Apple silicon · macOS 27+'
           Browser
       main
         Review

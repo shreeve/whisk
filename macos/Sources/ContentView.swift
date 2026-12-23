@@ -44,16 +44,6 @@ struct ContentView: View {
         .frame(minWidth: 920, minHeight: 520)
         .ignoresSafeArea(.container, edges: .top)
         .focusedSceneValue(\.paneFocus, $focus)
-        // Keep the former Mirror shortcuts as aliases for the same safe review.
-        .onKeyPress(keys: ["f", "F"]) { press in
-            guard workspace.canPreview else { return .ignored }
-            switch press.modifiers {
-            case [.command, .shift]: workspace.preview(direction: .leftToRight)
-            case [.command, .option]: workspace.preview(direction: .rightToLeft)
-            default: return .ignored
-            }
-            return .handled
-        }
         .onChange(of: workspace.sheet?.id) {
             guard let sheet = workspace.sheet else { return }
             switch sheet {

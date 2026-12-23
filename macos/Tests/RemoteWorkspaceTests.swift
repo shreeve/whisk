@@ -57,8 +57,8 @@ final class RemoteWorkspaceTests: XCTestCase {
             try await waitFor(seconds: 30) { !ws.isWorking && ws.destination.isReady }
             XCTAssertNil(ws.error)
             let result = try XCTUnwrap(ws.transferResult, ws.status)
-            XCTAssertEqual(result.receipt.skipped, push ? [.init(path: name + "/pipe", kind: "named pipe")] : [])
-            XCTAssertTrue(result.receipt.ssh)
+            XCTAssertEqual(result.outcome.skipped, push ? [.init(path: name + "/pipe", kind: "named pipe")] : [])
+            XCTAssertTrue(result.outcome.ssh)
             XCTAssertTrue(result.detail.hasPrefix("3 items copied to "), result.detail)
             XCTAssertTrue(ws.source.selection.isEmpty)
             XCTAssertEqual(ws.destination.items.map(\.name), [name])

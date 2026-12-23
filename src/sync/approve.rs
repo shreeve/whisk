@@ -129,7 +129,7 @@ impl Review {
     /// as it is now, or left alone and listed.
     pub fn apply(self, current: &Request, consent: Consent) -> io::Result<super::Outcome> {
         let approved = self.approve(current, Approval::Sync(consent))?;
-        super::direct::run(&approved)
+        super::apply::run(&approved)
     }
 }
 

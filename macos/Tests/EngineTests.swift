@@ -12,7 +12,7 @@ struct Comparison {
     func paths(_ action: String) -> [String] { rows.filter { $0.action == action }.map(\.path) }
 
     @discardableResult
-    func apply() async throws -> WhiskReceipt {
+    func apply() async throws -> WhiskOutcome {
         try await job.apply(request, consent: WhiskConsent(deletions: summary.deletions,
                                                            confirmEmpty: summary.requiresEmptyConfirmation,
                                                            skippedConflicts: summary.skippedConflicts))
@@ -44,7 +44,7 @@ extension SyncPlan {
         return Comparison(plan: self, job: job, request: request, summary: summary, rows: rows)
     }
 
-    func copied(verify: Bool = false, thunderbolt: Bool = false) async throws -> WhiskReceipt {
+    func copied(verify: Bool = false, thunderbolt: Bool = false) async throws -> WhiskOutcome {
         try await WhiskJob().copy(request(intent: .copy, verify: verify, thunderbolt: thunderbolt))
     }
 }
@@ -86,12 +86,12 @@ final class EngineTests: XCTestCase {
         try write(from + "/taken", "new")
         try write(to + "/taken", "keep")
         for verify in [false, true] {
-            let receipt = try await plan.copied(verify: verify)
-            XCTAssertEqual([receipt.items, Int(receipt.bytes), receipt.skippedCount], [2, 5, 3])
-            XCTAssertEqual(Set(receipt.skipped.map(\.description)),
+            let outcome = try await plan.copied(verify: verify)
+            XCTAssertEqual([outcome.items, Int(outcome.bytes), outcome.skippedCount], [2, 5, 3])
+            XCTAssertEqual(Set(outcome.skipped.map(\.description)),
                            ["special file (named pipe)  ·  album/pipe", "already at the destination  ·  taken", "no longer there  ·  gone"])
-            XCTAssertTrue(receipt.needsAttention)
-            XCTAssertFalse(receipt.ssh)
+            XCTAssertTrue(outcome.needsAttention)
+            XCTAssertFalse(outcome.ssh)
             XCTAssertEqual(try text(to + "/album/photo"), "12345")
             XCTAssertEqual(try text(to + "/taken"), "keep")
             try FileManager.default.removeItem(atPath: to + "/album")
@@ -108,14 +108,14 @@ final class EngineTests: XCTestCase {
         let found = try await plan.compared()
         XCTAssertEqual(found.rows.map { [$0.action, $0.path] }, [["Replace", "changed"], ["Delete", "extra"], ["Add", "line\nbreak"]])
         XCTAssertEqual([found.summary.changes, found.summary.deletions, Int(found.summary.bytes)], [3, 1, 14])
-        XCTAssertEqual(found.summary.outcome, "1 added, 1 replaced, 1 deleted")
+        XCTAssertEqual(found.summary.tally, "1 added, 1 replaced, 1 deleted")
         XCTAssertTrue(found.summary.changesExisting)
         XCTAssertEqual(try names(to), ["changed", "extra"], "A comparison changes nothing")
         await assertFails("Whisk: ") { _ = try await found.job.apply(found.request, consent: WhiskConsent()) }
         XCTAssertEqual(try names(to), ["changed", "extra"], "Deletions need the exact number")
 
-        let receipt = try await plan.compared().apply()
-        XCTAssertEqual([receipt.items, Int(receipt.bytes), receipt.skippedCount], [3, 14, 0])
+        let outcome = try await plan.compared().apply()
+        XCTAssertEqual([outcome.items, Int(outcome.bytes), outcome.skippedCount], [3, 14, 0])
         XCTAssertEqual(try names(to), ["changed", "line\nbreak"])
         let again = try await plan.compared()
         XCTAssertEqual([again.summary.changes, again.summary.counts["Skip"]], [0, 2])
@@ -144,10 +144,10 @@ final class EngineTests: XCTestCase {
         let reduced = try await plan.compared()
         let summary = try await reduced.job.skipConflicts(reduced.request, count: 1)
         XCTAssertEqual([summary.conflicts, summary.skippedConflicts, summary.changes], [0, 1, 1])
-        let receipt = try await reduced.job.apply(reduced.request, consent: WhiskConsent(skippedConflicts: 1))
-        XCTAssertEqual(receipt.skipped, [SkippedItem(path: "item", kind: "conflict")])
-        XCTAssertEqual([receipt.items, receipt.skippedConflicts], [1, 1])
-        XCTAssertEqual(receipt.completionTitle(for: .syncNow), "Sync completed • Conflicts skipped")
+        let outcome = try await reduced.job.apply(reduced.request, consent: WhiskConsent(skippedConflicts: 1))
+        XCTAssertEqual(outcome.skipped, [SkippedItem(path: "item", kind: "conflict")])
+        XCTAssertEqual([outcome.items, outcome.skippedConflicts], [1, 1])
+        XCTAssertEqual(outcome.completionTitle(for: .syncNow), "Sync completed • Conflicts skipped")
         XCTAssertEqual(try text(plan.destination.dir + "/item/inside"), "keep")
         XCTAssertEqual(try text(plan.destination.dir + "/new"), "copy")
     }
@@ -200,12 +200,12 @@ final class EngineTests: XCTestCase {
         try createFolder(plan.source.dir + "/pipes")
         for n in 0..<300 { XCTAssertEqual(mkfifo(plan.source.dir + "/pipes/\(n)", 0o600), 0) }
         let job = try WhiskJob()
-        let receipt = try await job.copy(plan.request(intent: .copy))
-        XCTAssertEqual([receipt.skippedCount, receipt.skipped.count], [300, 256])
-        XCTAssertFalse(receipt.needsAttention, "Pipes are never worth copying")
+        let outcome = try await job.copy(plan.request(intent: .copy))
+        XCTAssertEqual([outcome.skippedCount, outcome.skipped.count], [300, 256])
+        XCTAssertFalse(outcome.needsAttention, "Pipes are never worth copying")
         let all = try await job.skippedPage(offset: 0, limit: 256) + job.skippedPage(offset: 256, limit: 256)
         XCTAssertEqual(Set(all.map(\.path)).count, 300)
-        XCTAssertEqual(Array(all.suffix(256)), receipt.skipped)
+        XCTAssertEqual(Array(all.suffix(256)), outcome.skipped)
     }
 
     func testFiltersAndSearchFindTheSameRowsAsAFullRead() async throws {
@@ -254,8 +254,8 @@ final class EngineTests: XCTestCase {
         _ = try await Command("/bin/chmod", ["+a", "everyone deny delete", folder]).run().output()
         addTeardownBlock { _ = try await Command("/bin/chmod", ["-N", folder]).run().output() }
         let plan = try SyncPlan(from: .init(dir: base), to: .init(dir: to), mode: .update, scope: .selection(["Desktop"]))
-        let receipt = try await plan.copied()
-        XCTAssertEqual([receipt.items, Int(receipt.bytes), receipt.skippedCount], [3, 3_000_004, 0])
+        let outcome = try await plan.copied()
+        XCTAssertEqual([outcome.items, Int(outcome.bytes), outcome.skippedCount], [3, 3_000_004, 0])
         XCTAssertTrue(FileManager.default.contentsEqual(atPath: folder, andPath: to + "/Desktop"))
         let listing = try await Command("/bin/ls", ["-lde", to + "/Desktop"]).run().output()
         XCTAssertTrue(listing.contains("everyone deny delete"), listing)

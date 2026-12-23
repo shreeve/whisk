@@ -1,6 +1,6 @@
 # Whisk website
 
-[GitHub Pages](https://shreeve.github.io/whisk/) serves `docs/` from `main`. The technical notes and benchmarks live there too. **A push to `main` deploys the site.** The page describes 0.4.0, so push it together with the approved release. Keep the download, Homebrew, and setup instructions aligned with that release.
+[GitHub Pages](https://shreeve.github.io/whisk/) serves `docs/` from `main`. The technical notes and benchmarks live there too. **A push to `main` deploys the site.** The page describes the latest release, so push changes to it together with that release.
 
 Edit [the Rip page](app/routes/index.rip), [components](app/components/ui.rip), [styles](../docs/site/whisk.css), and [HTML shell](../docs/index.html). Run `./website/build.sh` from the repository root to package the Rip modules and copy the Rip and Tailwind runtimes. The build needs Python 3 and a built [Rip](https://github.com/shreeve/rip) checkout with `LICENSE`, `dist/@rip/rip.min.js`, and `dist/@rip/tailwind.min.js`. Set `RIP=/absolute/path/to/rip` unless the checkout sits beside this one. Commit the sources and generated files together.
 

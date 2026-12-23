@@ -19,10 +19,10 @@
 //! # }
 //! ```
 mod ahead;
+mod apply;
 mod approve;
 mod compare;
 mod copy;
-mod direct;
 mod files;
 mod place;
 mod plan;

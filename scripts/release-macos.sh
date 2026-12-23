@@ -21,8 +21,10 @@ if $preview; then
   ditto -c -k --keepParent dist/Whisk.app dist/Whisk-preview.zip
   exit 0
 fi
-notes="macos/notes/$version.md"
-[[ -s "$notes" ]] || { echo "Write release notes in $notes" >&2; exit 1; }
+# The version's section of the changelog, without its heading.
+notes=$(awk -v heading="## $version · " 'index($0, "## ") == 1 {found = index($0, heading) == 1; next} found' CHANGELOG.md)
+[[ "$notes" == *[![:space:]]* ]] && ! grep -q "^## $version · Unreleased" CHANGELOG.md ||
+  { echo "Give $version a dated section in CHANGELOG.md" >&2; exit 1; }
 [[ -z "$(git status --porcelain)" ]] || { echo "Commit the release before building it" >&2; exit 1; }
 export NOTARY_PROFILE="${NOTARY_PROFILE:-notary-tool}"
 xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" >/dev/null
@@ -44,7 +46,7 @@ ditto "$app" "$out/Whisk.app"
 archive="$out/feed/Whisk-$version.zip"
 ditto -c -k --keepParent "$out/Whisk.app" "$archive"
 cp "$archive" "$out/Whisk.zip"
-cp "$notes" "$out/feed/Whisk-$version.md"
+printf '## Whisk %s\n%s\n' "$version" "$notes" > "$out/feed/Whisk-$version.md"
 url="https://github.com/shreeve/whisk/releases/download/v$version/"
 "$sparkle/bin/generate_appcast" --download-url-prefix "$url" --embed-release-notes --link https://github.com/shreeve/whisk "$out/feed"
 feed="$out/feed/appcast.xml"

@@ -1,7 +1,7 @@
 import Observation
 import SwiftUI
 
-extension WhiskReceipt {
+extension WhiskOutcome {
     func completionTitle(for intent: SyncIntent) -> String {
         let action = intent.actionName
         if skippedConflicts > 0 { return "\(action) completed • Conflicts skipped" }
@@ -13,7 +13,7 @@ extension WhiskReceipt {
 struct TransferResult {
     let intent: SyncIntent
     let destination: SyncEndpoint
-    let receipt: WhiskReceipt
+    let outcome: WhiskOutcome
     let elapsed: TimeInterval
     let skippedJob: WhiskJob?
     let leftRevision: UUID
@@ -26,7 +26,7 @@ struct TransferResult {
     }
     var title: String {
         if matched { return reviewed.extras > 0 ? "Nothing to update" : "Everything matches" }
-        return receipt.completionTitle(for: intent)
+        return outcome.completionTitle(for: intent)
     }
     /// A comparison that found nothing to do.
     var matched: Bool { intent != .copy && reviewed.changes == 0 }
@@ -38,13 +38,13 @@ struct TransferResult {
                     reviewed.skipped > 0 ? "\(reviewed.skipped.formatted()) special items skipped" : ""]
                 .filter { !$0.isEmpty }.joined(separator: "  ·  ")
         }
-        let items = receipt.items == 1 ? "1 item" : "\(receipt.items.formatted()) items"
+        let items = outcome.items == 1 ? "1 item" : "\(outcome.items.formatted()) items"
         if intent == .copy {
-            return "\(items) copied to \(destination.folderName)  ·  \(receipt.bytes.formattedFileSize)"
+            return "\(items) copied to \(destination.folderName)  ·  \(outcome.bytes.formattedFileSize)"
         }
         // Items left out during the job make the reviewed counts too high.
-        let outcome = reviewed.changes == receipt.items ? reviewed.outcome : "\(items) changed"
-        return receipt.bytes > 0 ? "\(receipt.bytes.formattedFileSize) copied to \(destination.folderName)  ·  \(outcome)" : outcome
+        let changes = reviewed.changes == outcome.items ? reviewed.tally : "\(items) changed"
+        return outcome.bytes > 0 ? "\(outcome.bytes.formattedFileSize) copied to \(destination.folderName)  ·  \(changes)" : changes
     }
 }
 
@@ -238,13 +238,13 @@ private struct IdleStatus: View {
     }
 
     @ViewBuilder private func finished(_ result: TransferResult) -> some View {
-        let receipt = result.receipt
-        if receipt.needsAttention { icon("exclamationmark.triangle.fill", Ink.caution) }
+        let outcome = result.outcome
+        if outcome.needsAttention { icon("exclamationmark.triangle.fill", Ink.caution) }
         else { icon("checkmark.circle.fill", Ink.positive) }
-        StatusText(title: receipt.skipped.isEmpty ? result.title : result.title.replacing(" with skips", with: ""), detail: result.detail + "  ·  " + result.duration, identifier: "result") {
-            SkippedItemsButton(paths: receipt.skipped, total: receipt.skippedCount, job: result.skippedJob)
+        StatusText(title: outcome.skipped.isEmpty ? result.title : result.title.replacing(" with skips", with: ""), detail: result.detail + "  ·  " + result.duration, identifier: "result") {
+            SkippedItemsButton(paths: outcome.skipped, total: outcome.skippedCount, job: result.skippedJob)
         }
-        .help("\(result.destination.label.displayPath) · \(receipt.bytes.exactFileSize)")
+        .help("\(result.destination.label.displayPath) · \(outcome.bytes.exactFileSize)")
         if result.destination.host == nil {
             Button { NSWorkspace.shared.open(URL(fileURLWithPath: result.destination.dir, isDirectory: true)) } label: {
                 Image(systemName: "folder").font(.system(size: 15))
@@ -349,7 +349,7 @@ final class TransferLog {
     private static let limit = 10_000
     private(set) var entries: [LogEntry] = []
     private(set) var omitted = 0
-    private(set) var skippedReport: (job: WhiskJob, receipt: WhiskReceipt)?
+    private(set) var skippedReport: (job: WhiskJob, outcome: WhiskOutcome)?
     private let defaults: UserDefaults?
     var isVisible: Bool {
         didSet { defaults?.set(isVisible, forKey: "showLog") }
@@ -376,19 +376,19 @@ final class TransferLog {
         entries.append(contentsOf: tail.map { LogEntry(time: time, message: $0, isError: isError) })
     }
 
-    func reportSkippedItems(_ receipt: WhiskReceipt, job: WhiskJob) {
+    func reportSkippedItems(_ outcome: WhiskOutcome, job: WhiskJob) {
         skippedReport = nil
-        guard receipt.skippedCount > 0 else { return }
-        let missing = receipt.skippedCount - receipt.skipped.count
+        guard outcome.skippedCount > 0 else { return }
+        let missing = outcome.skippedCount - outcome.skipped.count
         if missing > 0 {
-            skippedReport = (job, receipt)
+            skippedReport = (job, outcome)
             omitted += missing
-            append("Showing the last \(receipt.skipped.count) skipped items • \(missing) omitted")
+            append("Showing the last \(outcome.skipped.count) skipped items • \(missing) omitted")
         }
-        if receipt.skippedConflicts > 0 {
-            append("Skipped because of conflicts: \(receipt.skippedConflicts.formatted())", isError: true)
+        if outcome.skippedConflicts > 0 {
+            append("Skipped because of conflicts: \(outcome.skippedConflicts.formatted())", isError: true)
         }
-        append(receipt.skipped.map { "Skipped " + $0.description }, isError: false)
+        append(outcome.skipped.map { "Skipped " + $0.description }, isError: false)
     }
 
     func clear() {
@@ -412,7 +412,7 @@ struct LogPanel: View {
                 }
                 Spacer()
                 if let report = log.skippedReport {
-                    SkippedItemsButton(paths: report.receipt.skipped, total: report.receipt.skippedCount, job: report.job)
+                    SkippedItemsButton(paths: report.outcome.skipped, total: report.outcome.skippedCount, job: report.job)
                         .id(ObjectIdentifier(report.job))
                 }
                 Toggle("Follow output", isOn: $follow)

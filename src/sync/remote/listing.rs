@@ -196,7 +196,7 @@ fn digest(
     cancel: &Cancellation,
 ) -> io::Result<Option<Vec<u128>>> {
     let answer = (|| {
-        let dir = direct::folder(root, direct::parent(&ask.path))?;
+        let dir = apply::folder(root, apply::parent(&ask.path))?;
         let name = ask.path.file_name().ok_or_else(invalid)?;
         let mut answer = Vec::new();
         if ask.rounds & !DETAILS != 0 {

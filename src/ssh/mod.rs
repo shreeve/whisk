@@ -2,8 +2,8 @@
 //! fixed bootstrap command is read by a shell. Everything else, including
 //! every path, travels inside the session.
 mod bridge;
+mod cable;
 mod connection;
-mod direct;
 mod session;
 pub(crate) mod wire;
 

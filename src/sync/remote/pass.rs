@@ -3,15 +3,15 @@
 //! The receiver asks for items in the order of its review and does not wait
 //! for one before it asks for the next. The source reads several at a time,
 //! as they are now, and answers in order. The receiver writes them on several
-//! threads. The rules are those of a local pass in `direct`.
+//! threads. The rules are those of a local pass in `apply`.
 use super::attrs::{Destination, Incoming, Outgoing};
 use super::source::Included;
 use super::stream::{short_span, transfer, Pool, ShortSpan, BLOCK};
 use super::*;
 use crate::job::{Phase, Progress};
 use crate::ssh::{Input, Output};
+use crate::sync::apply::{self, folder, parent, Group, Landed, Linked, Parents, Rows};
 use crate::sync::approve::Approved;
-use crate::sync::direct::{self, folder, parent, Group, Landed, Linked, Parents, Rows};
 use crate::sync::files::{self, Check, Slot};
 use rustix::fs::{self, AtFlags};
 use std::collections::{HashMap, HashSet};
@@ -302,7 +302,7 @@ impl Sender<'_> {
                 self.item(&ask, &path, &mut parents, &mut part)
             };
             if let Err(e) = result {
-                if direct::fatal(&e) {
+                if apply::fatal(&e) {
                     return Err(e);
                 }
                 part.data.truncate(start);
@@ -330,7 +330,7 @@ impl Sender<'_> {
         let dir = match ask {
             Ask::Exists => {
                 let found = parents.open(path).and_then(|dir| scan::exists(dir, name));
-                out.push(if direct::missing(found)? { YES } else { NO });
+                out.push(if apply::missing(found)? { YES } else { NO });
                 return Ok(());
             }
             Ask::Folder => {
@@ -353,7 +353,7 @@ impl Sender<'_> {
             file => file?,
         };
         let stamp = scan::metadata(fs::fstat(&file)?)?;
-        direct::check_regular(&stamp)?;
+        apply::check_regular(&stamp)?;
         match ask {
             Ask::Link(number) if *number == stamp.ino => {
                 out.push(YES);
@@ -558,7 +558,7 @@ struct Reply {
 }
 
 struct Receiver<'a> {
-    job: direct::Job<'a>,
+    job: apply::Job<'a>,
     device: u64,
     pending: Mutex<usize>,
     idle: Condvar,
@@ -580,9 +580,9 @@ pub(super) fn receive(approved: &Approved, io: &mut Connection) -> io::Result<Ou
     let review = &approved.review;
     let cancel = &review.cancel;
     review.destination.still_there()?;
-    let plan = direct::Plan::of(review, approved.count);
+    let plan = apply::Plan::of(review, approved.count);
     let receiver = Receiver {
-        job: direct::Job::new(None, &review.destination.fd, cancel, plan),
+        job: apply::Job::new(None, &review.destination.fd, cancel, plan),
         device: review.source.initial().dev,
         pending: Mutex::new(0),
         idle: Condvar::new(),
@@ -652,7 +652,7 @@ pub(super) fn receive(approved: &Approved, io: &mut Connection) -> io::Result<Ou
     });
     cancel.check()?;
     result?;
-    direct::finish(receiver.job, &review.destination)
+    apply::finish(receiver.job, &review.destination)
 }
 
 /// Sends requests from the review and tells the reader what to expect.
@@ -818,7 +818,7 @@ impl Asker<'_, '_> {
         // the source to still be there, or a lost drive would look empty.
         if review.summary.deletions > 0 {
             self.roots(review)?;
-            for item in direct::reverse(&review.records) {
+            for item in apply::reverse(&review.records) {
                 let item = item?;
                 if item.row.action == Action::Delete {
                     self.ask(What::Extra, item)?;
@@ -827,7 +827,7 @@ impl Asker<'_, '_> {
             self.settle()?;
         }
         // Folder dates come last, because every change inside one updates it.
-        for item in direct::reverse(&review.records) {
+        for item in apply::reverse(&review.records) {
             let item = item?;
             if rows.unfinished(&item) {
                 self.ask(What::Folder, item)?;
@@ -1101,7 +1101,7 @@ impl Receiver<'_> {
                             out.file.write_all_at(data, pos)
                         });
                         if let Err(e) = written {
-                            slot = Err(if direct::fatal(&e) {
+                            slot = Err(if apply::fatal(&e) {
                                 self.fail(e);
                                 stopped()
                             } else {
@@ -1231,8 +1231,8 @@ impl Receiver<'_> {
         let output = scan::open_file(dir, name(item.path())?)?;
         let old = scan::metadata(fs::fstat(&output)?)?;
         let compared = item.record.destination.as_ref().ok_or_else(invalid)?;
-        if !direct::matches(&old, compared, &reply.stamp) {
-            return Err(direct::taken());
+        if !apply::matches(&old, compared, &reply.stamp) {
+            return Err(apply::taken());
         }
         files::update(&output, || {
             if let Some(details) = reply.details {

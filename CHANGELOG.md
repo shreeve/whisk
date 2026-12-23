@@ -2,13 +2,18 @@
 
 Dates use Mountain Time.
 
+## 0.4.1 · Unreleased
+
+- Whisk treats every hidden folder like any other. Only the names that you exclude are left out.
+- The unused shortcuts ⇧⌘F and ⌥⌘F are gone. ⇧⌘S and ⌥⌘S preview a sync.
+
 ## 0.4.0 · December 22, 2026
 
-Whisk and PairSync are now one app, with a new engine that the app and the `whisk` command share. The app needs macOS 27. On macOS 13 to 26, stay with 0.3.0.
+The app and the `whisk` command share a new engine. The app needs macOS 27. On macOS 13 to 26, stay with 0.3.0.
 
 ### New
 
-- **The Mac app shows two folders side by side.** Copy, sync, and delete extras in either direction, on this Mac, over SSH, or over a Thunderbolt cable. This was PairSync. Whisk takes over its settings when it first starts.
+- **The Mac app shows two folders side by side.** Copy, sync, and delete extras in either direction, on this Mac, over SSH, or over a Thunderbolt cable.
 - **`whisk sync` makes one folder match another.** It adds and replaces, and deletes only with `--delete`. Use `-n` for a preview.
 - **The app shows the matching command** in the preview and the log. **Sync → Copy Command** copies it.
 - **Copy starts at once,** without a preview or stages. On one APFS volume it clones, which takes almost no time or space.
@@ -26,9 +31,9 @@ Whisk and PairSync are now one app, with a new engine that the app and the `whis
 - `--json` has new events. The [README](README.md#in-scripts) lists them.
 - The helper on the other computer is now in `~/.local/lib/whisk`. A `whisk` that you installed there yourself is no longer replaced.
 
-### Changed for PairSync and earlier test versions
+### Changed for the app
 
-- **Unfinished jobs from older versions are only listed,** under **Sync → Unfinished Jobs from Older Versions**. Their files stay where they are. To finish or clear one, use the version that started it. New jobs leave nothing behind to recover.
+- A stopped job leaves nothing behind to recover.
 - Quick Mode works on every disk. Dates are compared as finely as both disks can store them, and permissions are ignored on disks that have none, such as exFAT.
 - Hard links are kept as links in a sync. They are no longer conflicts.
 - If something changed at the destination after the preview, Whisk leaves it alone and lists it.
@@ -38,7 +43,7 @@ Whisk and PairSync are now one app, with a new engine that the app and the `whis
 
 - Whisk preserves symbolic links verbatim, including directly selected, absolute, and dangling links. Opening a copied link can lead outside the destination. The CLI and app drop the `--unsafe-links` opt-in.
 - Named pipes, Unix sockets, and character and block devices are skipped and reported by type and path. The CLI emits JSON `skipped` events and the Mac app shows a clickable skip count.
-- Both ends require `WHISK-8`. Pinned PairSync transfers use a separate, versioned remote helper. Standalone transfers keep using `~/.local/bin/whisk`.
+- Both ends require `WHISK-8`. The Mac app uses a separate, versioned remote helper. The command keeps using `~/.local/bin/whisk`.
 
 ## 0.2.2 · December 19, 2026
 
@@ -47,17 +52,17 @@ Whisk and PairSync are now one app, with a new engine that the app and the `whis
 
 ## 0.2.1 · December 17, 2026
 
-- Fixed an archive header error that caused transfers of files 8.589934592 GB or larger to fail and PairSync to fall back to rsync.
+- Fixed an archive header error that caused transfers of files 8.589934592 GB or larger to fail.
 - Increased the Thunderbolt receive buffer to keep transfers moving during brief disk stalls.
 - Added automatic updates for private 0.2.0 helpers on matching systems. For Homebrew-managed helpers, update Whisk on both Macs.
 - Added **Check for Updates** to preview builds and signed the Sparkle update feed.
 
 ## 0.2.0 · December 17, 2026
 
-- Added multi-item copies to the command line and PairSync. Whisk sends files and folders together in one stream.
+- Added multi-item copies to the command line. Whisk sends files and folders together in one stream.
 - Added automatic Thunderbolt detection when connecting by SSH name. Whisk checks the cable route on both Macs.
 - Added drag-and-drop copying, destination review, and live transfer speeds to the Mac app.
-- Added `--json` progress reports so PairSync can show the active file, file count, and bytes transferred.
+- Added `--json` progress reports so other programs can show the active file, file count, and bytes transferred.
 
 ## 0.1.0 · December 16, 2026
 

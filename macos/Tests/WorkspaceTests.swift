@@ -127,7 +127,7 @@ final class WorkspaceTests: XCTestCase {
         ws.left.deselectAll()
         ws.syncNow()
         let folder = try XCTUnwrap(ws.folderPrompt)
-        ws.useThunderboltData.toggle()
+        ws.useThunderbolt.toggle()
         XCTAssertNil(ws.sheet)
         ws.confirm(folder)
         XCTAssertFalse(ws.isWorking)
@@ -332,7 +332,7 @@ final class WorkspaceTests: XCTestCase {
         ws.copySelection(skippingConfirmation: true)
         try await waitFor { !ws.isWorking }
         XCTAssertNil(ws.review)
-        XCTAssertEqual(ws.transferResult?.receipt.skipped, [.init(path: "café", kind: "already at the destination")])
+        XCTAssertEqual(ws.transferResult?.outcome.skipped, [.init(path: "café", kind: "already at the destination")])
         XCTAssertTrue(ws.statusNeedsAttention)
         XCTAssertEqual(try String(contentsOfFile: ws.right.path + "/café", encoding: .utf8), "late arrival")
         ws.right.refresh()
@@ -375,7 +375,7 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertNotNil(ws.transferResult)
         XCTAssertNil(ws.review)
         XCTAssertNil(ws.transferProgress)
-        XCTAssertEqual(ws.transferResult?.receipt.bytes, 3)
+        XCTAssertEqual(ws.transferResult?.outcome.bytes, 3)
         XCTAssertEqual(ws.status, "Copy completed")
         XCTAssertEqual(ws.transferResult?.title, ws.status)
         XCTAssertTrue(try XCTUnwrap(ws.transferResult).detail.hasPrefix("1 item copied to "))
@@ -393,7 +393,7 @@ final class WorkspaceTests: XCTestCase {
         ws.left.selectAll()
         ws.copySelection(skippingConfirmation: true)
         try await waitFor { !ws.isWorking && ws.right.isReady }
-        XCTAssertEqual(ws.transferResult?.receipt.skipped, [.init(path: "project/pipe", kind: "named pipe")])
+        XCTAssertEqual(ws.transferResult?.outcome.skipped, [.init(path: "project/pipe", kind: "named pipe")])
         XCTAssertTrue(ws.log.entries.contains { $0.message.contains("project/pipe") })
         XCTAssertFalse(ws.log.isVisible)
         XCTAssertNil(try FileID.read(ws.right.path + "/project/pipe"))
@@ -422,7 +422,7 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(review.summary.bytes, 7)
         ws.apply(review)
         try await waitFor { !ws.isWorking && ws.right.isReady }
-        XCTAssertEqual(ws.transferResult?.receipt.bytes, 7)
+        XCTAssertEqual(ws.transferResult?.outcome.bytes, 7)
         XCTAssertNil(ws.transferProgress)
     }
 
@@ -981,7 +981,7 @@ final class WorkspaceTests: XCTestCase {
                 ws.source.selectAll()
                 XCTAssertNil(ws.transferResult, "A new selection should reveal the mode and direction controls")
                 ws.source.refresh()
-                XCTAssertNil(ws.transferResult, "A stale receipt must not flash during refresh")
+                XCTAssertNil(ws.transferResult, "A stale outcome must not flash during refresh")
             }
         }
     }
@@ -998,7 +998,7 @@ final class WorkspaceTests: XCTestCase {
         ws.apply(review)
         try await waitFor { !ws.isWorking }
         XCTAssertNil(ws.error)
-        XCTAssertEqual(ws.transferResult?.receipt.skipped, [.init(path: "café", kind: "changed at the destination")])
+        XCTAssertEqual(ws.transferResult?.outcome.skipped, [.init(path: "café", kind: "changed at the destination")])
         XCTAssertEqual(ws.status, "Sync completed with skips")
         XCTAssertTrue(ws.statusNeedsAttention)
         XCTAssertFalse(ws.left.selection.isEmpty, "Keep the selection so another sync is one click away")
@@ -1024,7 +1024,7 @@ final class WorkspaceTests: XCTestCase {
             ws.apply(review, consent: WhiskConsent())
             try await waitFor { !ws.isWorking }
             XCTAssertNil(ws.error)
-            XCTAssertEqual(ws.transferResult?.receipt.skipped,
+            XCTAssertEqual(ws.transferResult?.outcome.skipped,
                            sourceChanged ? [] : [.init(path: name, kind: "changed at the destination")])
             XCTAssertEqual(ws.statusNeedsAttention, !sourceChanged)
             XCTAssertEqual(try text(target), "late edit")
@@ -1099,9 +1099,9 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: ws.right.path + "/café"))
         ws.apply(reduced, consent: consent)
         try await waitFor { !ws.isWorking && ws.right.isReady }
-        let receipt = try XCTUnwrap(ws.transferResult?.receipt, ws.error ?? "")
-        XCTAssertEqual(receipt.skipped, [SkippedItem(path: "stale", kind: "conflict")])
-        XCTAssertEqual(receipt.skippedConflicts, 1)
+        let outcome = try XCTUnwrap(ws.transferResult?.outcome, ws.error ?? "")
+        XCTAssertEqual(outcome.skipped, [SkippedItem(path: "stale", kind: "conflict")])
+        XCTAssertEqual(outcome.skippedConflicts, 1)
         XCTAssertTrue(ws.statusNeedsAttention)
         XCTAssertFalse(ws.left.selection.isEmpty)
         XCTAssertEqual(try String(contentsOfFile: ws.right.path + "/café", encoding: .utf8), "new")
@@ -1319,7 +1319,7 @@ final class WorkspaceTests: XCTestCase {
             if cancel {
                 XCTAssertNil(ws.transferResult)
             } else {
-                XCTAssertEqual(ws.transferResult?.receipt.skipped, [.init(path: "unreadable", kind: "permission denied")])
+                XCTAssertEqual(ws.transferResult?.outcome.skipped, [.init(path: "unreadable", kind: "permission denied")])
                 ws.dismissTransferResult()
                 XCTAssertNil(ws.transferResult)
             }
@@ -1359,17 +1359,12 @@ final class WorkspaceTests: XCTestCase {
         ws.apply(review, consent: WhiskConsent(deletions: 1))
         try await waitFor { !ws.isWorking }
         XCTAssertNil(ws.error)
-        XCTAssertEqual(ws.transferResult?.receipt.skipped, [.init(path: "locked", kind: "permission denied")])
+        XCTAssertEqual(ws.transferResult?.outcome.skipped, [.init(path: "locked", kind: "permission denied")])
         XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: ws.right.path)), [".hidden", "café"])
     }
 
-    func testSkippedFileKeepsWarningAndLeavesOlderJobsAlone() async throws {
-        let key = "WhiskTestPriorJob.\(UUID())"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: key))
-        defer { defaults.removePersistentDomain(forName: key) }
-        let old = ["id": String(repeating: "a", count: 32), "destination": "/prior", "recovery": "/private/var/empty/gone"]
-        defaults.set([old, ["id": "damaged"]], forKey: "outstandingWhiskJobs")
-        let ws = try await workspace(defaults: defaults)
+    func testSkippedFileKeepsWarning() async throws {
+        let ws = try await workspace()
         defer { ws.stop() }
         let locked = ws.left.path + "/locked"
         try write(ws.right.path + "/café", "original bytes")
@@ -1388,14 +1383,7 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertNotEqual(ws.right.revision, before)
         XCTAssertTrue(ws.log.entries.last?.isError == true)
         XCTAssertTrue(ws.statusNeedsAttention)
-        XCTAssertEqual(ws.transferResult?.receipt.skipped, [.init(path: "locked", kind: "permission denied")])
-        // Whisk only lists jobs of older versions, until someone removes them.
-        let job = try XCTUnwrap(ws.olderJobs.first)
-        XCTAssertEqual(ws.olderJobs.map(\.saved), [old])
-        ws.showFiles(of: job)
-        XCTAssertTrue(ws.error?.contains("no longer at") == true)
-        ws.forget(job)
-        XCTAssertEqual(defaults.array(forKey: "outstandingWhiskJobs") as? [[String: String]], [])
+        XCTAssertEqual(ws.transferResult?.outcome.skipped, [.init(path: "locked", kind: "permission denied")])
         XCTAssertEqual(try String(contentsOfFile: ws.right.path + "/café", encoding: .utf8), "new")
         XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/.hidden"))
     }
@@ -1610,8 +1598,8 @@ final class WorkspaceTests: XCTestCase {
         ws.copySelection(skippingConfirmation: true)
         try await waitFor { !ws.isWorking }
         let result = try XCTUnwrap(ws.transferResult)
-        XCTAssertEqual(result.receipt.skippedCount, 301)
-        XCTAssertTrue(result.receipt.needsAttention)
+        XCTAssertEqual(result.outcome.skippedCount, 301)
+        XCTAssertTrue(result.outcome.needsAttention)
         XCTAssertFalse(ws.left.selection.isEmpty)
     }
 }

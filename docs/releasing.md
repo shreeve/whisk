@@ -10,7 +10,7 @@ Run `./scripts/release-macos.sh --preview 3` with a Developer ID Application ide
 
 Use an Apple silicon Mac with Xcode, Rust, CMake and GitHub CLI. The login keychain must contain a Developer ID Application signing identity, a notarytool profile and the Sparkle EdDSA signing key matching the public key in `macos/Resources/Info.plist`. Set `SIGN` if multiple Developer ID identities are available. The profile defaults to `notary-tool` and can be selected with `NOTARY_PROFILE`. Keep private keys and credentials in the keychain.
 
-1. Choose a higher semantic version in `Cargo.toml`, update the lockfile, and add `macos/notes/<version>.md`. Check the changelog, README, app guide, and site against the release. The packaging script derives both bundle versions from Cargo.
+1. Choose a higher semantic version in `Cargo.toml` and update the lockfile. Give the version a dated section at the top of the [changelog](../CHANGELOG.md), which also becomes the release notes. Check the README, app guide, and website against the release. The packaging script takes both bundle versions from Cargo.
 2. Run `scripts/check.sh OTHER-MAC` with the SSH name of a second Mac, and `scripts/bench.zsh`. Commit the tested release on main and confirm the target commit.
 3. Run `./scripts/release-macos.sh`. It builds the app, command, and helper, signs nested components, submits the bundle to Apple, staples the ticket, checks Gatekeeper and verifies the Sparkle signature on the versioned archive. Use the printed release directory for the next step.
 
@@ -23,7 +23,7 @@ version=$(plutil -extract CFBundleVersion raw "$out/Whisk.app/Contents/Info.plis
 git tag "v$version"
 git push origin "v$version"
 gh release create "v$version" --verify-tag --latest --title "Whisk $version" \
-  --notes-file "macos/notes/$version.md" "$out/Whisk.zip" \
+  --notes-file "$out/feed/Whisk-$version.md" "$out/Whisk.zip" \
   "$out/feed/Whisk-$version.zip" "$out/feed/appcast.xml"
 shasum -a 256 "$out/feed/Whisk-$version.zip"
 ```

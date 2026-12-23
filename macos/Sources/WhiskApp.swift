@@ -35,7 +35,6 @@ struct WhiskMain: App {
     @AppStorage("appTheme") private var theme: AppTheme = .system
 
     init() {
-        PairSyncImport.runIfNeeded()
         let workspace = Workspace()
         AppDelegate.workspace = workspace
         _workspace = State(initialValue: workspace)
@@ -125,22 +124,7 @@ struct WhiskCommands: Commands {
             }
             .disabled(!workspace.canPreview)
             .help("Copy what to type in Terminal to do the same")
-            if !workspace.olderJobs.isEmpty { olderJobs }
         }
-    }
-
-    /// Whisk 0.4 keeps their files, but can no longer resume them.
-    @ViewBuilder private var olderJobs: some View {
-        Divider()
-        Menu("Unfinished Jobs from Older Versions") {
-            ForEach(workspace.olderJobs) { job in
-                Menu("\(job.host ?? "This Mac"):\(job.destination.displayPath)") {
-                    Button("Show Files in Finder") { workspace.showFiles(of: job) }.disabled(job.host != nil)
-                    Button("Remove from List") { workspace.forget(job) }
-                }
-            }
-        }
-        .disabled(workspace.locked)
     }
 
     private func selection(_ side: Side, all: Bool) -> some View {

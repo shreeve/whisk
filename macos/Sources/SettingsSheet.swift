@@ -164,7 +164,7 @@ struct SettingsSheet: View {
             card {
                 option("Use Thunderbolt when available",
                        "Whisk logs in over SSH, adds a small helper to the other Mac, and sends the files over the cable.",
-                       $workspace.useThunderboltData, id: "useWhisk")
+                       $workspace.useThunderbolt, id: "useThunderbolt")
                 Hairline()
                 option("Keep source items selected after a successful sync",
                        "Checks normally clear after a successful transfer. Interrupted transfers always keep them.",

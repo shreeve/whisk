@@ -59,7 +59,7 @@ enum WorkspaceSheet: Identifiable {
 
 enum Side: String { case left = "Left", right = "Right" }
 
-/// Buttons and keyboard shortcuts share one workspace until Whisk returns a receipt.
+/// Buttons and keyboard shortcuts share one workspace until Whisk returns an outcome.
 @MainActor @Observable
 final class Workspace {
     let left: FileBrowserViewModel
@@ -82,9 +82,6 @@ final class Workspace {
         self.sheet = nil
     }
 
-    private(set) var olderJobs: [OlderJob] {
-        didSet { defaults.set(olderJobs.map(\.saved), forKey: "outstandingWhiskJobs") }
-    }
     private(set) var activity = Activity.idle
     private(set) var transfer: WhiskReview?
     var activityTitle: String {
@@ -146,10 +143,10 @@ final class Workspace {
     var keepSelection: Bool {
         didSet { defaults.set(keepSelection, forKey: "keepSelection") }
     }
-    var useThunderboltData: Bool {
+    var useThunderbolt: Bool {
         didSet {
-            defaults.set(useThunderboltData, forKey: "useWhisk")
-            if oldValue != useThunderboltData { invalidateReview() }
+            defaults.set(useThunderbolt, forKey: "useThunderbolt")
+            if oldValue != useThunderbolt { invalidateReview() }
         }
     }
     @ObservationIgnored private let defaults: UserDefaults
@@ -160,8 +157,6 @@ final class Workspace {
          defaults: UserDefaults = .standard, whiskExecutable: String = WhiskJob.installed) {
         self.whiskExecutable = whiskExecutable
         self.defaults = defaults
-        olderJobs = (defaults.array(forKey: "outstandingWhiskJobs") as? [[String: String]] ?? [])
-            .compactMap(OlderJob.init(saved:))
         log = TransferLog(defaults: defaults)
         browserSize = defaults.string(forKey: "browserSize").flatMap(BrowserSize.init(rawValue:)) ?? .large
         let showHidden = defaults.bool(forKey: "showHidden")
@@ -170,7 +165,7 @@ final class Workspace {
         checksum = defaults.bool(forKey: "checksum")
         confirmNewCopies = defaults.bool(forKey: "confirmNewCopies")
         keepSelection = defaults.bool(forKey: "keepSelection")
-        useThunderboltData = defaults.object(forKey: "useWhisk") as? Bool ?? true
+        useThunderbolt = defaults.object(forKey: "useThunderbolt") as? Bool ?? true
         left = FileBrowserViewModel(path: leftPath, showHidden: showHidden)
         right = FileBrowserViewModel(path: rightPath, showHidden: showHidden)
     }
@@ -343,21 +338,6 @@ final class Workspace {
         }
     }
 
-    // MARK: - Unfinished jobs from before 0.4
-
-    func showFiles(of job: OlderJob) {
-        guard job.host == nil else { return }
-        let folder = URL(fileURLWithPath: job.recovery, isDirectory: true)
-        if !NSWorkspace.shared.open(folder) {
-            error = "The files of this job are no longer at \(job.recovery.displayPath). You can remove it from the list."
-        }
-    }
-
-    func forget(_ job: OlderJob) {
-        olderJobs.removeAll { $0 == job }
-        log.append("Removed the job \(job.id) from the list. Its files, if any, are still at \(job.recovery.displayPath)")
-    }
-
     // MARK: - Review and transfer
 
     private func sampleProgress(_ engine: WhiskJob) -> Task<Void, Never> {
@@ -391,7 +371,7 @@ final class Workspace {
                          requestedDeletions: Int? = nil) async throws {
         let engine = try WhiskJob()
         let request = try WhiskRequest(plan, intent: intent, verify: verify,
-                                       helper: whiskExecutable, thunderbolt: useThunderboltData)
+                                       helper: whiskExecutable, thunderbolt: useThunderbolt)
         let summary: WhiskSummary
         do {
             let updates = sampleProgress(engine)
@@ -411,7 +391,7 @@ final class Workspace {
         if let previous { review.presentation = previous.presentation }
         let conflicts = summary.conflicts == 0 ? "" : " • \(summary.conflicts.formatted()) in conflict"
         if summary.changes > 0 || summary.conflicts > 0 {
-            log.append("To do: \(summary.outcome.isEmpty ? "nothing" : summary.outcome) • \(summary.bytes.formattedFileSize)\(conflicts)")
+            log.append("To do: \(summary.tally.isEmpty ? "nothing" : summary.tally) • \(summary.bytes.formattedFileSize)\(conflicts)")
         }
         if !display && summary.changes > 0 {
             try await transfer(review, consent: WhiskConsent())
@@ -434,7 +414,7 @@ final class Workspace {
             throw UserError("The folders or settings changed. Review the transfer again.")
         }
         return try WhiskRequest(review.plan, intent: review.intent, verify: verifyContents,
-                                helper: whiskExecutable, thunderbolt: useThunderboltData)
+                                helper: whiskExecutable, thunderbolt: useThunderbolt)
     }
 
     func skipConflicts(_ presented: WhiskReview) {
@@ -496,9 +476,9 @@ final class Workspace {
 
     private func reportMatch(_ review: WhiskReview) {
         clearSelection(after: review)
-        let receipt = WhiskReceipt(items: 0, bytes: 0, skippedCount: 0, skippedConflicts: 0, needsAttention: false,
+        let outcome = WhiskOutcome(items: 0, bytes: 0, skippedCount: 0, skippedConflicts: 0, needsAttention: false,
                                    ssh: false, skipped: [])
-        let done = TransferResult(intent: review.intent, destination: review.plan.destination, receipt: receipt,
+        let done = TransferResult(intent: review.intent, destination: review.plan.destination, outcome: outcome,
                                   elapsed: (ContinuousClock.now - operationStart) / .seconds(1), skippedJob: nil,
                                   leftRevision: left.revision, rightRevision: right.revision, reviewed: review.summary)
         result = done
@@ -533,7 +513,7 @@ final class Workspace {
     }
 
     private func command(_ plan: SyncPlan, intent: SyncIntent, skippingConflicts: Bool = false) -> String {
-        plan.command(copying: intent == .copy, verify: verifyContents, thunderbolt: useThunderboltData,
+        plan.command(copying: intent == .copy, verify: verifyContents, thunderbolt: useThunderbolt,
                      skippingConflicts: skippingConflicts)
     }
 
@@ -550,27 +530,27 @@ final class Workspace {
         transfer = review
         log.append("In Terminal: \(command(for: review).displayPath)")
         let updates = sampleProgress(engine)
-        let receipt: WhiskReceipt
+        let outcome: WhiskOutcome
         do {
             defer { stopProgress(updates) }
             let request = try currentRequest(review)
-            receipt = review.intent == .copy ? try await engine.copy(request) : try await engine.apply(request, consent: consent)
-            explainRoute(request, ssh: receipt.ssh)
+            outcome = review.intent == .copy ? try await engine.copy(request) : try await engine.apply(request, consent: consent)
+            explainRoute(request, ssh: outcome.ssh)
         } catch {
             destination.refresh()
             throw error
         }
         let elapsed = (ContinuousClock.now - operationStart) / .seconds(1)
-        if !receipt.needsAttention { clearSelection(after: review) }
+        if !outcome.needsAttention { clearSelection(after: review) }
         destination.refresh()
-        let done = TransferResult(intent: review.intent, destination: plan.destination, receipt: receipt, elapsed: elapsed,
-                                  skippedJob: receipt.skippedCount > receipt.skipped.count ? engine : nil,
+        let done = TransferResult(intent: review.intent, destination: plan.destination, outcome: outcome, elapsed: elapsed,
+                                  skippedJob: outcome.skippedCount > outcome.skipped.count ? engine : nil,
                                   leftRevision: left.revision, rightRevision: right.revision, reviewed: review.summary)
         result = done
-        log.reportSkippedItems(receipt, job: engine)
-        status = receipt.completionTitle(for: review.intent)
-        statusNeedsAttention = receipt.needsAttention
-        log.append((receipt.needsAttention ? "⚠ " : "✓ ") + "\(status) • \(done.detail)", isError: receipt.needsAttention)
+        log.reportSkippedItems(outcome, job: engine)
+        status = outcome.completionTitle(for: review.intent)
+        statusNeedsAttention = outcome.needsAttention
+        log.append((outcome.needsAttention ? "⚠ " : "✓ ") + "\(status) • \(done.detail)", isError: outcome.needsAttention)
     }
 
     // MARK: - Individual file actions

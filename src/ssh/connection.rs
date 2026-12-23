@@ -1,7 +1,7 @@
 //! One session with the other computer. Requests and results always use SSH.
 //! Only file data can take the cable.
 use super::bridge::Bridge;
-use super::{checked_host, direct, session::Session, wire};
+use super::{cable, checked_host, session::Session, wire};
 use crate::job::Cancellation;
 use crate::Transport;
 use std::cell::Cell;
@@ -35,7 +35,7 @@ pub(crate) type Output<'a> = Box<dyn Write + Send + 'a>;
 
 pub(crate) struct Connection {
     control: Control,
-    data: Option<direct::Pipe>,
+    data: Option<cable::Pipe>,
 }
 
 // sshd uses getnameinfo(3) on the accepted socket. An IPv6 link-local
@@ -196,7 +196,7 @@ impl Connection {
                     offered.set(allowed.then_some(ip));
                     allowed
                 };
-                let pipe = direct::client(&mut ssh, Some(bridge), allowed, cancel);
+                let pipe = cable::client(&mut ssh, Some(bridge), allowed, cancel);
                 cancel.check()?;
                 pipe.map_err(|_| Failure::Cable(offered.get()))?
             }
@@ -221,7 +221,7 @@ impl Connection {
         out.flush()?;
         let data = match wire::read::<1>(&mut input)? {
             [SSH] => None,
-            [CABLE] => direct::server(&mut input, &mut out)?,
+            [CABLE] => cable::server(&mut input, &mut out)?,
             _ => return Err(io::Error::other("unknown route")),
         };
         out.write_all(b"RDY!")?;
@@ -242,7 +242,7 @@ impl Connection {
     /// Both directions at once. Requests stay on SSH, and replies take the
     /// data path. Neither side may send anything after the last exchange that
     /// uses these halves until the other has seen it end.
-    fn split(&mut self) -> io::Result<(Input<'_>, Output<'_>, Option<&mut direct::Pipe>)> {
+    fn split(&mut self) -> io::Result<(Input<'_>, Output<'_>, Option<&mut cable::Pipe>)> {
         let (input, output): (Input<'_>, Output<'_>) = match &mut self.control {
             Control::Client(ssh) => {
                 let early = ssh.buffer().to_vec();
@@ -276,7 +276,7 @@ impl Connection {
     }
 
     pub(crate) fn data_socket(&self) -> Option<std::sync::Arc<std::net::TcpStream>> {
-        self.data.as_ref().map(direct::Pipe::socket)
+        self.data.as_ref().map(cable::Pipe::socket)
     }
 
     pub(crate) fn finish(self) -> io::Result<()> {

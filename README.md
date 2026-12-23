@@ -29,7 +29,7 @@ The app and the command come together, for Apple silicon with macOS 27 or later.
 brew install --cask shreeve/tap/whisk-app
 ```
 
-**Whisk → Check for Updates…** updates both. On macOS 13 to 26, use [Whisk 0.3.0](https://github.com/shreeve/whisk/releases/tag/v0.3.0). The [app guide](docs/app.md) covers the app, including [moving from PairSync](docs/app.md#moving-from-pairsync).
+**Whisk → Check for Updates…** updates both. The [app guide](docs/app.md) explains the app.
 
 ## The command
 
@@ -123,4 +123,4 @@ scripts/check.sh                   # Every check
 scripts/bench.zsh                  # Whisk against rsync
 ```
 
-[How the engine works](docs/engine.md) · [How to release](docs/releasing.md) · [Ideas](docs/ideas.md)
+[How the engine works](docs/engine.md) · [How to release](docs/releasing.md)

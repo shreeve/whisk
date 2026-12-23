@@ -4,7 +4,7 @@
 //! copy with every core. On one APFS volume, whole folders are cloned at once
 //! wherever a clone keeps everything. There is no review: nothing at the
 //! destination is replaced or removed, and anything skipped is listed.
-use super::direct::{fatal, folder, parent, retry_unfit, Job, Plan};
+use super::apply::{fatal, folder, parent, retry_unfit, Job, Plan};
 use super::place::Renamed;
 use super::scan::{self, Kind, Root, Stamp};
 use super::{threads, Action, Outcome, Reason, Record, Request, Row, Scope};
@@ -60,7 +60,7 @@ fn share<T: Send>(
     let worker = || -> io::Result<()> {
         #[cfg(target_os = "macos")]
         let _policy = scan::inhibit_hydration()?;
-        let mut buffer = vec![0; super::direct::BUFFER];
+        let mut buffer = vec![0; super::apply::BUFFER];
         let mut more = Vec::new();
         let mut state = work.lock().unwrap();
         loop {
@@ -447,7 +447,7 @@ impl Request {
             linked.sort_by(|a, b| a.row.path.cmp(&b.row.path));
             job.linked(
                 (linked, Default::default()),
-                &mut vec![0; super::direct::BUFFER],
+                &mut vec![0; super::apply::BUFFER],
             )?;
             // The deepest folders come first.
             let held = tree.held.into_inner().unwrap();
@@ -456,6 +456,6 @@ impl Request {
             }
         }
         source.still_there()?;
-        super::direct::finish(job, &destination)
+        super::apply::finish(job, &destination)
     }
 }

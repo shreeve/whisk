@@ -194,7 +194,7 @@ impl Check {
         }
         let size = file.metadata()?.len();
         self.data(size, &[]);
-        let mut buffer = vec![0; super::direct::BUFFER.min(size as usize).max(1)];
+        let mut buffer = vec![0; super::apply::BUFFER.min(size as usize).max(1)];
         let read = |buf: &mut [u8], at| file.read_at(buf, at);
         let actual = super::compare::digest_with(&mut buffer, read, 0..size, cancel)?;
         if self.end != size || self.hash.unwrap().digest128() != actual {

@@ -18,9 +18,9 @@ final class ProgressTests: XCTestCase {
         XCTAssertEqual(found.job.progress()?.phase, .preparing)
         XCTAssertEqual(found.job.progress()?.items, 2)
         try FileManager.default.removeItem(atPath: plan.source.dir + "/b")
-        let receipt = try await found.apply()
-        XCTAssertEqual(receipt.skipped, [SkippedItem(path: "b", kind: "no longer there")])
-        XCTAssertFalse(receipt.needsAttention)
+        let outcome = try await found.apply()
+        XCTAssertEqual(outcome.skipped, [SkippedItem(path: "b", kind: "no longer there")])
+        XCTAssertFalse(outcome.needsAttention)
         let end = try XCTUnwrap(found.job.progress())
         XCTAssertEqual(end.phase, .syncing)
         XCTAssertEqual([end.itemsDone, end.items, Int(end.bytesDone)], [1, 2, 4])
@@ -58,10 +58,10 @@ final class ProgressTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let ws = Workspace(leftPath: plan.source.dir, rightPath: plan.destination.dir, defaults: defaults)
         defer { ws.stop() }
-        XCTAssertTrue(ws.useThunderboltData)
-        ws.useThunderboltData = false
+        XCTAssertTrue(ws.useThunderbolt)
+        ws.useThunderbolt = false
         let next = Workspace(leftPath: plan.source.dir, rightPath: plan.destination.dir, defaults: defaults)
         defer { next.stop() }
-        XCTAssertFalse(next.useThunderboltData)
+        XCTAssertFalse(next.useThunderbolt)
     }
 }

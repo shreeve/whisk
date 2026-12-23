@@ -515,7 +515,7 @@ unsafe extern "C" fn whisk_search_page(
     }
 }
 
-/// Finish with a receipt. It lists only the end of a long list of omissions,
+/// Finish with the outcome. It lists only the end of a long list of omissions,
 /// and `whisk_skipped_page` has the rest.
 fn report(state: &mut State, outcome: Outcome, transport: Transport) -> Value {
     let skipped = &outcome.skipped;
@@ -648,12 +648,12 @@ mod tests {
         fs::write(root.join("out/taken"), b"old").unwrap();
         let (input, job) = (c(&value), Job::new());
         unsafe {
-            let receipt = read(whisk_copy(job.0, input.as_ptr()));
-            assert_eq!(receipt["items"], 1);
-            assert_eq!(receipt["bytes"], 4);
-            assert_eq!(receipt["needsAttention"], true);
+            let outcome = read(whisk_copy(job.0, input.as_ptr()));
+            assert_eq!(outcome["items"], 1);
+            assert_eq!(outcome["bytes"], 4);
+            assert_eq!(outcome["needsAttention"], true);
             let left = json!([{"path": "taken", "kind": "already at the destination"}]);
-            assert_eq!(receipt["skipped"], left);
+            assert_eq!(outcome["skipped"], left);
             whisk_job_cancel(job.0);
             assert_eq!(read(whisk_skipped_page(job.0, 0, 256)), left);
             // A job runs once.
@@ -679,17 +679,17 @@ mod tests {
                 assert_eq!(reduced["skippedConflicts"], 1);
                 let page = read(whisk_action_page(job.0, c("Protect").as_ptr(), 0, 2));
                 assert_eq!(page[0]["reason"], "SkippedConflict");
-                let receipt = read(whisk_apply(job.0, input.as_ptr(), 0, 0, confirmed));
+                let outcome = read(whisk_apply(job.0, input.as_ptr(), 0, 0, confirmed));
                 let agreed = confirmed == 1;
-                assert_eq!(receipt["error"].is_string(), !agreed);
+                assert_eq!(outcome["error"].is_string(), !agreed);
                 assert_eq!(root.join("out/one\n☂").exists(), agreed);
                 if agreed {
                     assert_eq!(
-                        (&receipt["items"], &receipt["skippedConflicts"]),
+                        (&outcome["items"], &outcome["skippedConflicts"]),
                         (&json!(1), &json!(1))
                     );
                     assert_eq!(
-                        receipt["skipped"],
+                        outcome["skipped"],
                         json!([{"path": "occupied", "kind": "conflict"}])
                     );
                 }
@@ -711,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn a_receipt_is_short_and_its_pages_are_complete() {
+    fn an_outcome_is_short_and_its_pages_are_complete() {
         let job = Job::new();
         let skipped = |i: usize| crate::Skipped {
             path: format!("item-{i}").into(),
@@ -725,15 +725,15 @@ mod tests {
             skipped: (0..100_000).map(skipped).collect(),
             ..Outcome::default()
         };
-        let receipt =
+        let outcome =
             unsafe { report(&mut (*job.0).state.lock().unwrap(), outcome, Transport::Ssh) };
-        let rows = receipt["skipped"].as_array().unwrap();
+        let rows = outcome["skipped"].as_array().unwrap();
         assert_eq!(
             (rows.len(), &rows[255]["path"]),
             (256, &json!("item-99999"))
         );
-        assert_eq!(receipt["skippedCount"], 100_000);
-        assert_eq!(receipt["needsAttention"], true);
+        assert_eq!(outcome["skippedCount"], 100_000);
+        assert_eq!(outcome["needsAttention"], true);
         unsafe {
             let first = read(whisk_skipped_page(job.0, 0, 256));
             assert_eq!(first[0]["kind"], "permission denied");
@@ -859,9 +859,9 @@ mod tests {
                 assert_eq!(summary["emptySource"], true);
                 assert_eq!(summary["deletions"], 1);
                 assert!(extra.exists());
-                let receipt = read(whisk_apply(job.0, request.as_ptr(), deletions, empty, 0));
+                let outcome = read(whisk_apply(job.0, request.as_ptr(), deletions, empty, 0));
                 let agreed = request == &input && (deletions, empty) == (1, 1);
-                assert_eq!(receipt["items"] == 1, agreed, "{receipt}");
+                assert_eq!(outcome["items"] == 1, agreed, "{outcome}");
                 assert_eq!(extra.exists(), !agreed);
                 let again = read(whisk_apply(job.0, input.as_ptr(), 1, 1, 0));
                 assert!(again["error"].is_string());

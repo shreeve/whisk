@@ -44,7 +44,7 @@ fn new_details_keep_a_group_and_its_file() -> io::Result<()> {
     })
 }
 
-/// A sync used to split such a group, which then blocked the next one.
+/// Splitting such a group would make it a conflict in the next sync.
 #[test]
 fn a_group_edited_after_the_review_stays_together() -> io::Result<()> {
     everywhere(|p| {

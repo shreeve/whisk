@@ -44,7 +44,7 @@ version="$whisk_version"
 build="$whisk_version"
 if ! $notarize; then
     version="$version-dev.$preview"
-    # Sparkle sorts 0.4.0d1 before 0.4.0, but ignores a hyphenated suffix.
+    # Sparkle sorts 1.2.3d1 before 1.2.3, but ignores a hyphenated suffix.
     build="${build}d$preview"
 fi
 echo "Building Whisk $version for Apple silicon"

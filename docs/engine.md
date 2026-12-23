@@ -24,7 +24,7 @@ Everything else can change. These hold for every copy and sync, and the tests ch
 2. **Nothing is replaced or deleted unless it is still what the review showed.** Whisk looks at the item again just before it acts. A file that changed at the destination stays, and is listed. An extra item is deleted only while the source still lacks it.
 3. **Whatever is left out is listed,** with the reason. Whisk never reports a clean result for an incomplete copy.
 
-A pass does not stop for a file that changes or disappears. It copies the file as it is now, or moves on. There is no journal and nothing to recover: after an interruption, the next sync finds what is missing.
+A pass does not stop for a file that changes or disappears. It copies the file as it is now, or moves on. After an interruption, the next sync finds what is missing.
 
 ## Copy
 
@@ -45,7 +45,7 @@ In Quick Mode, tags and permissions are trusted too if the copy is newer than th
 
 **Review.** [`store.rs`](../src/sync/store.rs) keeps the result. Long reviews go to a private temporary file, so memory stays small for millions of items. [`approve.rs`](../src/sync/approve.rs) turns a review into permission to act, only if the person agreed to the exact number of deletions and conflicts. It works once.
 
-**Apply.** [`direct.rs`](../src/sync/direct.rs) makes the changes in one pass: new and changed files on several threads, then links, deletions from the inside out, and folder dates last. At the end Whisk checks that both folders are still in place, so an unplugged drive is an error and not a list of missing files. Then it asks the disk to store everything.
+**Apply.** [`apply.rs`](../src/sync/apply.rs) makes the changes in one pass: new and changed files on several threads, then links, deletions from the inside out, and folder dates last. At the end Whisk checks that both folders are still in place, so an unplugged drive is an error and not a list of missing files. Then it asks the disk to store everything.
 
 [`files.rs`](../src/sync/files.rs) and [`metadata.rs`](../src/sync/metadata.rs) carry over the details: dates, permissions, hard links, empty ranges, tags, access rules, and flags.
 
@@ -61,7 +61,7 @@ Whisk runs at both ends of one SSH connection. The end with the destination comp
 
 **Copy.** The destination [asks for many items ahead](../src/sync/remote/pass.rs) without waiting, and the source answers in order. This is why thousands of small files do not take thousands of round trips.
 
-**Thunderbolt.** If both Macs have a Thunderbolt bridge on one network, the file data takes [a connection of its own](../src/ssh/direct.rs). It is encrypted with TLS 1.3, tied to the cable at both ends, and vouched for over SSH, so no other computer can take its place. A custom port, proxy, or jump host in the SSH settings turns this off. If the connection cannot open, usually because macOS denies local network access, the command logs in again with SSH over the cable, and the app keeps the login it has. The choice is made before any file is sent.
+**Thunderbolt.** If both Macs have a Thunderbolt bridge on one network, the file data takes [a connection of its own](../src/ssh/cable.rs). It is encrypted with TLS 1.3, tied to the cable at both ends, and vouched for over SSH, so no other computer can take its place. A custom port, proxy, or jump host in the SSH settings turns this off. If the connection cannot open, usually because macOS denies local network access, the command logs in again with SSH over the cable, and the app keeps the login it has. The choice is made before any file is sent.
 
 ## Source map
 
@@ -72,7 +72,7 @@ Whisk runs at both ends of one SSH connection. The end with the destination comp
 | `src/sync/place.rs` | What a typed path means, on either computer |
 | `src/sync/scan.rs` | Listing folders without following links |
 | `src/sync/{plan,ahead,compare}.rs` | Deciding what is different |
-| `src/sync/{copy,direct,files,metadata}.rs` | Writing |
+| `src/sync/{copy,apply,files,metadata}.rs` | Writing |
 | `src/sync/remote/` | The same work with the source on another computer |
 | `src/ssh/` | Login, helper, and cable |
 | `src/ffi.rs`, `include/whisk.h` | The app’s way in |
@@ -87,6 +87,6 @@ In the app, `WhiskApp`, `whisk`, and `whisk-engine` are three programs from one 
 ## Limits
 
 - Whisk copies each file at its own moment. For one consistent moment across a whole folder, close the programs that write to it first.
-- A sync replaces a changed file whole. [Sending only the changed parts](ideas.md) is an idea for slow links.
+- A sync replaces a changed file whole, even if only a part of it changed.
 - One side of a transfer must be on this computer.
 - If Whisk is killed outright, up to one file per thread can stay behind with a name that starts with `.whisk-`. It is safe to delete.

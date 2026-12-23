@@ -1,5 +1,5 @@
 # Fixed command, run by /bin/sh on the other computer. $1 names this exact
-# version of Whisk, such as whisk/0.4.0/engine-17. Only the binary travels here.
+# version of Whisk, such as whisk/1.2.3/engine-4. Only the binary travels here.
 set -eu
 cd "$HOME"
 lib="$HOME/.local/lib"
@@ -27,7 +27,8 @@ if ! compatible "$1" "$tmp"; then
 fi
 mv -f "$tmp" "$dir/whisk"
 trap - EXIT
-# Other versions put their helper back when they need it again.
-find "$lib/whisk" "$lib/pairsync" -type f -name whisk -mtime +30 ! -path "$dir/whisk" -exec rm -f {} + 2>/dev/null || true
+# Remove helpers of other versions that nobody used for a month. A version
+# that is still in use puts its helper back.
+find "$lib/whisk" -type f -name whisk -mtime +30 ! -path "$dir/whisk" -exec rm -f {} + 2>/dev/null || true
 umask "$mask"
 exec "$dir/whisk" --whisk-engine

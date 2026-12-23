@@ -152,29 +152,6 @@ fn changed(name: &OsStr) -> io::Error {
     io::Error::other(format!("item changed during sync scan: {name:?}"))
 }
 
-// A transaction left by an interrupted folder job may contain the only
-// remaining copy of a displaced object. Never classify it as user data.
-fn check_reserved(name: &OsStr) -> io::Result<()> {
-    if name.as_bytes().eq_ignore_ascii_case(b".whisk-transaction") {
-        return Err(io::Error::other(
-            "inspect unfinished .whisk-transaction before comparing",
-        ));
-    }
-    Ok(())
-}
-
-/// Whisk's own folder at the top of a home folder or drive. It is never part
-/// of a sync, so a sync of the folder around it can leave it in place.
-fn is_storage(name: &OsStr) -> bool {
-    let name = name.as_bytes().to_ascii_lowercase();
-    name.strip_prefix(b".pairsync-recovery")
-        .is_some_and(|rest| match rest {
-            [] => true,
-            [b'-', uid @ ..] => !uid.is_empty() && uid.iter().all(u8::is_ascii_digit),
-            _ => false,
-        })
-}
-
 /// Every part of a relative path is one plain name.
 pub(super) fn check_path(path: &Path) -> io::Result<()> {
     path.as_os_str()
@@ -187,7 +164,7 @@ pub(super) fn check_name(name: &OsStr) -> io::Result<()> {
     if name.as_bytes().contains(&0) || Path::new(name).file_name() != Some(name) {
         return Err(io::Error::other("expected a single sync path component"));
     }
-    check_reserved(name)
+    Ok(())
 }
 
 /// Open only the reviewed directory itself. Its children can change its
@@ -445,7 +422,6 @@ impl Root {
         )?;
         for component in path.components() {
             if !matches!(component, Component::RootDir | Component::CurDir) {
-                check_reserved(component.as_os_str())?;
                 fd = fs::openat(&fd, component.as_os_str(), flags, Mode::empty())?;
             }
         }
@@ -655,9 +631,6 @@ impl Root {
     ) -> io::Result<()> {
         let mut add = |name: &OsStr, packed: Option<Stamp>| -> io::Result<()> {
             cancel.check()?;
-            if is_storage(name) {
-                return Ok(());
-            }
             check_name(name)?;
             let item = match packed {
                 Some(item) => item,
