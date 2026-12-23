@@ -2,7 +2,7 @@
 
 Dates use Mountain Time.
 
-## 0.4.1 · Unreleased
+## 0.4.1 · December 22, 2026
 
 ### Fixed
 
