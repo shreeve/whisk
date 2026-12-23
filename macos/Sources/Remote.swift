@@ -1,6 +1,7 @@
 import Foundation
 import os
 
+/// How to run ssh for one computer.
 struct SSH: Equatable, Sendable {
     let config: String?
     let helper: String
@@ -55,7 +56,7 @@ struct RemoteHost: Equatable, Sendable {
         return (try? master.check()) == nil
     }
 
-    /// Ports belong in the SSH config.
+    /// Accepts a host name, user@host, or SSH alias. Ports belong in the SSH config.
     init?(_ name: String, ssh: SSH = SSH()) {
         let parts = name.split(separator: "@", omittingEmptySubsequences: false)
         guard parts.count <= 2, parts.allSatisfy({ !$0.isEmpty && !$0.hasPrefix("-") }),
@@ -84,14 +85,14 @@ struct RemoteHost: Equatable, Sendable {
         return try await command.run().sshOutput(for: name, connecting: connecting)
     }
 
-    mutating func connect(preferThunderbolt: Bool = true) async throws -> String {
+    mutating func connect(thunderbolt: Bool = true) async throws -> String {
         do {
-            return try await connectOnce(preferThunderbolt: preferThunderbolt)
+            return try await connectOnce(thunderbolt: thunderbolt)
         } catch let first as SSHConnectionIssue {
             guard let retry = first.localRetryName, var local = RemoteHost(retry, ssh: ssh) else { throw first }
             try Task.checkCancellation()
             do {
-                let home = try await local.connectOnce(preferThunderbolt: preferThunderbolt)
+                let home = try await local.connectOnce(thunderbolt: thunderbolt)
                 self = local
                 return home
             } catch let second as SSHConnectionIssue {
@@ -101,7 +102,7 @@ struct RemoteHost: Equatable, Sendable {
         }
     }
 
-    private mutating func connectOnce(preferThunderbolt: Bool) async throws -> String {
+    private mutating func connectOnce(thunderbolt: Bool) async throws -> String {
         ssh.thunderbolt = nil
         try await SSHMaster.settle()
         let script = #"printf 'Whisk\0%s\0%s' "$PWD" "$(\#(Self.sessionProbe))""#
@@ -111,7 +112,7 @@ struct RemoteHost: Equatable, Sendable {
         else { throw UserError("Unexpected login response from \(name).") }
         bootSession = fields[2]
         isThisMac = isThisMac || fields[2] == Self.localBootSession
-        if preferThunderbolt, let direct = try await preferredSSH(session: fields[2], home: fields[1]) {
+        if thunderbolt, let direct = try await preferredSSH(session: fields[2], home: fields[1]) {
             ssh = direct
         }
         master = try await SSHMaster.pin(self, home: fields[1])
@@ -119,7 +120,8 @@ struct RemoteHost: Equatable, Sendable {
         return fields[1]
     }
 
-    /// Run all guard checks in the same remote working directory as the action.
+    /// The first lines of a script: enter the folder, and stop unless this is still the
+    /// same computer. The action follows in the same shell.
     func checkedDirectory(_ dir: String) throws -> String {
         guard dir.isAbsoluteFolder, let bootSession else { throw UserError("Reconnect to \(name) and review the folder.") }
         return #"""
@@ -149,8 +151,6 @@ struct RemoteHost: Equatable, Sendable {
         return String(output.dropLast())
     }
 
-    /// Compare both stamps and change the item in a single SSH command, so
-    /// a reconnect or a changed working directory can't redirect it.
     func remove(_ item: String, in dir: String, matching versions: String) async throws {
         guard item.isItemName else { throw UserError("Invalid item to delete.") }
         try await change(item, in: dir, matching: versions, "rm -rf -- \(shellQuote("./" + item))")
@@ -189,6 +189,8 @@ struct RemoteHost: Equatable, Sendable {
         _ = try await shell(script)
     }
 
+    /// Compare the folder and the item with `versions`, then act, all in one SSH command,
+    /// so a reconnect or a changed working directory can't redirect it.
     private func change(_ item: String, in dir: String, matching versions: String, _ action: String) async throws {
         let script = #"""
         \#(try checkedDirectory(dir))
@@ -209,7 +211,7 @@ struct RemoteHost: Equatable, Sendable {
 // MARK: - Pinned SSH connection
 
 /// Resolve OpenSSH's %C once at login. Even a stale connection must never
-/// open a new login or use a different route during approval or publication.
+/// open a new login or use a different route during a review or a transfer.
 struct SSHMaster: Equatable, Sendable {
     let control: String
     let identity: FileID
@@ -292,7 +294,7 @@ struct SSHMaster: Equatable, Sendable {
 }
 
 /// A route belongs to a single connection. Keep the original SSH name for
-/// config matching, host key verification and display.
+/// config matching, host key verification, and display.
 struct ThunderboltRoute: Equatable, Sendable {
     let local: String
     let peer: String
@@ -375,8 +377,8 @@ struct ThunderboltRoute: Equatable, Sendable {
 }
 
 extension RemoteHost {
-    /// The original, authenticated connection stays available until the new
-    /// route has passed every check. A slow or absent bridge is optional.
+    /// A login over the cable, or nil if there is none that passes every check within
+    /// 4 seconds. The connection that is already open serves until then.
     func preferredSSH(session: String, home: String) async throws -> SSH? {
         guard !isThisMac, UUID(uuidString: session) != nil,
               let host = name.split(separator: "@").last,
@@ -454,7 +456,7 @@ struct ToolResult: Sendable {
     }
 }
 
-/// Run SSH control commands and helper checks off the main actor.
+/// Run a program off the main actor: ssh, the helper check, and network queries.
 /// Data supplied on stdin is never interpreted by a shell or added to argv.
 struct Command: Sendable {
     let executable: String
@@ -525,7 +527,7 @@ struct Command: Sendable {
 
         func cancel() {
             signal(SIGTERM)
-            // Normal exits disarm escalation when the pipes are drained.
+            // A run that returns first releases this object, so no SIGKILL follows.
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) { [weak self] in
                 self?.signal(SIGKILL)
             }
@@ -658,7 +660,7 @@ struct SSHConnectionIssue: LocalizedError, Equatable, Sendable {
     var guidance: String {
         switch reason {
         case .address:
-            "Enter a hostname, user@host or SSH alias. Put custom ports in your SSH configuration."
+            "Enter a hostname, user@host, or SSH alias. Put custom ports in your SSH configuration."
         case .name:
             "Check the spelling and network. On the other Mac, find the local hostname in System Settings → General → Sharing."
         case .unknownKey:

@@ -4,7 +4,7 @@
 # Without HOST, both copies stay on this disk. With it, they go to and from a
 # new folder in that computer's home folder. ROUNDS (3) runs alternate, and
 # the median counts. MB (2000) sizes the large files, FILES (60000) the small
-# ones. RSYNC names another rsync.
+# ones. WHISK and RSYNC name other programs than target/release/whisk and rsync.
 emulate -L zsh
 set -euo pipefail
 zmodload zsh/datetime

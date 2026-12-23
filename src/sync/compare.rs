@@ -1,4 +1,4 @@
-//! Content rounds for two pinned regular files of equal length.
+//! Whether two open files of one size hold the same data.
 
 use super::Reason;
 use crate::job::Cancellation;
@@ -40,6 +40,8 @@ fn comparison_error_does_not_leave_a_panicking_worker_unjoined() {
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);
 }
 
+/// Reads and hashes files with one buffer. Workers share the `serial` lock, so
+/// that only one of them reads a large file at a time.
 pub(super) struct Comparator {
     buffer: Vec<u8>,
     serial: Option<Arc<Mutex<()>>>,
@@ -62,6 +64,7 @@ impl Comparator {
         }
     }
 
+    /// Whether to leave a large file for later, as another worker is reading one.
     pub(super) fn defer(serial: &Mutex<()>, size: u64) -> io::Result<bool> {
         if size <= MIB {
             return Ok(false);
@@ -97,8 +100,8 @@ impl Comparator {
     ) -> io::Result<Comparison> {
         let mut bytes_per_side = 0;
         let mut decision = Reason::ContentEqual;
-        // Only the whole-file round can exceed the concurrent read limit.
-        // Keep both sides of that round together on one worker.
+        // Only one worker at a time reads more than 1 MB of each side. It
+        // keeps the lock for both sides.
         for (range, mismatch) in rounds(size) {
             let _guard = match &self.serial {
                 Some(lock) if range.end - range.start > MIB => Some(

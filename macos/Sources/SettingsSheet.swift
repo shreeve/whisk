@@ -157,13 +157,13 @@ struct SettingsSheet: View {
                        $workspace.quickMode, id: "quickMode")
                 Hairline()
                 option("Verify contents after transfer",
-                       "Read every copied file again to check it. This is slower.",
+                       "Read back every file that Whisk writes, to check it. This is slower.",
                        $workspace.verifyContents, id: "verifyContents")
             }
             heading("Transfers")
             card {
                 option("Use Thunderbolt when available",
-                       "Whisk logs in over SSH, adds a small helper to the other Mac, and sends the files over the cable.",
+                       "Whisk finds the cable when you connect, and uses it for the login and for the files. Off: only your usual network.",
                        $workspace.useThunderbolt, id: "useThunderbolt")
                 Hairline()
                 option("Keep source items selected after a successful sync",

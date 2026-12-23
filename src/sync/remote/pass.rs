@@ -133,6 +133,7 @@ struct Part {
 
 type Answer = io::Result<Vec<Part>>;
 
+/// The source's side of one pass.
 struct Sender<'a> {
     root: &'a Root,
     included: Included<'a>,
@@ -259,10 +260,7 @@ impl Sender<'_> {
                     }
                     continue;
                 }
-                b'F' if &wire::read::<3>(&mut input)? == b"AIL" => {
-                    return Err(wire::failure(&mut input)?)
-                }
-                _ => return Err(invalid()),
+                other => return Err(unexpected(other, &mut input)),
             };
             if items.len() == ITEMS {
                 return Err(invalid());
@@ -353,7 +351,7 @@ impl Sender<'_> {
             file => file?,
         };
         let stamp = scan::metadata(fs::fstat(&file)?)?;
-        apply::check_regular(&stamp)?;
+        apply::check_copyable(&stamp)?;
         match ask {
             Ask::Link(number) if *number == stamp.ino => {
                 out.push(YES);
@@ -518,6 +516,7 @@ fn get_details(input: &mut impl Read, kind: Kind) -> io::Result<Option<Incoming>
 
 // The receiver.
 
+/// What to ask the source about one item.
 #[derive(Clone, Copy, PartialEq)]
 enum What {
     Get,
@@ -550,6 +549,7 @@ enum Want {
     Last,
 }
 
+/// One item as the source sent it.
 struct Reply {
     stamp: Stamp,
     details: Option<Incoming>,
@@ -557,6 +557,7 @@ struct Reply {
     data: Option<Vec<u8>>,
 }
 
+/// The destination's side of one pass.
 struct Receiver<'a> {
     job: apply::Job<'a>,
     device: u64,
@@ -1024,8 +1025,7 @@ impl Receiver<'_> {
     fn reply(&self, input: &mut impl Read, tags: &[u8]) -> io::Result<u8> {
         match byte(input)? {
             tag if tags.contains(&tag) => Ok(tag),
-            b'F' if &wire::read::<3>(input)? == b"AIL" => Err(wire::failure(input)?),
-            _ => Err(invalid()),
+            other => Err(unexpected(other, input)),
         }
     }
 

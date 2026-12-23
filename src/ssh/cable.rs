@@ -305,7 +305,7 @@ mod tests {
             let server = thread::spawn(move || offer.accept());
             let (mut client, _) = Pipe::connect(addr, cert, None, &cancel)?;
             let (_server, _) = server.join().unwrap()?;
-            // Keep the peer idle and bound the test if cancellation regresses.
+            // Keep the peer idle, and end the test even if cancellation fails.
             socket2::SockRef::from(client.socket.as_ref()).set_send_buffer_size(8192)?;
             client.socket.set_read_timeout(Some(SETUP))?;
             client.socket.set_write_timeout(Some(SETUP))?;

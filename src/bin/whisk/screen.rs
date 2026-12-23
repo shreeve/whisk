@@ -1,4 +1,4 @@
-//! Everything the command prints: progress on a terminal, results, and JSON.
+//! What a job shows: progress on a terminal, results, questions, and JSON.
 use crate::args::Options;
 use serde_json::{json, Value};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -13,6 +13,7 @@ use whisk::job::{Cancellation, Phase, Progress};
 use whisk::sync::Action;
 use whisk::{Skipped, Transport};
 
+/// The exit code after Ctrl-C.
 pub const STOPPED: u8 = 130;
 
 pub struct Screen {
@@ -26,6 +27,7 @@ pub struct Screen {
     asking: Arc<AtomicBool>,
 }
 
+/// The progress line.
 #[derive(Default)]
 struct Line {
     working: bool,

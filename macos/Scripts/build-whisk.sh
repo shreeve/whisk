@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-# Sourced from macos/ by the app build and loopback checks.
+# Build the engine that the app links and carries. The app build and checks
+# source this from macos/.
 whisk_src=$(cd .. && pwd -P)
 whisk_version=$(awk -F'"' '/^version = / {print $2; exit}' "$whisk_src/Cargo.toml")
 [[ "$whisk_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Unexpected version in Cargo.toml." >&2; exit 1; }

@@ -1,7 +1,4 @@
 /target/
 /dist/
 .DS_Store
-*.tar
-*.tar.zst
-*.partial
 /macos/.build/

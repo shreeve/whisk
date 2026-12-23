@@ -44,6 +44,7 @@ pub fn fail(w: &mut impl Write, err: &io::Error) -> io::Result<()> {
     w.flush()
 }
 
+/// Read the reason that follows FAIL.
 pub fn failure(r: &mut impl Read) -> io::Result<io::Error> {
     let detail = get_path(r)?;
     Ok(io::Error::other(format!(

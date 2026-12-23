@@ -53,7 +53,7 @@ fn threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8))
 }
 
-/// Apps start with room for only 256 open files, which one wide pass can use.
+/// Apps start with room for only 256 open files, which one wide pass can use up.
 fn raise_file_limit() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -134,7 +134,7 @@ fn worker_errors_join_every_started_thread() -> io::Result<()> {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Mode {
-    /// Every selected top-level name must be absent at the destination.
+    /// Add the selected items under free names. Nothing is replaced or deleted.
     Copy,
     /// Keep destination-only entries without walking their descendants.
     #[default]
@@ -146,7 +146,8 @@ pub enum Mode {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Scope {
     All,
-    /// Exact top-level source names. Empty or stale selections fail.
+    /// Exact top-level source names. A comparison fails if there are none, or,
+    /// except for a copy, if one of them is gone.
     Selected(Vec<OsString>),
 }
 
@@ -158,7 +159,8 @@ pub struct Request {
     pub mode: Mode,
     /// Files of the same size and date count as equal, as with rsync.
     pub quick_mode: bool,
-    /// Read each new file back and compare it before it gets its name.
+    /// Read each new file back and compare it before it gets its name. A clone
+    /// shares its data with the original, so it is not read back.
     pub verify_content: bool,
     /// Literal basenames protected at every depth.
     pub excluded: Vec<OsString>,
@@ -187,8 +189,17 @@ impl Request {
             && self.destination.as_os_str() == other.destination.as_os_str()
     }
 
-    /// Run on a worker thread. On cancellation or an incomplete scan, discard
-    /// the partial review. Metadata comparisons cover modes and mtimes.
+    /// Stop if a review was made for another request, or the job was cancelled.
+    fn confirm(&self, current: &Self, cancel: &Cancellation) -> io::Result<()> {
+        cancel.check()?;
+        if !self.same(current) {
+            return Err(io::Error::other("request changed after comparison"));
+        }
+        Ok(())
+    }
+
+    /// Compare the two folders without changing anything. This blocks, so run
+    /// it on a worker thread. Cancellation and errors leave no partial review.
     pub fn compare(&self, cancel: &Cancellation) -> io::Result<Review> {
         plan::build(self, cancel)
     }
@@ -207,7 +218,7 @@ pub enum Action {
 }
 
 impl Action {
-    // Only an in-scope source entry can establish a nonempty Mirror.
+    // A top-level item with one of these shows that the source is not empty.
     fn source_witness(self) -> bool {
         matches!(
             self,
@@ -248,7 +259,7 @@ pub struct Row {
     pub reason: Reason,
     /// Logical regular-file data to copy, excluding metadata.
     pub bytes_to_copy: u64,
-    /// Includes repeated ranges in the final whole-file pass.
+    /// The start of a large file counts twice if the whole file is read too.
     pub bytes_read_per_side: u64,
 }
 
@@ -274,11 +285,13 @@ pub struct Summary {
     pub deletions: usize,
     pub conflicts: usize,
     pub quick_matches: usize,
-    /// Special source entries and explicitly omitted conflict paths.
+    /// Items left out: special files at the source, folders that cannot be
+    /// read, names that are gone, and skipped conflicts.
     pub skipped: usize,
     /// The conflicts among them.
     pub skipped_conflicts: usize,
-    /// Mirror without an eligible source root entry requires separate confirmation.
+    /// Nothing at the top of the source would be copied, so a Mirror that
+    /// deletes needs its own confirmation.
     pub empty_source: bool,
 }
 
@@ -307,11 +320,8 @@ impl Review {
         self.len() == 0
     }
 
-    pub fn spilled(&self) -> bool {
-        self.records.spilled()
-    }
-
-    /// Return up to 1,024 rows. A failed spill read never looks like an empty review.
+    /// Return up to 1,024 rows. A failed read of the scratch file is an error,
+    /// never an empty page.
     pub fn page(&self, offset: usize, limit: usize) -> io::Result<Vec<Row>> {
         page(&self.records, offset, limit)
     }
@@ -320,14 +330,14 @@ impl Review {
         records(&self.records).map(|record| record.map(|r| r.row))
     }
 
-    /// Paths and types for the job log, in review order.
+    /// What this review leaves out, and why.
     pub fn skipped(&self) -> impl Iterator<Item = io::Result<crate::Skipped>> + '_ {
-        skipped(&self.records)
+        skipped(&self.records, &self.unread)
     }
 
-    /// A clear review still needs approval and live version checks.
-    pub fn blocked(&self) -> bool {
-        self.summary.conflicts != 0 || (self.summary.empty_source && self.summary.deletions != 0)
+    /// Whether something that a person would expect cannot be copied.
+    pub fn needs_attention(&self) -> bool {
+        needs_attention(&self.summary, &self.unread)
     }
 }
 
@@ -336,8 +346,16 @@ fn page(store: &store::Store, offset: usize, limit: usize) -> io::Result<Vec<Row
     Ok(page.into_iter().map(|r| r.row).collect())
 }
 
-fn skipped(store: &store::Store) -> impl Iterator<Item = io::Result<crate::Skipped>> + '_ {
-    records(store).filter_map(|record| match record {
+fn needs_attention(summary: &Summary, unread: &[crate::Skipped]) -> bool {
+    summary.skipped_conflicts > 0 || unread.iter().any(crate::Skipped::needs_attention)
+}
+
+fn skipped<'a>(
+    store: &'a store::Store,
+    unread: &'a [crate::Skipped],
+) -> impl Iterator<Item = io::Result<crate::Skipped>> + 'a {
+    let unread = unread.iter().cloned().map(Ok);
+    let items = records(store).filter_map(|record| match record {
         Err(e) => Some(Err(e)),
         Ok(record) => {
             let kind = match record.row.reason {
@@ -348,7 +366,8 @@ fn skipped(store: &store::Store) -> impl Iterator<Item = io::Result<crate::Skipp
             let path = record.row.path;
             Some(Ok(crate::Skipped { path, kind }))
         }
-    })
+    });
+    items.chain(unread)
 }
 
 fn records(store: &store::Store) -> impl Iterator<Item = io::Result<Record>> + '_ {

@@ -8,6 +8,6 @@ To preview the tracked bundle, run `python3 -m http.server 8000 --bind 127.0.0.1
 
 ## Screenshots
 
-Build the app with `macos/Scripts/build-app.sh`, then run `python3 -B website/capture.py`. It creates synthetic folders at `/Users/Shared/Studio` and `/Users/Shared/Archive`, renders the app’s own views in both themes at 2×, writes lossless WebP files to `docs/site/`, and removes the folders. It stops if either folder already exists. Pass another directory to compare a new set before replacing the tracked one. Check the counts in the page text against the preview it prints.
+Build the app with `macos/Scripts/build-app.sh`, then run `python3 -B website/capture.py`. It creates synthetic folders at `/Users/Shared/Studio` and `/Users/Shared/Archive`, renders the app’s own views in both themes at 2×, writes lossless WebP files to `docs/site/`, and removes the folders. It needs ImageMagick, and stops if either folder already exists. Pass another directory to compare a new set before replacing the tracked one. Check the counts in the page text against the preview it prints.
 
 The [README](../README.md) uses the same files. Rebuild the [social card](social.html) after changing the browser screenshot. Take performance numbers from the [benchmarks](../docs/benchmarks.md).

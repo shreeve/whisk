@@ -9,7 +9,7 @@ pub(super) fn invalid() -> io::Error {
 }
 
 pub(super) fn send(w: &mut impl Write, tag: &[u8; 4], data: &[u8]) -> io::Result<()> {
-    // A per-name version check should wake the SSH process only once.
+    // One write for a short message, so that it wakes `ssh` only once.
     if data.is_empty() {
         w.write_all(tag)?;
     } else if data.len() <= 508 {
@@ -28,6 +28,19 @@ pub(super) fn tag(r: &mut impl Read) -> io::Result<[u8; 4]> {
     match wire::read(r)? {
         t if &t == b"FAIL" => Err(wire::failure(r)?),
         t => Ok(t),
+    }
+}
+
+/// A byte that is not the expected answer: the start of FAIL and a reason, or
+/// nothing that belongs here.
+pub(super) fn unexpected(first: u8, r: &mut impl Read) -> io::Error {
+    if first != b'F' {
+        return invalid();
+    }
+    match wire::read(r) {
+        Ok(rest) if &rest == b"AIL" => wire::failure(r).unwrap_or_else(|e| e),
+        Ok(_) => invalid(),
+        Err(e) => e,
     }
 }
 
@@ -124,7 +137,7 @@ pub(super) fn put_entry(data: &mut Vec<u8>, path: &Path, stamp: &Stamp) -> io::R
     )
 }
 
-/// One listed item. The device is the same for a whole tree.
+/// One listed item, without its device, which is the same for a whole tree.
 pub(super) fn put_stamp(data: &mut Vec<u8>, s: &Stamp) -> io::Result<()> {
     data.push(s.kind as u8 | u8::from(s.plain) << 7);
     data.extend_from_slice(&s.mode.to_be_bytes());
@@ -299,8 +312,8 @@ pub(super) fn put_question(w: &mut impl Write, question: &Question) -> io::Resul
 pub(super) fn question(r: &mut impl Read) -> io::Result<Question> {
     let kind = wire::read::<1>(r)?[0];
     let mut paths = paths(r)?;
-    // The sender's shell leaves "~" to the computer that has the home folder.
-    // This program starts there.
+    // The sender's shell leaves the "~" of `host:~/x` alone. It means the home
+    // folder on this computer, where this program starts.
     for path in &mut paths {
         if let Ok(rest) = path.strip_prefix("~") {
             *path = Path::new(".").join(rest);
@@ -372,36 +385,45 @@ pub(super) fn get_approval(r: &mut impl Read, summary: &Summary) -> io::Result<A
 
 pub(super) fn put_outcome(w: &mut impl Write, value: &Outcome) -> io::Result<()> {
     let mut data = Vec::new();
-    for n in [value.items as u64, value.bytes, value.skipped.len() as u64] {
+    for n in [value.items as u64, value.bytes] {
         data.extend_from_slice(&n.to_be_bytes());
     }
+    put_skipped(&mut data, &value.skipped)?;
     send(w, b"DONE", &data)?;
-    data.clear();
-    for item in &value.skipped {
-        let mut kinds = Skipped::KINDS.iter();
-        let kind = kinds.position(|&k| k == item.kind).ok_or_else(invalid)?;
-        data.push(kind as u8);
-        put_path(&mut data, &item.path)?;
-    }
-    w.write_all(&data)?;
     send(w, b"SEAL", &[])
 }
 
 pub(super) fn outcome(r: &mut impl Read) -> io::Result<Outcome> {
-    let mut out = Outcome {
+    let out = Outcome {
         items: number(r)? as usize,
         bytes: number(r)?,
-        skipped: Vec::new(),
+        skipped: skipped(r)?,
     };
+    expect(r, b"SEAL")?;
+    Ok(out)
+}
+
+pub(super) fn put_skipped(data: &mut Vec<u8>, items: &[Skipped]) -> io::Result<()> {
+    data.extend_from_slice(&(items.len() as u64).to_be_bytes());
+    for item in items {
+        let mut kinds = Skipped::KINDS.iter();
+        let kind = kinds.position(|&k| k == item.kind).ok_or_else(invalid)?;
+        data.push(kind as u8);
+        put_path(data, &item.path)?;
+    }
+    Ok(())
+}
+
+pub(super) fn skipped(r: &mut impl Read) -> io::Result<Vec<Skipped>> {
+    let mut items = Vec::new();
     for _ in 0..number(r)? {
         let kind = wire::read::<1>(r)?[0] as usize;
         let kind = *Skipped::KINDS.get(kind).ok_or_else(invalid)?;
         let path = path(r)?;
         scan::check_path(&path)?;
-        out.skipped.push(Skipped { path, kind });
+        items.push(Skipped { path, kind });
     }
-    expect(r, b"SEAL")?;
-    Ok(out)
+    Ok(items)
 }
 
 #[test]

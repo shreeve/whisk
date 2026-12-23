@@ -41,6 +41,7 @@ struct State {
 
 /// Cancellation is one-way. Give each new job its own token and clone it
 /// for the controller and workers. No signals or process-wide state are needed.
+/// It also carries the job's progress back to the controller.
 #[derive(Clone, Debug, Default)]
 pub struct Cancellation(Arc<State>);
 

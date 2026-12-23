@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copy to another disk, a disk image that is removed afterwards.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source Scripts/build-whisk.sh

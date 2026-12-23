@@ -64,8 +64,8 @@ impl Siblings {
         Ok(())
     }
 
-    // Check wire order before sorting. A run is flushed only on the next
-    // push, so the preceding name is still available across run boundaries.
+    // For checking that names arrive in order, before sorting. A run is
+    // flushed only on the next push, so the last name is always here.
     pub(in crate::sync) fn last_name(&self) -> Option<&OsString> {
         self.rows.last().map(|row| &row.0)
     }
@@ -195,8 +195,8 @@ impl Siblings {
         Ok(())
     }
 
-    // A matching name must stay in the same window on both sides. Check
-    // aliases across the full union, even outside an explicit selection.
+    // A matching name must stay in the same window on both sides. Check for
+    // other spellings across both whole listings, even outside a selection.
     pub(in crate::sync) fn windows(
         self,
         mut other: Self,
@@ -341,7 +341,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn unselected_unicode_alias_on_the_small_side_still_blocks_the_join() -> io::Result<()> {
+    fn another_spelling_on_the_small_side_still_blocks_the_join() -> io::Result<()> {
         let tmp = tempfile::tempdir()?;
         let stamp = Root::open(&tmp.path().canonicalize()?)?.initial;
         let cancel = Cancellation::default();

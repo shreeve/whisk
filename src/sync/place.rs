@@ -51,6 +51,7 @@ impl Question {
         }
     }
 
+    /// The number and paths that stand for a question between computers.
     pub(super) fn parts(&self) -> (u8, Vec<PathBuf>) {
         match self {
             Self::Items(typed) => (0, typed.clone()),

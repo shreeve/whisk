@@ -40,8 +40,8 @@ impl<'a> Included<'a> {
     }
 }
 
-/// Tells whether both ends run on one computer. Then the two folders can
-/// overlap, as they can without SSH.
+/// An ID of this computer since it started. Two ends with the same one run on
+/// one computer, so the two folders can overlap, as they can without SSH.
 fn boot() -> io::Result<OsString> {
     #[cfg(target_os = "linux")]
     let value = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?

@@ -25,7 +25,10 @@ struct TransferResult {
             .formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated, maximumUnitCount: 2))
     }
     var title: String {
-        if matched { return reviewed.extras > 0 ? "Nothing to update" : "Everything matches" }
+        if matched {
+            let rest = outcome.needsAttention ? " else" : ""
+            return reviewed.extras > 0 ? "Nothing\(rest) to update" : "Everything\(rest) matches"
+        }
         return outcome.completionTitle(for: intent)
     }
     /// A comparison that found nothing to do.
@@ -34,8 +37,7 @@ struct TransferResult {
         if matched {
             let count = reviewed.counts["Skip", default: 0]
             return [count == 1 ? "1 item is already the same" : "\(count.formatted()) items are already the same",
-                    reviewed.extras > 0 ? "\(reviewed.extras.formatted()) extra in \(destination.folderName)" : "",
-                    reviewed.skipped > 0 ? "\(reviewed.skipped.formatted()) special items skipped" : ""]
+                    reviewed.extras > 0 ? "\(reviewed.extras.formatted()) extra in \(destination.folderName)" : ""]
                 .filter { !$0.isEmpty }.joined(separator: "  ·  ")
         }
         let items = outcome.items == 1 ? "1 item" : "\(outcome.items.formatted()) items"
@@ -62,7 +64,7 @@ struct TransferRate {
             samples.removeAll(keepingCapacity: true)
             return nil
         }
-        // After the data come the last items, which count from the start.
+        // Once all the data is there, the rate counts items, so the samples start over.
         if total != target || count < (samples.last?.count ?? 0) {
             samples.removeAll(keepingCapacity: true)
             total = target
@@ -343,7 +345,7 @@ struct LogEntry: Identifiable {
     let isError: Bool
 }
 
-/// The live log is bounded independently of the complete, reviewable preview.
+/// Keeps at most the last 10,000 lines. The preview keeps every item.
 @MainActor @Observable
 final class TransferLog {
     private static let limit = 10_000

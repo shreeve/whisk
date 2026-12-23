@@ -51,7 +51,7 @@ final class ProgressTests: XCTestCase {
         XCTAssertNil(rate.sample(finishing(100), at: start + .seconds(7)))
     }
 
-    func testVerifiedBridgeIsPreferredInNewProfiles() async throws {
+    func testThunderboltIsOnUntilTurnedOff() async throws {
         let plan = try localPlan()
         let suite = "WhiskTestRoute.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

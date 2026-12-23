@@ -91,8 +91,8 @@ impl Session {
         Ok(session)
     }
 
-    // A mux master can retain both of the child's pipe ends. Killing the
-    // passenger alone won't release a blocked read or a full-pipe write.
+    /// Let `cancel` end a blocked read or write. A shared login can hold both
+    /// of the child's pipes, so killing the child alone does not release them.
     pub(super) fn cancellable(&mut self, cancel: &Cancellation) -> io::Result<()> {
         use rustix::fs::{fcntl_setfl, OFlags};
         self.cancel = Some(cancel.clone());
@@ -280,7 +280,7 @@ mod tests {
         for write in [false, true] {
             let cancel = Cancellation::default();
             let mut ssh = stalled("exec sleep 3", &cancel)?;
-            // Give the passenger pipes held by an independent, live process.
+            // Give the child pipes that another live process holds.
             let mut master = stalled("exit 0", &Cancellation::default())?;
             std::mem::swap(&mut ssh.child, &mut master.child);
             ssh.child.wait()?;

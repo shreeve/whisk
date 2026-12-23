@@ -182,6 +182,29 @@ fn a_folder_swapped_for_a_link_leads_nowhere() -> io::Result<()> {
 }
 
 #[test]
+fn a_review_names_an_unreadable_folder_even_if_the_rest_matches() -> io::Result<()> {
+    everywhere(|p| {
+        p.source(&[("locked/inside", "hidden"), ("z", "same")])?;
+        p.sync()?;
+        let locked = [p.src("locked"), p.dst("locked")];
+        mode(&locked[0], 0o000)?;
+        // Between computers, only a clearly newer copy is trusted.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        mode(&locked[1], 0o000)?;
+        let review = p.compare()?;
+        let same = |row: &(Action, Reason)| row.0 == Action::Skip;
+        assert!(decisions(&review)?.values().all(same), "{}", p.name());
+        assert!(review.needs_attention());
+        let skipped = review.skipped().collect::<io::Result<Vec<_>>>()?;
+        assert_eq!(skipped.len(), review.summary().skipped);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].path, Path::new("locked"));
+        assert_eq!(skipped[0].kind, DENIED);
+        locked.iter().try_for_each(|path| mode(path, 0o700))
+    })
+}
+
+#[test]
 fn unreadable_items_are_listed_and_the_rest_is_copied() -> io::Result<()> {
     everywhere(|p| {
         p.source(&[

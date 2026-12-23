@@ -1,9 +1,9 @@
 //! Copy selected items to names that are free at the destination.
 //!
 //! Count everything first, which takes a moment even for a large tree, then
-//! copy with every core. On one APFS volume, whole folders are cloned at once
-//! wherever a clone keeps everything. There is no review: nothing at the
-//! destination is replaced or removed, and anything skipped is listed.
+//! copy with several threads. On one APFS volume, whole folders are cloned at
+//! once wherever a clone keeps everything. There is no review: nothing at the
+//! destination is replaced or deleted, and anything skipped is listed.
 use super::apply::{fatal, folder, parent, retry_unfit, Job, Plan};
 use super::place::Renamed;
 use super::scan::{self, Kind, Root, Stamp};
@@ -19,6 +19,7 @@ use std::sync::{Condvar, Mutex};
 
 /// Keep single clones short, so progress moves and Cancel responds.
 const UNIT: usize = 4096;
+/// A folder without subfolders can be cloned at once up to this many items.
 #[cfg(target_os = "macos")]
 const WIDE: usize = 128 * 1024;
 const BATCH: usize = 64;
@@ -46,7 +47,7 @@ struct Work<T> {
     result: io::Result<()>,
 }
 
-/// Share a growing stack of tasks among all cores until none are left.
+/// Share a growing stack of tasks among several threads until none are left.
 fn share<T: Send>(
     tasks: Vec<T>,
     run: impl Fn(T, &mut Vec<T>, &mut [u8]) -> io::Result<()> + Sync,
@@ -361,7 +362,8 @@ impl Tree<'_> {
 }
 
 impl Request {
-    /// Copy the selection now. A name that already exists is left alone and listed.
+    /// Copy the selection without a review. A name that already exists is left
+    /// alone and listed.
     pub fn copy(&self, cancel: &Cancellation) -> io::Result<Outcome> {
         cancel.check()?;
         if let Some((inner, renamed)) = Renamed::begin(self)? {

@@ -1,5 +1,6 @@
 #!/bin/bash
-# Keep the Pages root and its existing technical documentation intact.
+# Package the website into docs/site: the Rip sources as bundle.json, and the
+# runtimes that run them. RIP is a built Rip checkout.
 set -euo pipefail
 cd "$(dirname "$0")"
 rip="${RIP:-../../rip}"

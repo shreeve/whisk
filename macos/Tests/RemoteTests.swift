@@ -183,7 +183,7 @@ final class RemoteTests: XCTestCase {
 
     func testListsLargeFolders() async throws {
         let host = try await connect()
-        // More than a pipe buffer of output: the old sftp lister hung forever here.
+        // More than a pipe buffer of output, which must be read while it arrives.
         let dir = try temporaryDirectory()
         for i in 0..<2000 { try Data().write(to: URL(fileURLWithPath: "\(dir)/file-with-a-longish-name-\(i).txt")) }
         let items = try await host.list(dir)

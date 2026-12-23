@@ -1,6 +1,7 @@
 import CWhisk
 import Foundation
 
+/// Mirror deletes extras at the destination. Update keeps them.
 enum SyncMode: String, CaseIterable, Sendable {
     case mirror = "Mirror"
     case update = "Update"
@@ -13,6 +14,7 @@ enum SyncDirection: CaseIterable, Sendable {
     var label: String { self == .leftToRight ? "Left to right" : "Right to left" }
 }
 
+/// A folder on this Mac or on a connected computer.
 struct SyncEndpoint: Equatable, Sendable {
     let host: RemoteHost?
     let dir: String
@@ -24,10 +26,10 @@ struct SyncEndpoint: Equatable, Sendable {
 
     var machine: String { host?.name ?? "This Mac" }
     var label: String { "\(machine):\(dir)" }
-    var isLocal: Bool { host?.isThisMac ?? true }
     var enginePath: String { host?.master?.darwin == false ? dir : whiskRoot(dir) }
 }
 
+/// The whole source folder, or the checked names in it.
 enum SyncScope: Equatable, Sendable, Encodable {
     case folder
     case selection([String])
@@ -48,6 +50,7 @@ enum SyncScope: Equatable, Sendable, Encodable {
     }
 }
 
+/// One transfer: from where, to where, and how.
 struct SyncPlan: Equatable, Sendable {
     let source: SyncEndpoint
     let destination: SyncEndpoint
@@ -147,7 +150,8 @@ private actor HelperProbe {
     }
 }
 
-/// The only input that crosses the bridge. Review rows never come back as instructions.
+/// What to compare or copy, as `include/whisk.h` describes it. Review rows never
+/// go back to the engine as instructions.
 struct WhiskRequest: Encodable, Sendable {
     let source, destination, mode: String
     let scope: SyncScope
@@ -197,9 +201,12 @@ struct WhiskRequest: Encodable, Sendable {
     var json: String { get throws { String(decoding: try JSONEncoder().encode(self), as: UTF8.self) } }
 }
 
+/// What a comparison found.
 struct WhiskSummary: Decodable, Sendable {
-    let rows, deletions, conflicts, skipped, skippedConflicts, quickMatches: Int
+    let rows, deletions, conflicts, skipped, skippedConflicts: Int
     let emptySource: Bool
+    /// Something that a person would expect cannot be copied.
+    let needsAttention: Bool
     /// File data travels over SSH, also when a direct connection was refused.
     let ssh: Bool
     let counts: [String: Int]
@@ -217,11 +224,12 @@ struct WhiskSummary: Decodable, Sendable {
             .compactMap { key, words in counts[key].flatMap { $0 > 0 ? "\($0.formatted()) \(words)" : nil } }
             .joined(separator: ", ")
     }
-    static let empty = WhiskSummary(rows: 0, deletions: 0, conflicts: 0, skipped: 0, skippedConflicts: 0, quickMatches: 0,
-                                    emptySource: false, ssh: false, counts: [:], bytes: 0)
+    static let empty = WhiskSummary(rows: 0, deletions: 0, conflicts: 0, skipped: 0, skippedConflicts: 0,
+                                    emptySource: false, needsAttention: false, ssh: false, counts: [:], bytes: 0)
     var requiresEmptyConfirmation: Bool { emptySource && deletions > 0 }
 }
 
+/// One item in a review.
 struct WhiskRow: Decodable, Sendable, Equatable {
     static func label(_ action: String) -> String {
         switch action {
@@ -264,6 +272,7 @@ struct WhiskOutcome: Decodable, Sendable, Equatable {
     let skipped: [SkippedItem]
 }
 
+/// What the person agreed to. The counts must match the review.
 struct WhiskConsent: Sendable {
     var deletions = 0
     var confirmEmpty = false
@@ -282,7 +291,7 @@ struct WhiskProgress: Decodable, Sendable, Equatable {
 
     var fraction: Double? {
         guard phase == .syncing, items > 0 else { return nil }
-        // A tiny file costs about as much as 64 kB of data.
+        // A tiny file costs about as much as 64 KB of data.
         return (Double(bytesDone) + 65_536 * Double(itemsDone)) / (Double(bytes) + 65_536 * Double(items))
     }
 }
@@ -369,6 +378,13 @@ final class WhiskJob: @unchecked Sendable {
         try await run(cancelJob: false) { whisk_search_page($0, action, term, offset) }
     }
 
+    /// The end of the list, as an outcome has it.
+    func lastSkipped(of summary: WhiskSummary) async throws -> [SkippedItem] {
+        guard summary.skipped > 0 else { return [] }
+        let limit = WhiskReview.pageSize
+        return try await skippedPage(offset: max(0, summary.skipped - limit), limit: limit)
+    }
+
     func skippedPage(offset: Int, limit: Int) async throws -> [SkippedItem] {
         try await run(cancelJob: false) { whisk_skipped_page($0, offset, limit) }
     }
@@ -447,6 +463,7 @@ extension RemoteHost {
     }
 }
 
+/// A comparison, or a copy about to run, with the job that does the work.
 struct WhiskReview: Identifiable {
     let id = UUID()
     let job: WhiskJob
@@ -456,6 +473,8 @@ struct WhiskReview: Identifiable {
     let leftRevision, rightRevision: UUID
     let summary: WhiskSummary
     let firstPage: [WhiskRow]
+    /// The last items that this review leaves out.
+    var skipped: [SkippedItem] = []
     var comparisonTime: Duration = .zero
     /// The main window's extras setting when this review began. The preview can choose differently.
     var setting: SyncMode?

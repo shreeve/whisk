@@ -152,7 +152,7 @@ extension String {
 }
 
 /// File identity, independent of path spelling and the volume's case rules.
-struct FileID: Hashable, Codable, Sendable {
+struct FileID: Hashable, Sendable {
     let device: dev_t
     let inode: ino_t
 
@@ -167,7 +167,7 @@ struct FileID: Hashable, Codable, Sendable {
 
 /// Detect edits as well as moves, including an in-place edit that preserves
 /// length and modification time. Reading a file only changes its access time.
-struct FileVersion: Equatable, Codable, Sendable {
+struct FileVersion: Equatable, Sendable {
     let id: FileID
     let size: off_t
     let modified: time_t

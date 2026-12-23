@@ -6,6 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+/// This computer's end of the Thunderbolt bridge.
 #[derive(Debug)]
 pub struct Bridge {
     pub ip: Ipv4Addr,

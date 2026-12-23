@@ -6,9 +6,9 @@ Whisk shows two folders side by side, on your Mac or on another computer. Pick a
 
 ## Copy and sync
 
-1. **Open the two folders.** Double-click folders, use the path at the top, or drop a folder on a pane. Click the folder’s name to jump to a folder above it or to another drive.
+1. **Open the two folders.** Double-click folders, use the path at the top, or drop a folder on the receiving pane. Click the folder’s name to jump to a folder above it or to another drive.
 2. **Choose the direction** with **←** or **→** beside the center button. The receiving side says **To**.
-3. **Check items.** Click one, **Shift-click** for a range, **⌘-click** for one more. Items dropped from Finder are checked for you. Checking a folder includes everything in it, also hidden items.
+3. **Check items.** Click each one, or **Shift-click** for a range. **⇧⌘-click** adds a range to what is checked. Items that you drop from Finder on the sending pane are checked for you. Checking a folder includes everything in it, also hidden items.
 4. **Click the center button.**
 
 | What you checked | The button says | What happens |
@@ -19,7 +19,7 @@ Whisk shows two folders side by side, on your Mac or on another computer. Pick a
 
 **Option-click** skips the preview if there is only something to add. For a whole folder it asks first. To look at the names before each copy, turn on **Settings → General → Confirm before copying new items**.
 
-If a sync has nothing to do, Whisk says **Everything matches**.
+If a sync has nothing to do, Whisk says **Everything matches**, or **Nothing to update** if the destination has extra items.
 
 ## The preview
 
@@ -32,7 +32,10 @@ The list shows only what is different.
 | **Details** | Only the date, permissions, or tags change |
 | **Extra** | Only at the destination, and stays |
 | **Delete** | Only at the destination, and will be deleted |
+| **Skip** | Left alone, such as a pipe or a conflict that you skipped |
 | **Conflict** | Cannot be replaced safely, such as a file where the source has a folder |
+
+If the preview leaves something out, click the number of skipped items at the top to see the names and reasons.
 
 Use the buttons above the list or **⌘F** to find something. The filter only changes what you see. **Sync** always applies the whole preview.
 
@@ -54,8 +57,8 @@ Files can change while Whisk runs. It copies each one as it is at that moment. I
 ## Settings that matter
 
 - **Quick Mode** treats files of the same size and date as the same. It is on, because it makes repeat syncs very fast. Turn it off to compare contents as well.
-- **Verify contents after transfer** reads every new file back and compares it. This takes longer.
-- **Use Thunderbolt when available** sends files over the cable between two Macs.
+- **Verify contents after transfer** reads back every file that Whisk writes and compares it. This takes longer. A clone on the same disk shares its data, so there is nothing to compare.
+- **Use Thunderbolt when available** uses the cable between two Macs, for the login and for the files. A connection that is already open keeps its login until you connect again.
 - **Keep source items selected after a successful sync** leaves your checks in place.
 
 ## Use SSH
@@ -68,7 +71,7 @@ ssh -o BatchMode=yes user@host true
 
 Then click **SSH** in either pane and enter the same name. It can be an alias from `~/.ssh/config`. If a short name does not work, Whisk also tries it with `.local`. **Disconnect** returns to your local folder. The other side must be on this Mac.
 
-Whisk puts a small helper in `~/.local/lib/whisk` on the other computer. The app brings the one for Apple silicon Macs.
+Whisk puts a small helper in `~/.local/lib/whisk` on the other computer. The app brings the one for Apple silicon Macs. On any other computer, install the same version of the `whisk` command as `~/.local/bin/whisk`.
 
 If something interrupts the connection, Whisk reconnects to the same folder when it can. It never switches connections during a transfer.
 

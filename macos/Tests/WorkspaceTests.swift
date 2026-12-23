@@ -109,7 +109,7 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertNil(try FileID.read(ws.right.path + "/café"))
         do {
             _ = try await review.job.page(offset: 0, limit: 1)
-            XCTFail("Dismissed review retained its Whisk handle")
+            XCTFail("A dismissed review kept its job")
         } catch is CancellationError {}
     }
 
@@ -367,7 +367,7 @@ final class WorkspaceTests: XCTestCase {
         }
     }
 
-    func testCopySelectionPublishesExactBytesAndClearsTransferState() async throws {
+    func testCopySelectionCountsExactBytesAndClearsTransferState() async throws {
         let ws = try await workspace()
         ws.left.selectAll()
         ws.copySelection(skippingConfirmation: true)
@@ -412,7 +412,7 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertFalse(TransferLog(defaults: preferences).isVisible)
     }
 
-    func testPublishedBytesExcludeUnchangedFiles() async throws {
+    func testSyncedBytesExcludeUnchangedFiles() async throws {
         let ws = try await workspace()
         try FileManager.default.copyItem(atPath: ws.left.path + "/café", toPath: ws.right.path + "/café")
         try write(ws.left.path + "/other", "payload")
@@ -972,7 +972,7 @@ final class WorkspaceTests: XCTestCase {
                 XCTAssertNil(ws.error)
                 XCTAssertEqual(ws.status, "Sync completed")
                 let result = try XCTUnwrap(ws.transferResult)
-                                XCTAssertTrue(result.detail.hasSuffix("1 added") || result.detail.hasSuffix("1 replaced"), result.detail)
+                XCTAssertTrue(result.detail.hasSuffix("1 added") || result.detail.hasSuffix("1 replaced"), result.detail)
                 XCTAssertEqual(result.destination, ws.destination.endpoint)
                 XCTAssertTrue(item.size == 0 || result.detail.contains(item.size.formattedFileSize), result.detail)
                 XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: output)),
@@ -1202,7 +1202,7 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(after.timeIntervalSince(ws.started), prior, accuracy: after.timeIntervalSince(before) + 0.0001)
         try await waitFor { !ws.isWorking && ws.right.isReady }
         let result = try XCTUnwrap(ws.transferResult)
-                XCTAssertGreaterThanOrEqual(result.elapsed, prior)
+        XCTAssertGreaterThanOrEqual(result.elapsed, prior)
     }
 
     func testQuickSyncWholeFolderRequiresSeparateConsentForDestruction() async throws {
@@ -1320,8 +1320,6 @@ final class WorkspaceTests: XCTestCase {
                 XCTAssertNil(ws.transferResult)
             } else {
                 XCTAssertEqual(ws.transferResult?.outcome.skipped, [.init(path: "unreadable", kind: "permission denied")])
-                ws.dismissTransferResult()
-                XCTAssertNil(ws.transferResult)
             }
         }
     }
@@ -1386,6 +1384,42 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(ws.transferResult?.outcome.skipped, [.init(path: "locked", kind: "permission denied")])
         XCTAssertEqual(try String(contentsOfFile: ws.right.path + "/café", encoding: .utf8), "new")
         XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/.hidden"))
+    }
+
+    /// A folder that cannot be read is named, even if nothing else is different.
+    func testAnUnreadableFolderIsNeverAFullMatch() async throws {
+        let ws = try await workspace()
+        ws.preview()
+        try await waitFor { !ws.isWorking }
+        ws.apply(try XCTUnwrap(ws.review))
+        try await waitFor { !ws.isWorking && ws.right.isReady }
+        let locked = ws.left.path + "/locked"
+        for path in [locked, ws.right.path + "/locked"] {
+            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: path)
+        }
+        XCTAssertEqual(chmod(locked, 0), 0)
+        XCTAssertEqual(chmod(ws.right.path + "/locked", 0), 0)
+        defer { _ = chmod(locked, 0o700); _ = chmod(ws.right.path + "/locked", 0o700) }
+        ws.left.refresh()
+        ws.right.refresh()
+        try await waitFor { ws.left.isReady && ws.right.isReady }
+        let skipped = [SkippedItem(path: "locked", kind: "permission denied")]
+        for preview in [true, false] {
+            ws.left.selectAll()
+            if preview { ws.preview() } else { ws.syncNow() }
+            try await waitFor { !ws.isWorking }
+            if let review = ws.review {
+                XCTAssertTrue(review.summary.needsAttention)
+                XCTAssertEqual(review.skipped, skipped)
+                ws.dismissSheet(id: review.id)
+            } else {
+                let result = try XCTUnwrap(ws.transferResult, ws.error ?? "")
+                XCTAssertEqual(result.outcome.skipped, skipped)
+                XCTAssertTrue(result.title.contains("else"), result.title)
+                XCTAssertTrue(ws.statusNeedsAttention)
+            }
+        }
     }
 
     func testStoppingRightAwayChangesNothing() async throws {

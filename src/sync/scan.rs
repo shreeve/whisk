@@ -33,7 +33,7 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    /// In the order that names them between two computers.
+    /// Every kind, to read one back from its number.
     pub(super) const ALL: [Self; 9] = [
         Self::Dir,
         Self::File,
@@ -73,6 +73,7 @@ impl Kind {
     }
 }
 
+/// One item as it was found on disk.
 #[derive(Debug, Clone, Eq)]
 pub(super) struct Stamp {
     pub(super) kind: Kind,
@@ -84,7 +85,9 @@ pub(super) struct Stamp {
     pub(super) mtime: (i64, i64),
     pub(super) ctime: (i64, i64),
     pub(super) target: Option<OsString>,
-    // Listing-only negative evidence. statat cannot supply this hint.
+    // Set only by a folder listing: the file has no details to compare, or,
+    // from `Root::each`, a clone would keep them all. A single lookup cannot
+    // tell, so equality ignores it.
     pub(super) plain: bool,
 }
 
@@ -126,6 +129,7 @@ impl PartialEq for Stamp {
     }
 }
 
+/// What a listing's `plain` should answer.
 #[derive(Clone, Copy, PartialEq)]
 enum Evidence {
     /// Find whether a file has any details to compare.
@@ -141,6 +145,7 @@ pub(super) struct Listing<T = Siblings> {
     pub(super) entries: T,
 }
 
+/// A folder that a job works in, held open.
 #[derive(Debug)]
 pub(super) struct Root {
     path: PathBuf,
@@ -162,7 +167,7 @@ pub(super) fn check_path(path: &Path) -> io::Result<()> {
 
 pub(super) fn check_name(name: &OsStr) -> io::Result<()> {
     if name.as_bytes().contains(&0) || Path::new(name).file_name() != Some(name) {
-        return Err(io::Error::other("expected a single sync path component"));
+        return Err(io::Error::other("expected one plain name, not a path"));
     }
     Ok(())
 }
@@ -505,8 +510,8 @@ impl Root {
         }
     }
 
-    /// For the end of a pass. When a drive goes away, its items only look as
-    /// if they had vanished one by one.
+    /// Fail if the root is gone. When a drive goes away, its items only look
+    /// as if they had vanished one by one.
     pub(super) fn still_there(&self) -> io::Result<()> {
         self.check_identity().map_err(|_| {
             io::Error::other(format!(
@@ -516,8 +521,8 @@ impl Root {
         })
     }
 
-    // Publishing children changes a directory's timestamps and entry count.
-    // Its name must still resolve to the pinned directory.
+    // Writing into a folder changes its dates and size, so check only that its
+    // path still leads to the same folder.
     pub(super) fn check_identity(&self) -> io::Result<()> {
         // The root path was validated at open. Darwin can recheck every
         // component in a single lookup, including intermediate symlinks.
@@ -668,6 +673,7 @@ pub(super) fn open_file(dir: &File, name: &OsStr) -> io::Result<File> {
     Ok(fs::openat(dir, name, flags, Mode::empty())?.into())
 }
 
+/// Open a file only if it is exactly as listed.
 pub(super) fn open_regular(dir: &File, name: &OsStr, expected: &Stamp) -> io::Result<File> {
     check_name(name)?;
     let live = lookup(dir, name)?;
@@ -685,7 +691,8 @@ pub(super) fn open_regular(dir: &File, name: &OsStr, expected: &Stamp) -> io::Re
     Ok(file)
 }
 
-pub(super) fn check_regular(
+/// Fail if an open file or its name differs from the listing.
+pub(super) fn check_unchanged(
     dir: &File,
     name: &OsStr,
     file: &File,
@@ -701,10 +708,10 @@ pub(super) fn check_regular(
     Ok(())
 }
 
-// The raw join found no literal destination entry. A successful lookup
-// means the receiver resolves a different spelling (or the listing changed).
-// Use the directory's own equivalence rules, including per-directory Linux
-// casefolding, without following links or opening payloads.
+// For a name that no destination entry spells exactly. If a lookup still finds
+// it, the disk reads another spelling as this name (or the folder changed).
+// The lookup follows the folder's own rules, including case folding in Linux
+// folders, without following links or opening files.
 pub(super) fn check_unmatched_name(dir: &File, name: &OsStr) -> io::Result<()> {
     check_name(name)?;
     match lookup_metadata(dir, name) {
@@ -907,12 +914,12 @@ mod tests {
         let other = OsStr::new("other");
         let stamp = lookup(&root.fd, name)?;
         let file = open_regular(&root.fd, name, &stamp)?;
-        check_regular(&root.fd, name, &file, &stamp)?;
-        assert!(check_regular(&root.fd, other, &file, &stamp).is_err());
-        assert!(check_regular(&root.fd, name, &File::open(base.join(other))?, &stamp).is_err());
+        check_unchanged(&root.fd, name, &file, &stamp)?;
+        assert!(check_unchanged(&root.fd, other, &file, &stamp).is_err());
+        assert!(check_unchanged(&root.fd, name, &File::open(base.join(other))?, &stamp).is_err());
         assert!(open_regular(&root.fd, OsStr::new("./data"), &stamp).is_err());
         fs::write(base.join(name), b"longer")?;
-        assert!(check_regular(&root.fd, name, &file, &stamp).is_err());
+        assert!(check_unchanged(&root.fd, name, &file, &stamp).is_err());
         assert!(open_regular(&root.fd, name, &stamp).is_err());
         Ok(())
     }

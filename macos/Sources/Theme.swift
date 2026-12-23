@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Respace the browser at native resolution. Keep review, confirmation and
-/// accessibility text full size at every setting.
+/// The spacing and text size of the main window. Text in review and confirmation
+/// sheets stays the same at every setting.
 enum BrowserSize: String, CaseIterable {
     case small = "Small", medium = "Medium", large = "Large"
 
@@ -45,7 +45,6 @@ enum Ink {
     static let canvas = pair(0xffffff, 0x202226)
     static let chrome = pair(0xf0f4fa, 0x2b2e35)
     static let surface = pair(0xf4f6f9, 0x2a2d32)
-    static let elevated = pair(0xffffff, 0x373a41)
     static let text = pair(0x171c25, 0xf3f5fa)
     static let secondary = pair(0x515f72, 0xb4bdcc)
     static let muted = pair(0x606d80, 0xa4aebf)
@@ -55,7 +54,6 @@ enum Ink {
     static let link = pair(0x005ac9, 0x7db9ff)
     static let selection = pair(0xdfeeff, 0x183b63)
     static let positive = pair(0x087457, 0x58deaf)
-    static let successFill = pair(0xe2f6ef, 0x143e34)
     static let danger = pair(0xbc2635, 0xff8589)
     static let riskFill = pair(0xfff0ef, 0x49292e)
     static let caution = pair(0x935003, 0xffbe63)
@@ -114,7 +112,7 @@ extension View {
     }
 }
 
-/// Fixed control geometry keeps adjacent items still on hover, press and focus.
+/// Fixed control geometry keeps adjacent items still on hover, press, and focus.
 struct ToolStyle: ButtonStyle {
     var tint: Color = Ink.secondary
     var height: CGFloat = 30
@@ -278,14 +276,13 @@ extension View {
 
 struct SheetIcon: View {
     enum Tone {
-        case neutral, warning, danger, success
+        case neutral, warning, danger
 
         var color: Color {
             switch self {
             case .neutral: Ink.link
             case .warning: Ink.caution
             case .danger: Ink.danger
-            case .success: Ink.positive
             }
         }
 
@@ -294,7 +291,6 @@ struct SheetIcon: View {
             case .neutral: Ink.selection
             case .warning: Ink.warningFill
             case .danger: Ink.riskFill
-            case .success: Ink.successFill
             }
         }
     }

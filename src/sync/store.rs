@@ -1,5 +1,6 @@
-//! Private to one comparison. The scratch file contains only record blocks;
-//! their boundaries, checksums, and later protection decisions stay in memory.
+//! The records of one review, in memory until there are many, then in a
+//! private scratch file. The file holds only blocks of records. Their
+//! boundaries, checksums, and later decisions stay in memory.
 use super::scan::{Kind, Stamp};
 use super::{Action, Reason, Record, Row};
 use std::ffi::OsString;
@@ -27,9 +28,9 @@ pub(super) struct Store {
     file: Option<File>,
     blocks: Vec<Block>,
     pending: Vec<u8>,
-    // One bit per row: confirmed deletion, directory timestamp restoration,
-    // or a blocked exchange with aliases outside the reviewed set.
-    deletions: Vec<u64>,
+    // One bit per row. It confirms a deletion, marks a folder whose date must
+    // be restored, or gives a hard link name its own new file.
+    marks: Vec<u64>,
 }
 
 impl Store {
@@ -58,10 +59,10 @@ impl Store {
             return Err(error);
         }
         if self.len % 64 == 0 {
-            self.deletions.push(0);
+            self.marks.push(0);
         }
         if record.row.action == Action::Delete {
-            self.deletions[self.len / 64] |= 1 << (self.len % 64);
+            self.marks[self.len / 64] |= 1 << (self.len % 64);
         }
         self.len += 1;
         Ok(())
@@ -83,33 +84,35 @@ impl Store {
         Ok(())
     }
 
+    /// Keep an item that was going to be deleted.
     pub(super) fn protect(&mut self, index: usize) -> io::Result<()> {
         let bit = 1 << (index % 64);
-        if index >= self.len || self.deletions[index / 64] & bit == 0 {
+        if index >= self.len || self.marks[index / 64] & bit == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "expected a pending review deletion",
             ));
         }
-        self.deletions[index / 64] &= !bit;
+        self.marks[index / 64] &= !bit;
         Ok(())
     }
 
     pub(super) fn restore_directory(&mut self, index: usize) {
-        self.deletions[index / 64] |= 1 << (index % 64);
+        self.marks[index / 64] |= 1 << (index % 64);
     }
 
-    // A matched directory promoted from Skip, not an independent metadata edit.
+    // Whether this Metadata row is a matching folder that only needs its date
+    // restored, rather than a folder with different details.
     pub(super) fn restores_directory(&self, index: usize, row: &Row) -> bool {
         row.action == Action::Metadata
             && row.reason == Reason::Directory
-            && self.deletions[index / 64] & (1 << (index % 64)) != 0
+            && self.marks[index / 64] & (1 << (index % 64)) != 0
     }
 
     /// Give this name its own new file, instead of changing one that other
     /// names in the copy share.
     pub(super) fn replace_instead(&mut self, index: usize) {
-        self.deletions[index / 64] |= 1 << (index % 64);
+        self.marks[index / 64] |= 1 << (index % 64);
     }
 
     pub(super) fn finish(&mut self) -> io::Result<()> {
@@ -147,7 +150,7 @@ impl Store {
             .last()
             .map_or((0, 0), |b| (b.end_row, b.end_byte));
         while first < end {
-            // Disk lengths come exclusively from the in-memory index.
+            // Block lengths come only from memory, never from the file.
             let (mut data, next) = if let Some(b) = self.blocks.get(block) {
                 buffer.resize((b.end_byte - pos) as usize, 0);
                 self.file
@@ -168,7 +171,7 @@ impl Store {
                     continue;
                 }
                 let mut record = decode(payload)?;
-                let marked = self.deletions[index / 64] & (1 << (index % 64)) != 0;
+                let marked = self.marks[index / 64] & (1 << (index % 64)) != 0;
                 if record.row.action == Action::Delete && !marked {
                     record.row.action = Action::Protect;
                     record.row.reason = Reason::ProtectedChild;
@@ -201,8 +204,9 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid sync review record")
 }
 
-// Each length-prefixed payload ends with the raw path. Native byte order
-// and enum discriminants are local to this process.
+// Each length-prefixed payload ends with the raw path. Reviews also travel in
+// this form between computers, so a change here needs a new `PROTOCOL` number.
+// Numbers are in native byte order, which Intel and Apple processors share.
 pub(super) fn encode(out: &mut Vec<u8>, record: &Record) -> io::Result<()> {
     let start = out.len();
     out.extend_from_slice(&[0; 4]);
@@ -393,7 +397,7 @@ mod tests {
         store.finish()?;
         let built = start.elapsed();
         let index = store.blocks.capacity() * std::mem::size_of::<Block>()
-            + store.deletions.capacity() * std::mem::size_of::<u64>();
+            + store.marks.capacity() * std::mem::size_of::<u64>();
         let bytes = store.file.as_ref().unwrap().metadata()?.len();
         let start = std::time::Instant::now();
         for (i, record) in super::super::records(&store).enumerate() {

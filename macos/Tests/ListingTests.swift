@@ -111,7 +111,7 @@ final class ListingTests: XCTestCase {
                 XCTAssertTrue(error.localizedDescription.contains("laptop"))
             }
         }
-        for diagnostic in ["stat: report: Permission denied", "rsync: opendir failed: Permission denied (13)"] {
+        for diagnostic in ["stat: report: Permission denied", "ls: private: Permission denied"] {
             let denied = ToolResult(status: 1, out: "", err: diagnostic)
             XCTAssertThrowsError(try denied.sshOutput(for: "laptop")) { error in
                 XCTAssertTrue(error is UserError)

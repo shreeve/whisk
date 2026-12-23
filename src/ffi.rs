@@ -21,6 +21,7 @@ enum State {
     Reviewed(Option<Endpoint>, Review, ActionIndex),
     /// Finished. Everything left out can still be listed.
     Reported(Vec<crate::Skipped>),
+    /// Used up, failed, or in the middle of a call.
     Spent,
 }
 
@@ -346,7 +347,7 @@ unsafe extern "C" fn whisk_skip_conflicts(
     }
 }
 
-/// Take the review, if this is the request that it answers.
+/// Take the review, if the request names the same remote as its comparison.
 fn reviewed(state: &mut State, input: &str) -> io::Result<(Request, Option<Endpoint>, Review)> {
     let State::Reviewed(expected, review, _) = std::mem::replace(state, State::Spent) else {
         return Err(invalid());
@@ -404,7 +405,7 @@ fn present(
         "rows": len, "counts": counts, "bytes": s.bytes_to_copy,
         "deletions": s.deletions, "conflicts": s.conflicts, "skipped": s.skipped,
         "skippedConflicts": skipped_conflicts, "quickMatches": s.quick_matches,
-        "emptySource": s.empty_source,
+        "emptySource": s.empty_source, "needsAttention": review.needs_attention(),
         "ssh": review.transport() == Transport::Ssh,
     });
     *state = State::Reviewed(peer, review, index);
@@ -578,19 +579,25 @@ unsafe extern "C" fn whisk_skipped_page(
     offset: usize,
     limit: usize,
 ) -> *mut c_char {
-    // Only reads a finished result, so it also works after a cancellation.
+    // Only reads what is already known, so it also works after a cancellation.
     reply(|| {
         // SAFETY: the caller retains this handle until the page is returned.
         let job = unsafe { job.as_ref() }.ok_or_else(invalid)?;
         let state = job.state.lock().map_err(|_| invalid())?;
-        let State::Reported(rows) = &*state else {
-            return Err(invalid());
-        };
-        if !(1..=PAGE).contains(&limit) || offset > rows.len() {
+        if !(1..=PAGE).contains(&limit) {
             return Err(invalid());
         }
-        let end = rows.len().min(offset + limit);
-        Ok(display_skipped(&rows[offset..end]))
+        match &*state {
+            State::Reviewed(_, review, _) if offset <= review.summary().skipped => {
+                let rows = review.skipped().skip(offset).take(limit);
+                Ok(display_skipped(&rows.collect::<io::Result<Vec<_>>>()?))
+            }
+            State::Reported(rows) if offset <= rows.len() => {
+                let end = rows.len().min(offset + limit);
+                Ok(display_skipped(&rows[offset..end]))
+            }
+            _ => Err(invalid()),
+        }
     })
 }
 
@@ -679,6 +686,12 @@ mod tests {
                 assert_eq!(reduced["skippedConflicts"], 1);
                 let page = read(whisk_action_page(job.0, c("Protect").as_ptr(), 0, 2));
                 assert_eq!(page[0]["reason"], "SkippedConflict");
+                let left = json!([{"path": "occupied", "kind": "conflict"}]);
+                assert_eq!(read(whisk_skipped_page(job.0, 0, 256)), left);
+                assert_eq!(
+                    (&reduced["skipped"], &reduced["needsAttention"]),
+                    (&json!(1), &json!(true))
+                );
                 let outcome = read(whisk_apply(job.0, input.as_ptr(), 0, 0, confirmed));
                 let agreed = confirmed == 1;
                 assert_eq!(outcome["error"].is_string(), !agreed);
@@ -688,10 +701,7 @@ mod tests {
                         (&outcome["items"], &outcome["skippedConflicts"]),
                         (&json!(1), &json!(1))
                     );
-                    assert_eq!(
-                        outcome["skipped"],
-                        json!([{"path": "occupied", "kind": "conflict"}])
-                    );
+                    assert_eq!(outcome["skipped"], left);
                 }
             }
         }

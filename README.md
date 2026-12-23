@@ -47,7 +47,7 @@ One side can be on another computer, written `[USER@]HOST:PATH` as with `scp`. A
 
 ### Copy
 
-If the destination is a folder, the items go into it. Otherwise a single item gets that name. A slash at the end makes a new folder and copies into it. A slash after a source changes nothing.
+If the destination is a folder, the items go into it. Otherwise a single item gets that name. A slash at the end makes a new folder and copies into it. A slash after a source only matters for a link to a folder: `link/` copies the folder, and `link` copies the link.
 
 | Command | Result |
 | --- | --- |
@@ -66,7 +66,7 @@ A name that is already taken stays as it is, and Whisk lists it.
 | `-n`, `--preview` | Show what would change, and change nothing |
 | `--delete` | Delete items that are not in the source, after asking |
 | `-y`, `--yes` | Delete without asking, for scripts |
-| `--only NAME` | Sync only this item at the top of the source |
+| `--only NAME` | Sync only this item at the top of the source. Repeat it for more. |
 | `-c`, `--checksum` | Compare contents, even if size and date match |
 | `--skip-conflicts` | Leave out items that cannot be replaced safely, such as a file where the source has a folder |
 
@@ -76,11 +76,12 @@ Whisk never empties a folder because the source is empty, unless a person agrees
 
 | Option | |
 | --- | --- |
-| `--exclude NAME` | Leave out this name at every level, such as `node_modules` |
-| `--verify` | Read every new file back and compare it |
+| `--exclude NAME` | Leave out this name at every level, such as `node_modules`. Repeat it for more. |
+| `--verify` | Read back every file that Whisk writes, and compare it. A clone on the same disk shares its data, so there is nothing to compare. |
 | `--ssh` | Use SSH, even if there is a Thunderbolt cable |
 | `-q`, `-v` | Show only problems, or list everything that was left out |
 | `--json` | Print one JSON object per line |
+| `-h`, `-V` | Show the help, or the version |
 
 The app shows the matching command in its preview and its log, and **Sync → Copy Command** copies it.
 

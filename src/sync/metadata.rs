@@ -94,8 +94,8 @@ pub(in crate::sync) fn apply(source: &File, dest: &File) -> io::Result<()> {
     apply_reviewed(source, dest, 1)
 }
 
-/// Only the in-place writer can authorize a fully reviewed group. Private
-/// stages and symbolic links always require exactly one name.
+/// Like `apply`, for a file with `links` names that were all reviewed. Private
+/// new files and symbolic links always have exactly one name.
 pub(in crate::sync) fn apply_reviewed(source: &File, dest: &File, links: u64) -> io::Result<()> {
     let stat = dest.metadata()?;
     let source_stat = source.metadata()?;

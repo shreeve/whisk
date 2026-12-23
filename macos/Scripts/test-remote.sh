@@ -24,6 +24,7 @@ ssh-keygen -q -t ed25519 -N '' -f "$dir/client_key"
 cp "$dir/client_key.pub" "$dir/authorized_keys"
 mkdir -p "$dir/home/subfolder" "$dir/engine-home"
 mkdir "$dir/forbidden"
+# Whisk moves files itself. Starting one of these fails the run.
 for tool in rsync sftp; do
     cat > "$dir/forbidden/$tool" <<EOF
 #!/bin/sh

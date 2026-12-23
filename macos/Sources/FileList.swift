@@ -1,8 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Each pane is one keyboard stop. The cursor moves independently of the
-/// selected transfer scope, including when opening or leaving a folder.
+/// Each pane is one keyboard stop. The cursor moves independently of the checked
+/// items, including when opening or leaving a folder.
 struct FileList: View {
     @Environment(Workspace.self) private var workspace
     let pane: FileBrowserViewModel

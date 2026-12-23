@@ -48,7 +48,7 @@ impl Skipped {
     pub const UNVERIFIED: &'static str = "failed verification";
     pub const CLASH: &'static str = "names that clash on the destination disk";
 
-    /// Every kind, in the order that names them between two computers.
+    /// Every kind. Between two computers, a kind travels as its index here.
     pub(crate) const KINDS: [&'static str; 14] = [
         Self::PIPE,
         Self::SOCKET,

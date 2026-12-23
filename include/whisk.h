@@ -17,7 +17,8 @@ extern "C" {
  * job until every call has returned.
  *
  * Every char * result is JSON to release once with whisk_free. NULL or
- * {"error":text,"cancelled":bool} means failure, which also ends the job. */
+ * {"error":text,"cancelled":bool} means failure. It also ends the job, unless
+ * it comes from whisk_job_progress or whisk_skipped_page. */
 typedef struct WhiskJob WhiskJob;
 WhiskJob *whisk_job_new(void);
 void whisk_job_cancel(const WhiskJob *job);
@@ -44,7 +45,7 @@ char *whisk_job_progress(const WhiskJob *job);
 char *whisk_copy(const WhiskJob *job, const char *request);
 
 /* Compare without changing anything. Returns {rows,counts:{action:rows},bytes,
- * deletions,conflicts,skipped,skippedConflicts,quickMatches,
+ * deletions,conflicts,skipped,skippedConflicts,quickMatches,needsAttention,
  * emptySource,ssh}. ssh: file data goes over SSH, not a cable. */
 char *whisk_compare(const WhiskJob *job, const char *request);
 /* Leave out all conflicts. Returns the new review, like whisk_compare. */
@@ -68,7 +69,8 @@ char *whisk_search_page(const WhiskJob *job, const char *action, const char *ter
  * failure or a cancellation, compare and apply again. */
 char *whisk_apply(const WhiskJob *job, const char *request, size_t deletions,
                   uint8_t confirm_empty, size_t skipped_conflicts);
-/* Any 1...256 of the omissions from the outcome, also after cancellation. */
+/* Any 1...256 of the items that a review or an outcome leaves out, also after
+ * cancellation. */
 char *whisk_skipped_page(const WhiskJob *job, size_t offset, size_t limit);
 
 /* A folder on another computer: [{name,directory,symlink,size,seconds,nanos,
@@ -76,8 +78,8 @@ char *whisk_skipped_page(const WhiskJob *job, size_t offset, size_t limit);
  * but a plain file. */
 char *whisk_list(const WhiskJob *job, const char *remote, const char *directory);
 /* Download one file exactly as listed into output, a private folder with mode
- * 0700. allow_large is 1 only if the person agreed to more than 25,000,000
- * bytes. Returns {bytes}. */
+ * 0700. allow_large is 1 only if the person agreed to more than 25 MB
+ * (25,000,000 bytes). Returns {bytes}. */
 char *whisk_preview(const WhiskJob *job, const char *remote, const char *directory,
                     const char *name, const char *version, uint64_t size,
                     uint8_t allow_large, const char *output);

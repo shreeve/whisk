@@ -84,7 +84,7 @@ struct WhiskReviewSheet: View {
     private var title: String {
         summary.skippedConflicts > 0 ? "Remaining changes" : "Sync preview"
     }
-    // Only the complete, unreduced plan can offer this combined confirmation.
+    // Every change is to dates or permissions, and nothing is skipped or in conflict.
     private var detailsOnly: Bool {
         summary.conflicts == 0 && summary.skippedConflicts == 0 && summary.deletions == 0 &&
             summary.changes > 0 && summary.counts["Metadata"] == summary.changes
@@ -113,11 +113,12 @@ struct WhiskReviewSheet: View {
                 "\(changes) do not go to the Trash."
         }
         if summary.skippedConflicts > 0 && summary.changes == 0 { return "No changes remain after skipping conflicts." }
+        let rest = summary.needsAttention ? " else" : ""
         if summary.changes == 0 && review.extras > 0 {
             let extras = review.extras == 1 ? "1 extra item is" : "\(review.extras.formatted()) extra items are"
-            return "Nothing to update. \(extras) only in \(plan.destination.folderName)."
+            return "Nothing\(rest) to update. \(extras) only in \(plan.destination.folderName)."
         }
-        if summary.changes == 0 { return "Everything matches." }
+        if summary.changes == 0 { return "Everything\(rest) matches." }
         return ""
     }
 
@@ -211,10 +212,16 @@ struct WhiskReviewSheet: View {
                     .accessibilityLabel("\(title) · \(plan.direction.label)")
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("review.title")
-                Text("\(summary.bytes.formattedFileSize)  ·  \(changeCount)\(summary.skipped > 0 ? "  ·  \(summary.skipped.formatted()) skipped" : "")\(same)")
-                    .font(.system(size: 13)).foregroundStyle(Ink.secondary)
-                    .help(summary.bytes.exactFileSize)
-                    .accessibilityIdentifier("review.size")
+                HStack(spacing: 0) {
+                    Text("\(summary.bytes.formattedFileSize)  ·  \(changeCount)\(same)")
+                        .help(summary.bytes.exactFileSize)
+                        .accessibilityIdentifier("review.size")
+                    if summary.skipped > 0 {
+                        Text("  ·  ").accessibilityHidden(true)
+                        SkippedItemsButton(paths: review.skipped, total: summary.skipped, job: review.job)
+                    }
+                }
+                .font(.system(size: 13)).foregroundStyle(Ink.secondary)
             }
             Spacer()
             Label(plan.scope.label, systemImage: plan.scope == .folder ? "folder" : "square.3.layers.3d")

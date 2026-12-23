@@ -1,6 +1,7 @@
-//! One metadata record on the existing ordered peer stream. All lengths are
-//! big endian. A bounded metadata block precedes the raw resource fork; the
-//! receiver never allocates a buffer proportional to the fork length.
+//! The details of one item as they travel between computers: flags, access
+//! rules, extended attributes, and the resource fork. All lengths are big
+//! endian. A size-limited block comes before the raw fork, so the receiver
+//! never holds a whole fork in memory.
 use crate::job::Cancellation;
 use crate::ssh::wire::read;
 use crate::sync::files::metadata;
@@ -15,6 +16,7 @@ use std::os::unix::fs::MetadataExt;
 
 const MAX_BLOCK: usize = 32 << 20;
 const MAX_ATTRS: usize = 4096;
+/// The largest list of access rules: a header and 128 entries.
 const MAX_ACL: usize = 44 + 128 * 24;
 const HEADER: usize = 24;
 
@@ -26,6 +28,7 @@ fn unsupported() -> io::Error {
     io::Error::new(io::ErrorKind::Unsupported, "unrepresentable peer metadata")
 }
 
+/// 1 for a file, 2 for a folder, 3 for a link. Nothing else can be sent.
 fn kind(stat: &Metadata, reviewed_links: Option<u64>) -> io::Result<u8> {
     if stat.nlink() == 0 || (stat.is_file() && reviewed_links.is_some_and(|n| stat.nlink() != n)) {
         return Err(unsupported());
@@ -95,7 +98,7 @@ impl Record {
         let mut header = [0; HEADER];
         header[..4].copy_from_slice(b"MTA1");
         header[4] = kind;
-        // Byte 5 is reserved and must remain zero. Provenance is host-local.
+        // Byte 5 is reserved and is zero.
         header[6..8].copy_from_slice(&(self.acl.len() as u16).to_be_bytes());
         header[8..12].copy_from_slice(&self.flags.to_be_bytes());
         header[12..16].copy_from_slice(&self.fork.to_be_bytes());
@@ -219,7 +222,8 @@ impl<'a> Outgoing<'a> {
     }
 }
 
-// Pin the descriptor version before the first blocking request or reply.
+/// An open item that is about to receive details, as it was when noted.
+/// `check` catches a change by someone else.
 pub(super) struct Destination<'a> {
     file: &'a File,
     before: Metadata,
@@ -231,6 +235,7 @@ impl<'a> Destination<'a> {
         Self::reviewed(file, 1)
     }
 
+    /// `links` is the number of names that the review saw for a file.
     pub(super) fn reviewed(file: &'a File, links: u64) -> io::Result<Self> {
         let before = file.metadata()?;
         let kind = kind(&before, Some(links))?;
@@ -260,8 +265,8 @@ impl<'a> Destination<'a> {
     }
 }
 
-// Only complete records may leave the ordered reader. A resource fork
-// remains spooled, independent of the regular file's payload size.
+/// Details that have arrived whole. A large resource fork waits in a
+/// temporary file.
 pub(super) struct Incoming {
     wanted: Record,
     kind: u8,
@@ -337,8 +342,8 @@ impl Incoming {
         let current = Record::capture(file, &destination.before)?;
         destination.check()?;
         cancel.check()?;
-        // Fork records carry only a length. With no fork, equality covers all
-        // portable values and there is no write to check a second time.
+        // A record holds only the length of a fork. Without one, equal records
+        // mean equal details, and there is nothing to write.
         if wanted.fork == 0 && current == wanted {
             return Ok(());
         }
@@ -608,7 +613,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn malformed_acl_and_embedded_provenance_are_rejected_before_writes() -> io::Result<()> {
+    fn a_set_reserved_byte_or_malformed_acl_is_rejected_before_writes() -> io::Result<()> {
         let dest = NamedTempFile::new()?;
         fs::fsetxattr(&dest, "user.keep", b"original", fs::XattrFlags::empty())?;
         let before = encoded(dest.as_file())?;

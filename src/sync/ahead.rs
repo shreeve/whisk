@@ -1,7 +1,7 @@
 //! Read many folder pairs at once, while the planner joins them in order.
 //!
 //! The planner asks for the folders it will reach next. Workers list both
-//! sides and settle whatever needs an open file, so the join needs no I/O.
+//! sides and settle whatever needs an open file, so the join rarely needs I/O.
 //! Anything that changes meanwhile is taken as it was found.
 use super::compare::{Comparator, Comparison};
 use super::plan::{compare_pair, details_differ, Rules};
@@ -16,12 +16,16 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{Scope, ScopedJoinHandle};
 
-/// Folders requested beyond the current one, and entries held for the join.
+/// Folders requested beyond the current one.
 pub(super) const WINDOW: usize = 64;
+/// Above this many entries waiting for the join, request one folder at a time.
 const HELD: usize = 256 * 1024;
-/// Leave a wider folder's file reads to the planner, which shares them out.
+/// With more files to open than this, leave a folder's reads to the planner,
+/// which shares them out.
 const WIDE: usize = 256;
 
+/// One folder's listings at the source (left) and destination (right), with
+/// the comparisons already made.
 #[derive(Default)]
 pub(super) struct Pair {
     pub(super) left: Siblings,
@@ -38,6 +42,7 @@ enum State {
     Taken,
 }
 
+/// A folder to read, and then the result.
 pub(super) struct Slot {
     path: PathBuf,
     source: Option<Stamp>,
@@ -234,7 +239,8 @@ impl<'a> Ahead<'a> {
             _ => (Some(left()?), Some(right()?)),
         };
         let mut pair = Pair::default();
-        // A folder at the destination alone has nothing to pair with yet.
+        // Without a destination listing, this still finds source names that
+        // would clash on the destination disk.
         if let Some(a) = &left {
             let other = right.as_mut().map_or(&mut pair.right, |r| &mut r.entries);
             a.entries.pair_names(other, self.rules.names, self.cancel)?;

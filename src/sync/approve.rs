@@ -4,8 +4,8 @@ use super::{records, store::Store, Action, Mode, Record, Request, Review};
 use std::collections::HashMap;
 use std::io;
 
-/// Agreement to one exact review. Extras are removed only when the number of
-/// deletions matches it.
+/// Agreement to one exact review. Extras are deleted only if `deletions`
+/// equals the review's number of them.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Consent {
     pub deletions: usize,
@@ -56,11 +56,7 @@ pub(super) fn reverse(store: &Store) -> impl Iterator<Item = io::Result<Record>>
 
 impl Review {
     pub(super) fn current(&self, current: &Request) -> io::Result<()> {
-        self.cancel.check()?;
-        require(
-            self.request.same(current),
-            "request changed after comparison",
-        )
+        self.request.confirm(current, &self.cancel)
     }
 
     pub(super) fn approve(self, current: &Request, approval: Approval) -> io::Result<Approved> {
@@ -86,6 +82,7 @@ impl Review {
             }
         };
         let mut count = 0;
+        // Details change in place only if every name of a shared file is here.
         let mut aliases = HashMap::new();
         for record in records(&self.records) {
             self.cancel.check()?;

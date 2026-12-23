@@ -30,7 +30,7 @@ Sync options
 
 Options
       --exclude NAME     Leave out this name at every level (repeatable)
-      --verify           Read every new file back and compare it
+      --verify           Read back every file that Whisk writes
       --ssh              Use SSH, even if there is a Thunderbolt cable
   -q, --quiet            Show only problems
   -v, --verbose          List everything that was left out
@@ -38,8 +38,8 @@ Options
   -h, --help             Show this help
   -V, --version          Show the version
 
-Whisk exits with 0 if all went well, 1 if it failed, and 2 if it finished but
-had to leave something out.";
+Whisk exits with 0 if all went well, 1 if it failed, 2 if it finished but had to
+leave something out, and 130 if you stopped it.";
 
 /// A path on this computer, or on another one.
 #[derive(Clone, Debug, Eq, PartialEq)]

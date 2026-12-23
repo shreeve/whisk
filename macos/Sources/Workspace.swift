@@ -15,6 +15,7 @@ enum Activity: String {
     var canCancel: Bool { isPreparing || self == .transferring }
 }
 
+/// What the center button or a shortcut asks for.
 enum SyncIntent {
     case preview, copy, syncNow
 
@@ -29,6 +30,7 @@ enum SyncIntent {
     }
 }
 
+/// A question to answer before a comparison or a copy starts.
 struct SyncPrompt: Identifiable {
     let id = UUID()
     let plan: SyncPlan
@@ -37,7 +39,8 @@ struct SyncPrompt: Identifiable {
     let leftRevision: UUID
     let rightRevision: UUID
     let preparationTime: Duration
-    /// Items checked only in the receiving folder, by the names also in the source.
+    /// Set if items are checked only in the receiving folder: how many, and which
+    /// of their names the source also has.
     var misplaced: Misplaced? = nil
 
     struct Misplaced { let checked: Int; let names: [String] }
@@ -59,7 +62,7 @@ enum WorkspaceSheet: Identifiable {
 
 enum Side: String { case left = "Left", right = "Right" }
 
-/// Buttons and keyboard shortcuts share one workspace until Whisk returns an outcome.
+/// The state of the window: two panes, the open sheet, and the one task that can run.
 @MainActor @Observable
 final class Workspace {
     let left: FileBrowserViewModel
@@ -184,7 +187,6 @@ final class Workspace {
         return result
     }
 
-    func dismissTransferResult() { result = nil }
 
     func browser(_ side: Side) -> FileBrowserViewModel { side == .left ? left : right }
 
@@ -228,8 +230,6 @@ final class Workspace {
         start(direction: requested, intent: .preview)
     }
 
-    // The label and Copy confirmation use only the listings already on screen.
-    // The transfer still checks the actual destination before writing anything.
     var sourceSummary: String {
         let selection = source.displayedSelection
         guard !selection.isEmpty else { return "all of \(source.displayedEndpoint.folderName)" }
@@ -237,6 +237,8 @@ final class Workspace {
         return source.visibleItems.first { selection.contains($0.id) }?.name.displayPath ?? "1 item"
     }
 
+    // The button label and the Copy confirmation use only the listings on screen.
+    // The transfer checks the actual destination before writing anything.
     var selectionSummary: (intent: SyncIntent, count: Int, existing: Int) {
         let selection = source.displayedSelection
         guard !selection.isEmpty else { return (.preview, 0, 0) }
@@ -294,7 +296,7 @@ final class Workspace {
         intent != .copy && deleteExtras ? .mirror : .update
     }
 
-    // Validate against the captured plan without rebuilding its selection index.
+    // Whether the window still shows what this plan was made from.
     private func matches(_ plan: SyncPlan, intent: SyncIntent, setting: SyncMode? = nil, leftID: UUID, rightID: UUID) -> Bool {
         guard left.isReady, right.isReady, left.revision == leftID, right.revision == rightID,
               source.endpoint == plan.source, destination.endpoint == plan.destination,
@@ -388,6 +390,7 @@ final class Workspace {
                                  leftRevision: leftID, rightRevision: rightID, summary: summary, firstPage: rows)
         review.setting = previous?.setting ?? plan.mode
         review.requestedDeletions = requestedDeletions
+        review.skipped = try await engine.lastSkipped(of: summary)
         if let previous { review.presentation = previous.presentation }
         let conflicts = summary.conflicts == 0 ? "" : " • \(summary.conflicts.formatted()) in conflict"
         if summary.changes > 0 || summary.conflicts > 0 {
@@ -435,6 +438,7 @@ final class Workspace {
                                       summary: summary, firstPage: rows,
                                       comparisonTime: .now - self.operationStart)
             reduced.setting = current.setting
+            reduced.skipped = try await current.job.lastSkipped(of: summary)
             self.sheet = .review(reduced)
             self.status = "Review remaining changes • No changes made"
             self.log.append("Whisk • Remaining changes: \(summary.changes.formatted()) • Skipped because of conflicts: \(summary.skippedConflicts.formatted())")
@@ -475,15 +479,20 @@ final class Workspace {
     }
 
     private func reportMatch(_ review: WhiskReview) {
-        clearSelection(after: review)
-        let outcome = WhiskOutcome(items: 0, bytes: 0, skippedCount: 0, skippedConflicts: 0, needsAttention: false,
-                                   ssh: false, skipped: [])
+        let summary = review.summary, attention = summary.needsAttention
+        if !attention { clearSelection(after: review) }
+        let outcome = WhiskOutcome(items: 0, bytes: 0, skippedCount: summary.skipped,
+                                   skippedConflicts: summary.skippedConflicts, needsAttention: attention,
+                                   ssh: summary.ssh, skipped: review.skipped)
         let done = TransferResult(intent: review.intent, destination: review.plan.destination, outcome: outcome,
-                                  elapsed: (ContinuousClock.now - operationStart) / .seconds(1), skippedJob: nil,
+                                  elapsed: (ContinuousClock.now - operationStart) / .seconds(1),
+                                  skippedJob: summary.skipped > review.skipped.count ? review.job : nil,
                                   leftRevision: left.revision, rightRevision: right.revision, reviewed: review.summary)
         result = done
+        log.reportSkippedItems(outcome, job: review.job)
         status = done.title
-        log.append("✓ \(status) • \(done.detail)")
+        statusNeedsAttention = attention
+        log.append((attention ? "⚠ " : "✓ ") + "\(status) • \(done.detail)", isError: attention)
     }
 
     /// Copy new items at once. The engine leaves any name that already exists alone.
@@ -630,8 +639,8 @@ final class Workspace {
         self.activity = activity
         result = nil
         statusNeedsAttention = false
-        // Resume from elapsed machine time across prompts and reviews.
-        // Only the native status timer needs a wall-clock date.
+        // After a prompt or a review, `start` is set back by the time already spent,
+        // so the wait is left out. Only the timer on screen needs a wall-clock date.
         operationStart = start
         started = Date().addingTimeInterval((start - .now) / .seconds(1))
         // An idle Mac would otherwise sleep and drop the connection.

@@ -4,8 +4,21 @@ Dates use Mountain Time.
 
 ## 0.4.1 · Unreleased
 
+### Fixed
+
+- **A folder that Whisk cannot read is always named.** If nothing else was different, 0.4.0 left it out of the list, said that everything was up to date, and exited with 0. The command now lists it and exits with 2, and the app shows a warning.
+- The computer with the source refuses questions about items that the job leaves out. Before, it could answer with a checksum.
+
+### Changed
+
+- The preview lists what it leaves out. Click the number of skipped items at the top to see names and reasons.
+- **Use Thunderbolt when available** in Settings is the only Thunderbolt setting. It covers the login and the files. The separate checkbox in the SSH window is gone.
 - Whisk treats every hidden folder like any other. Only the names that you exclude are left out.
-- The unused shortcuts ⇧⌘F and ⌥⌘F are gone. ⇧⌘S and ⌥⌘S preview a sync.
+
+### Removed
+
+- The import of settings from older apps, and the list of unfinished jobs from before 0.4.
+- The unused shortcuts ⇧⌘F and ⌥⌘F. ⇧⌘S and ⌥⌘S preview a sync.
 
 ## 0.4.0 · December 22, 2026
 

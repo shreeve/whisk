@@ -6,6 +6,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+/// A folder to work in, and a home folder that stands for the other computer's.
 struct Desk {
     _temp: tempfile::TempDir,
     here: PathBuf,
@@ -209,6 +210,22 @@ fn a_sync_adds_and_replaces_and_deletes_only_when_told() -> io::Result<()> {
         fs::create_dir(src.join("empty"))?;
         run("sync --delete --yes <empty >copy", 1)?;
         assert!(dst.join("copy/a").exists());
+        // A folder that cannot be read is named, and is not a success.
+        if from != to {
+            continue;
+        }
+        let locked = |mode| {
+            [src.join("work/sub"), dst.join("copy/sub")]
+                .iter()
+                .try_for_each(|path| fs::set_permissions(path, fs::Permissions::from_mode(mode)))
+        };
+        locked(0o000)?;
+        for line in ["sync <work >copy", "sync -n <work >copy"] {
+            let (_, err) = run(line, 2)?;
+            assert!(err.contains("left out sub: permission denied"), "{err}");
+            assert!(err.contains("Everything else is up to date"), "{err}");
+        }
+        locked(0o755)?;
     }
     Ok(())
 }

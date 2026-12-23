@@ -61,7 +61,7 @@ final class FileBrowserViewModel {
     private var loadingFrom: UUID?
     private var showHidden: Bool
     private var remoteHome = "/"
-    @ObservationIgnored private var preferThunderbolt = true
+    @ObservationIgnored private var thunderbolt = true
     private var localPath: String
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var indicatorTask: Task<Void, Never>?
@@ -88,8 +88,8 @@ final class FileBrowserViewModel {
     var hasPreviousListing: Bool { previous != nil }
     var folderName: String { displayedEndpoint.folderName }
 
-    /// Build this once per destination listing, including hidden entries.
-    /// Only the selected source names need folding when checks change.
+    /// How many of these paths have a name that this listing also has, ignoring case,
+    /// hidden items included. The listing's names are indexed once.
     func existingCount(for selectedPaths: Set<String>) -> Int {
         let listing = displayedItems
         let locale = Locale(identifier: "en_US_POSIX")
@@ -167,7 +167,7 @@ final class FileBrowserViewModel {
         if recheckSelection, !selection.isEmpty {
             selection.formIntersection(rows.lazy.map(\.id))
             // Losing the last selection on refresh or hiding dotfiles must not
-            // silently turn a targeted transfer into a whole-folder mirror.
+            // silently turn a transfer of checked items into one of the whole folder.
             selectionNeedsReview = selection.isEmpty
         }
     }
@@ -378,7 +378,7 @@ final class FileBrowserViewModel {
             }
         }
         var fresh = host
-        let home = try await fresh.connect(preferThunderbolt: preferThunderbolt)
+        let home = try await fresh.connect(thunderbolt: thunderbolt)
         try Task.checkCancellation()
         remoteHome = home
         endpoint = SyncEndpoint(host: fresh, dir: next.dir)
@@ -392,7 +392,7 @@ final class FileBrowserViewModel {
         revision = UUID()
     }
 
-    func connect(ssh: SSH = SSH(), preferThunderbolt: Bool = true) {
+    func connect(ssh: SSH = SSH(), thunderbolt: Bool = true) {
         guard remote == nil, !isConnecting else { return }
         beginConnection()
         guard var host = RemoteHost(hostInput.trimmingCharacters(in: .whitespaces), ssh: ssh) else {
@@ -400,11 +400,11 @@ final class FileBrowserViewModel {
             return
         }
         isConnecting = true
-        self.preferThunderbolt = preferThunderbolt
+        self.thunderbolt = thunderbolt
         connectError = nil
         connectTask = Task { [weak self] in
             do {
-                let home = try await host.connect(preferThunderbolt: preferThunderbolt)
+                let home = try await host.connect(thunderbolt: thunderbolt)
                 try Task.checkCancellation()
                 guard let self else { return }
                 isConnecting = false

@@ -289,7 +289,7 @@ struct FileBrowserPane: View {
         }
         .font(.system(size: size.points(12, 12, 13)))
         .foregroundStyle(Ink.secondary)
-        .buttonStyle(TotalStyle())
+        .buttonStyle(FooterStyle())
         .lineLimit(1)
         .padding(.horizontal, 25)
         .frame(height: size.statusHeight)
@@ -297,9 +297,9 @@ struct FileBrowserPane: View {
     }
 }
 
-/// During a short load the old footer should remain pixel-identical even
-/// though its buttons are already inactive for mouse, keyboard and VoiceOver.
-private struct TotalStyle: ButtonStyle {
+/// Disabled buttons are not dimmed, so the footer looks the same during a short
+/// load, while the buttons are already off for mouse, keyboard, and VoiceOver.
+private struct FooterStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .fontWeight(.semibold)
@@ -324,7 +324,6 @@ struct ConnectionEditor: View {
     @Environment(Workspace.self) private var workspace
     let side: Side
     let focus: WorkspaceFocusBinding
-    @AppStorage("preferThunderbolt") private var preferThunderbolt = true
     @State private var showDetails = false
 
     private var pane: FileBrowserViewModel { workspace.browser(side) }
@@ -351,12 +350,6 @@ struct ConnectionEditor: View {
                     }
                 }
                 address
-                Toggle("Prefer Thunderbolt when available", isOn: $preferThunderbolt)
-                    .toggleStyle(.checkbox)
-                    .controlFocus()
-                    .accessibilityIdentifier(side.identifier("preferThunderbolt"))
-                    .disabled(pane.isConnecting)
-                    .help("Check for a direct Thunderbolt link when connecting by name. Enter an IP address to keep that route.")
                 if let issue {
                     Text(issue.guidance)
                         .fixedSize(horizontal: false, vertical: true)
@@ -389,7 +382,7 @@ struct ConnectionEditor: View {
                     .buttonStyle(ActionStyle(.secondary))
                     .keyboardShortcut(.cancelAction)
                     .accessibilityIdentifier(side.identifier("cancel"))
-                Button(issue == nil ? "Connect" : "Try Again") { pane.connect(preferThunderbolt: preferThunderbolt) }
+                Button(issue == nil ? "Connect" : "Try Again") { pane.connect(thunderbolt: workspace.useThunderbolt) }
                     .keyboardShortcut(.defaultAction)
                     .accessibilityIdentifier(side.identifier("connect"))
                     .buttonStyle(ActionStyle())
@@ -433,7 +426,7 @@ struct ConnectionEditor: View {
                         await Task.yield()
                         if !Task.isCancelled { focus.wrappedValue = .address(side) }
                     }
-                    .onSubmit { if !pane.hostInput.isEmpty { pane.connect(preferThunderbolt: preferThunderbolt) } }
+                    .onSubmit { if !pane.hostInput.isEmpty { pane.connect(thunderbolt: workspace.useThunderbolt) } }
                     .disabled(pane.isConnecting)
             }
             .padding(.horizontal, 14)

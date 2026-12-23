@@ -246,7 +246,7 @@ private enum ItemIdentity: Equatable {
     }
 }
 
-/// Confirmation is bound to the original host, directory and file identity.
+/// Confirmation is bound to the original host, directory, and file identity.
 struct Deletion: Identifiable, Sendable {
     let id = UUID()
     let item: FileItem
@@ -327,7 +327,7 @@ private final class DeleteGuard {
         close(file)
     }
 
-    /// Put the rule back if the operation fails.
+    /// Run the operation without the rule, and put the rule back if it fails.
     func lifted<T>(_ operation: () throws -> T) throws -> T {
         guard let empty = acl_init(0) else { throw UserError("Not enough memory.") }
         defer { acl_free(UnsafeMutableRawPointer(empty)) }

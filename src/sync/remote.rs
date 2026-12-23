@@ -23,7 +23,7 @@ use super::scan::{Keeps, Kind, Root, Stamp};
 use super::*;
 use crate::job::Progress;
 use crate::ssh::{wire, Connection};
-use crate::Transport;
+use crate::{Skipped, Transport};
 use codec::*;
 use std::ffi::OsStr;
 use std::fs::File;
@@ -38,6 +38,7 @@ pub enum Direction {
     Pull,
 }
 
+/// Another computer, and how to reach it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Endpoint {
     pub host: String,
@@ -84,7 +85,14 @@ enum Plan {
     /// This computer has the destination, and the review.
     Pull(Box<Review>),
     /// The other computer does, and sent a copy of its review.
-    Push(Box<Root>, store::Store, Summary),
+    Push(Box<Root>, Received),
+}
+
+/// A review made on the other computer.
+struct Received {
+    records: store::Store,
+    summary: Summary,
+    unread: Vec<Skipped>,
 }
 
 /// A connection that can answer questions about paths and run several jobs.
@@ -163,8 +171,7 @@ impl Session {
                     put_request(io, self.direction, request)?;
                     source::offer(io, &root, request)?;
                     let command = answer(io, &root, request, cancel)?;
-                    let (store, summary) = receive_plan(io, command, cancel)?;
-                    Ok(Plan::Push(root, store, summary))
+                    Ok(Plan::Push(root, receive_plan(io, command, cancel)?))
                 })
             }
         };
@@ -202,14 +209,14 @@ impl RemoteReview {
     fn store(&self) -> &store::Store {
         match &self.plan {
             Plan::Pull(review) => &review.records,
-            Plan::Push(_, store, _) => store,
+            Plan::Push(_, received) => &received.records,
         }
     }
 
     pub fn summary(&self) -> &Summary {
         match &self.plan {
             Plan::Pull(review) => review.summary(),
-            Plan::Push(_, _, summary) => summary,
+            Plan::Push(_, received) => &received.summary,
         }
     }
 
@@ -234,20 +241,23 @@ impl RemoteReview {
     }
 
     pub fn skipped(&self) -> impl Iterator<Item = io::Result<crate::Skipped>> + '_ {
-        super::skipped(self.store())
+        super::skipped(self.store(), self.unread())
     }
 
-    fn current(&self, current: &Request) -> io::Result<()> {
-        self.cancel.check()?;
-        if !self.request.same(current) {
-            return Err(io::Error::other("request changed after comparison"));
+    pub fn needs_attention(&self) -> bool {
+        super::needs_attention(self.summary(), self.unread())
+    }
+
+    fn unread(&self) -> &[Skipped] {
+        match &self.plan {
+            Plan::Pull(review) => &review.unread,
+            Plan::Push(_, received) => &received.unread,
         }
-        Ok(())
     }
 
     /// The same review without its conflicts. Those items stay as they are.
     pub fn skip_conflicts(mut self, current: &Request, conflicts: usize) -> io::Result<Self> {
-        self.current(current)?;
+        self.request.confirm(current, &self.cancel)?;
         if conflicts == 0 || conflicts != self.summary().conflicts {
             return Err(io::Error::other("conflict count does not match the review"));
         }
@@ -256,8 +266,7 @@ impl RemoteReview {
             Plan::Push(root, ..) => self.channel.with(|io| {
                 send(io, b"SKIP", &(conflicts as u64).to_be_bytes())?;
                 let command = Some(tag(io)?);
-                let (store, summary) = receive_plan(io, command, &self.cancel)?;
-                Ok(Plan::Push(root, store, summary))
+                Ok(Plan::Push(root, receive_plan(io, command, &self.cancel)?))
             })?,
         };
         Ok(self)
@@ -270,7 +279,7 @@ impl RemoteReview {
     }
 
     fn run(self, current: &Request, approval: Approval) -> io::Result<Outcome> {
-        self.current(current)?;
+        self.request.confirm(current, &self.cancel)?;
         #[cfg(target_os = "macos")]
         let _policy = scan::inhibit_hydration()?;
         let cancel = &self.cancel;
@@ -281,7 +290,14 @@ impl RemoteReview {
                 send(io, b"PASS", &[])?;
                 pass::receive(&approved, io)
             }
-            Plan::Push(root, store, summary) => {
+            Plan::Push(
+                root,
+                Received {
+                    records: store,
+                    summary,
+                    ..
+                },
+            ) => {
                 let mut count = 0;
                 for item in records(&store) {
                     let action = item?.row.action;
@@ -347,6 +363,7 @@ fn send_plan(io: &mut Connection, review: &Review) -> io::Result<()> {
             data.clear();
         }
     }
+    put_skipped(&mut data, &review.unread)?;
     io.write_all(&data)?;
     send(io, b"SEAL", &[])
 }
@@ -355,21 +372,26 @@ fn receive_plan(
     io: &mut Connection,
     command: Option<[u8; 4]>,
     cancel: &Cancellation,
-) -> io::Result<(store::Store, Summary)> {
+) -> io::Result<Received> {
     if command != Some(*b"PLAN") {
         return Err(invalid());
     }
     let summary = summary(io)?;
-    let mut store = store::Store::new();
+    let mut records = store::Store::new();
     for _ in 0..number(io)? {
         cancel.check()?;
         let item = get_record(io)?;
         scan::check_path(&item.row.path)?;
-        store.push(item, tempfile::tempfile)?;
+        records.push(item, tempfile::tempfile)?;
     }
+    let unread = codec::skipped(io)?;
     expect(io, b"SEAL")?;
-    store.finish()?;
-    Ok((store, summary))
+    records.finish()?;
+    Ok(Received {
+        records,
+        summary,
+        unread,
+    })
 }
 
 /// The other end of a push. Compare, show the review, and apply it if asked.

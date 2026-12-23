@@ -81,7 +81,7 @@ fn session(job: &Job, cancel: &Cancellation) -> io::Result<Session> {
     let endpoint = Endpoint {
         host: host.clone(),
         control: None,
-        // The other computer runs a copy of this very program.
+        // Sent to the other computer if it has no matching Whisk.
         helper: std::env::current_exe()?.canonicalize()?,
         route: if job.options.ssh {
             Route::Ssh
@@ -204,7 +204,12 @@ impl Changes {
             .map(|(count, what)| format!("{} {what}", items(*count)))
             .collect();
         if parts.is_empty() {
-            return "Everything is up to date.".into();
+            let rest = if review.needs_attention() {
+                " else"
+            } else {
+                ""
+            };
+            return format!("Everything{rest} is up to date.");
         }
         let size = match s.bytes_to_copy {
             0 => String::new(),

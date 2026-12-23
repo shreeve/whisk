@@ -22,6 +22,7 @@ const ENTRIES: usize = 16 * 1024;
 const FOLDERS: usize = 2048;
 /// Clocks further apart than this do not order events between computers.
 const SKEW: i64 = 5_000_000_000;
+/// In `Question::rounds`: a digest of the details too.
 const DETAILS: u8 = 1 << 3;
 
 const LISTED: u8 = 1;
@@ -82,6 +83,7 @@ pub(super) fn serve(
                     let asked = (0..count(io)?)
                         .map(|_| Question::read(io))
                         .collect::<io::Result<Vec<_>>>()?;
+                    asked.iter().try_for_each(|ask| names.check(&ask.path))?;
                     let mut data = Vec::new();
                     for answer in digests(&root.fd, &asked, cancel)? {
                         data.push(answer.is_some().into());
@@ -291,6 +293,7 @@ struct Open {
     read: u64,
 }
 
+/// The receiver's side: a source on another computer, read folder by folder.
 pub(in crate::sync) struct Far<'a> {
     source: &'a Source,
     names: Included<'a>,
@@ -303,7 +306,8 @@ pub(in crate::sync) struct Far<'a> {
 }
 
 impl<'a> Far<'a> {
-    pub(in crate::sync) fn open(source: &'a Source) -> io::Result<Clock> {
+    /// Ask for the source's clock, and say how it relates to this one.
+    pub(in crate::sync) fn clock(source: &'a Source) -> io::Result<Clock> {
         source.channel()?.with(|io| {
             let before = now();
             send(io, b"TREE", &[])?;
@@ -393,8 +397,8 @@ impl<'a> Far<'a> {
             cancel.check()?;
             let status = match wire::read::<1>(io)?[0] {
                 0 => return flag(io),
-                b'F' if &wire::read::<3>(io)? == b"AIL" => return Err(wire::failure(io)?),
-                status => status,
+                status @ LISTED..=EVICTED => status,
+                other => return Err(unexpected(other, io)),
             };
             let path = path(io)?;
             let mut pair = Pair::default();
@@ -569,8 +573,7 @@ impl<'a> Far<'a> {
                             .map(|_| Ok(u128::from_be_bytes(wire::read(io)?)))
                             .collect::<io::Result<Vec<_>>>()?,
                     ),
-                    b'F' if &wire::read::<3>(io)? == b"AIL" => return Err(wire::failure(io)?),
-                    _ => return Err(invalid()),
+                    other => return Err(unexpected(other, io)),
                 });
             }
             Ok((own, theirs))

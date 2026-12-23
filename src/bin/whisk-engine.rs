@@ -1,4 +1,4 @@
-//! The program that SSH starts on the other computer.
+//! The helper that the Mac app sends to another computer, where SSH starts it.
 use std::process::ExitCode;
 
 fn main() -> ExitCode {

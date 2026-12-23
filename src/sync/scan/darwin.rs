@@ -82,6 +82,7 @@ fn word(row: &[u8], at: usize) -> io::Result<u32> {
     ))
 }
 
+/// One record: its name, and its stamp unless that takes a separate lookup.
 fn parse(row: &[u8], acls: bool) -> io::Result<(&OsStr, Option<Stamp>)> {
     // Length, five returned masks, optional error, then attrreference_t.
     let common = word(row, 4)?;
@@ -195,6 +196,7 @@ fn parse(row: &[u8], acls: bool) -> io::Result<(&OsStr, Option<Stamp>)> {
     Ok((name, Some(item)))
 }
 
+/// Visit a folder's entries in bulk. False if the volume cannot list this way.
 pub(super) fn list(
     dir: &File,
     cancel: &Cancellation,
@@ -368,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn measure_packed_regular_files() -> io::Result<()> {
+    fn packed_files_match_single_lookups() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         for i in 0..1024 {
             std::fs::write(temp.path().join(format!("item-{i}")), b"data")?;

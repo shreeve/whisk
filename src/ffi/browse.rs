@@ -1,3 +1,4 @@
+//! The app's folder listings and previews on another computer.
 use super::*;
 use crate::sync::remote::PreviewRequest;
 

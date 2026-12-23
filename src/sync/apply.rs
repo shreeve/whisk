@@ -1,4 +1,5 @@
-//! One pass over an approved review, between two local folders.
+//! One pass over an approved review between two local folders. The pass with
+//! a source on another computer shares these pieces.
 //!
 //! Files may change while this runs. Copy each one as it is now, move past
 //! anything that vanished or cannot be read, and report it at the end. Three
@@ -93,7 +94,7 @@ pub(super) fn parent(path: &Path) -> &Path {
     path.parent().unwrap_or(Path::new(""))
 }
 
-/// The volume cannot clone at all, so stop asking.
+/// Whether the volume cannot clone at all, so there is no use asking again.
 pub(super) fn retry_unfit(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
@@ -116,7 +117,7 @@ fn unchanged(live: &Stamp, reviewed: &Stamp) -> bool {
 }
 
 /// Only plain files have contents to copy.
-pub(super) fn check_regular(stamp: &Stamp) -> io::Result<()> {
+pub(super) fn check_copyable(stamp: &Stamp) -> io::Result<()> {
     match stamp.kind {
         _ if stamp.links == 0 => Err(io::ErrorKind::NotFound.into()),
         Kind::File if !stamp.privileged_mode() => Ok(()),
@@ -135,7 +136,7 @@ fn file_name(path: &Path) -> io::Result<&OsStr> {
         .ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
-/// Access rules, tags, and flags that only this Mac could give a clone.
+/// Whether an item's flags allow a clone. Other items are copied.
 #[cfg(target_os = "macos")]
 fn clones_exactly(stat: &fs::Stat) -> bool {
     let kept = libc::UF_NODUMP | libc::UF_HIDDEN | libc::UF_TRACKED | libc::UF_COMPRESSED;
@@ -264,8 +265,8 @@ impl<'a> Job<'a> {
                 if e.kind() != io::ErrorKind::PermissionDenied {
                     return Err(e);
                 }
-                // The new file's own rules, or the usual ones on the old file,
-                // can forbid the rename itself.
+                // The new file's access rules, or the standard rule against
+                // deleting the old file, can forbid the rename itself.
                 let own = files::Lifted::new(dir, temp, false);
                 let other = replace
                     .then(|| files::Lifted::new(dir, name, true))
@@ -326,7 +327,7 @@ impl<'a> Job<'a> {
         };
         let stat = fs::fstat(&input)?;
         let stamp = scan::metadata(stat)?;
-        check_regular(&stamp)?;
+        check_copyable(&stamp)?;
         #[cfg(target_os = "macos")]
         if stamp.dev == self.device && clones_exactly(&stat) {
             // A clone appears complete, so a new one can take its name at once.
@@ -637,7 +638,8 @@ impl Landed {
         }
     }
 
-    /// If every name of a file only needs new details, they change in place.
+    /// Whether `item` can become a link to this file. A file that was already
+    /// there is not linked over a shared one that only needs new details.
     pub(super) fn lends_to(&self, item: &Record) -> bool {
         let shared = item.destination.as_ref().is_some_and(|d| d.links > 1);
         self.new || item.row.action != Action::Metadata || !shared
@@ -671,7 +673,7 @@ pub(super) fn missing(found: io::Result<bool>) -> io::Result<bool> {
 /// Why the review itself leaves this item alone, if the outcome lists it.
 pub(super) fn left_out(item: &Record) -> Option<&'static str> {
     match item.row.reason {
-        // Only a new copy starts with conflicts, which are names in use.
+        // Only a new copy is approved with conflicts, such as a name in use.
         _ if item.row.action == Action::Conflict => Some(if item.destination.is_some() {
             Skipped::EXISTS
         } else {
@@ -683,6 +685,7 @@ pub(super) fn left_out(item: &Record) -> Option<&'static str> {
     }
 }
 
+/// Opens the folder around an item, and keeps the last one open.
 pub(super) struct Parents<'a> {
     root: &'a File,
     recent: Option<(PathBuf, File)>,

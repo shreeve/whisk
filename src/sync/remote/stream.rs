@@ -1,4 +1,5 @@
-//! Read one end of a long range while the other end is still being written.
+//! Move a range of a file in blocks. For a long range, a second thread reads
+//! ahead while this one writes.
 use super::*;
 use std::ops::Range;
 use std::sync::mpsc;
@@ -10,7 +11,7 @@ pub(super) const BLOCK: usize = 1024 * 1024;
 /// Shorter ranges are not worth a second thread.
 const LONG: u64 = 8 * BLOCK as u64;
 
-/// The source file ended early.
+/// The data of a range stopped before its end.
 #[derive(Debug)]
 pub(super) struct ShortSpan;
 

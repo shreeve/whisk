@@ -448,7 +448,6 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 name = "whisk"
 version = "0.4.1"
 dependencies = [
- "aws-lc-rs",
  "filetime",
  "libc",
  "rcgen",

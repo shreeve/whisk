@@ -1,10 +1,12 @@
-//! Read-only, single-directory operations on a pinned SSH master. A preview
-//! carries data extents only; no peer-controlled mode, ACL, or xattr is applied.
+//! List one folder on another computer, or fetch one of its files to preview,
+//! over a login that the caller already has. A preview carries only the data:
+//! the other computer chooses no permissions, access rules, or attributes.
 use super::*;
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use std::io::Read;
 use std::os::unix::fs::{FileExt, MetadataExt};
 
+/// A larger preview needs the person's agreement.
 const CONSENT: u64 = 25_000_000;
 const CHUNK: usize = 256 * 1024;
 const BATCH: usize = 128;
@@ -20,6 +22,7 @@ pub struct BrowseItem {
     pub version: Option<String>,
 }
 
+/// The file to preview, as it was listed.
 pub struct PreviewRequest<'a> {
     pub name: &'a OsStr,
     pub version: &'a str,
@@ -53,8 +56,9 @@ fn directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-// The folder identity survives unrelated sibling changes. Keep both
-// nanosecond timestamps, including ctime for edits that restore mtime.
+/// Names a file as it was listed. Only the folder's identity takes part, so a
+/// change to another file in it does not matter. The change time catches an
+/// edit that puts the old date back.
 fn version(root: &Stamp, s: &Stamp) -> String {
     format!(
         "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
@@ -190,7 +194,7 @@ fn save(
         if live.mode != 0o400 || live.links != 1 || live.size != req.size {
             return Err(invalid());
         }
-        scan::check_regular(&dst.fd, req.name, &file, &live)
+        scan::check_unchanged(&dst.fd, req.name, &file, &live)
     })();
     if result.is_err()
         && scan::lookup(&dst.fd, req.name).is_ok_and(|s| (s.dev, s.ino) == (id.dev(), id.ino()))
@@ -312,7 +316,7 @@ fn transmit(
             pos += n as u64;
         }
     }
-    scan::check_regular(&root.fd, req.name, &file, &stamp)?;
+    scan::check_unchanged(&root.fd, req.name, &file, &stamp)?;
     root.check_identity()?;
     cancel.check()?;
     send(io, b"OKAY", &[])

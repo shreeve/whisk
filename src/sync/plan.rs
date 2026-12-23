@@ -10,7 +10,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
@@ -55,16 +54,6 @@ struct LinkChanges {
     rows: Vec<(usize, u64, Option<usize>)>,
 }
 
-fn literal(name: &OsStr) -> io::Result<&OsStr> {
-    if name.as_bytes().contains(&0) || Path::new(name).file_name() != Some(name) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected one literal basename",
-        ));
-    }
-    Ok(name)
-}
-
 pub(super) fn build(request: &Request, cancel: &Cancellation) -> io::Result<Review> {
     cancel.check()?;
     #[cfg(target_os = "macos")]
@@ -95,7 +84,7 @@ pub(super) fn build_from(
         ahead.run(|| planner.walk(&ahead, None, &source))?;
     } else {
         planner.far = true;
-        planner.clock = Far::open(&source)?;
+        planner.clock = Far::clock(&source)?;
         let rules = planner.rules();
         let mut far = Far::start(&source, &destination, request, rules)?;
         let ahead = Ahead::new(&destination, &destination, cancel, rules);
@@ -248,6 +237,7 @@ impl Rules {
         self.quick && self.keeps.same_date(s, d)
     }
 
+    /// Whether the contents count as equal without being read.
     pub(super) fn data_match(self, s: &Stamp, d: &Stamp) -> bool {
         s.size == 0 || self.quick_match(s, d)
     }
@@ -258,6 +248,7 @@ impl Rules {
         s.plain && d.plain || (self.quick && self.clock.earlier(s.ctime, d.ctime))
     }
 
+    /// Whether judging this pair takes opening it.
     pub(super) fn needs_open(self, s: &Stamp, d: &Stamp) -> bool {
         if self.copy || s.kind != d.kind || s.kind.skipped().is_some() || s.target != d.target {
             return false;
@@ -382,10 +373,11 @@ impl<'a> Planner<'a> {
         source: &Source,
         destination: &Root,
     ) -> io::Result<Self> {
+        let checked = |name: &'a OsString| scan::check_name(name).map(|()| name.as_os_str());
         let excluded = request
             .excluded
             .iter()
-            .map(|n| literal(n))
+            .map(checked)
             .collect::<io::Result<HashSet<_>>>()?;
         let selected = match &request.scope {
             Scope::All => None,
@@ -393,7 +385,7 @@ impl<'a> Planner<'a> {
                 let mut set = BTreeSet::new();
                 for name in names {
                     cancel.check()?;
-                    let name = literal(name)?;
+                    let name = checked(name)?;
                     if excluded.contains(name) || !set.insert(name) {
                         return Err(io::Error::other("excluded or duplicate selection"));
                     }
@@ -549,8 +541,8 @@ impl<'a> Planner<'a> {
                 }
             };
             let path = parent.path.join(&name);
-            // A source spelling protected now or by a later reduction must
-            // never resolve to a different row proposed for Mirror deletion.
+            // A name that only the source has must not reach a destination
+            // item under another spelling, which a Mirror would delete.
             #[cfg(target_os = "linux")]
             if let Some(dir) = dst.filter(|_| self.request.mode == Mode::Mirror && d.is_none()) {
                 scan::check_unmatched_name(dir, &name)?;
@@ -640,8 +632,8 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
-    // Only dispatch candidates which require descriptor I/O. Each window
-    // shares one lock for large whole-file reads across all four workers.
+    // Compare in parallel the files in one window that must be opened. The
+    // four workers share one lock, so only one reads a large file at a time.
     fn local_window(
         &mut self,
         dirs: (&File, &File),
@@ -681,8 +673,8 @@ impl<'a> Planner<'a> {
                         let mut comparator = None;
                         for (name, s, d, data_match, result) in chunk {
                             cancel.check()?;
-                            // Leave unopened large pairs for the ordered join while a
-                            // survivor needs a full read. Never repeat a completed probe.
+                            // While another worker reads a large file, leave large
+                            // pairs that need reading to the ordered join.
                             if !*data_match && Comparator::defer(&serial, s.size)? {
                                 continue;
                             }
