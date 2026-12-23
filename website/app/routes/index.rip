@@ -51,40 +51,47 @@ Review = component
         if remove
           Shot name: 'delete-extras', description: 'Nine changes including two deletions in Artwork. A checkbox and the button both name the deletions by count.'
         else
-          Shot name: 'preview', description: 'Seven changes and two files marked Keep in the Sync preview.'
+          Shot name: 'preview', description: 'Seven changes and two files marked Extra in the Sync preview.'
+
+RACES =! [
+  { label: 'Send', whisk: '3.3 s', rsync: '13.6 s', share: 24.5 }
+  { label: 'Fetch', whisk: '2.6 s', rsync: '13.5 s', share: 19.4 }
+  { label: 'Same Mac', whisk: '0.8 s', rsync: '25.0 s', share: 3.2 }
+]
 
 Speed = component
-  pull := false
+  mode := 0
+  race ~= RACES[mode]
   render
     section class: 'speed', id: 'performance'
       div class: 'wrap split'
         div
-          p class: 'label', 'Thunderbolt'
-          h2 '20,000 files. Four seconds.'
-          p class: 'body', 'Connect two Macs with a cable and use the other Mac’s usual SSH name. Whisk finds the Thunderbolt route, checks that it leads to the same Mac and account, and sends your files over an encrypted connection.'
-          p class: 'body', 'Big files fly too. Four of them moved at 4.3 GB/s in each direction. Our fastest 400 GB folder took 91 seconds.'
-          a class: 'link', href: "#{GUIDE}#use-ssh"
+          p class: 'label', 'Speed'
+          h2 '60,000 files. Three seconds.'
+          p class: 'body', 'Connect two Macs with a Thunderbolt cable and use the other Mac’s usual name. Whisk finds the cable, checks that it leads to the same Mac, and sends your files over an encrypted connection. No setup.'
+          p class: 'body', 'Big files fly too: 4 GB arrived in 1.7 seconds. And when little has changed, syncing 60,000 files again takes less than half a second.'
+          a class: 'link', href: "#{GUIDE}#thunderbolt"
             'Connect two Macs'
             Icon name: 'arrow', class: 'size-4'
         div class: 'bench'
           div class: 'flex items-center justify-between gap-2 flex-wrap'
-            h3 '4 GB in 20,000 files'
-            div class: 'picker inline-flex', role: 'group', aria-label: 'Transfer direction'
-              button aria-pressed: (if pull then 'false' else 'true'), @click: (-> pull = false), 'Send'
-              button aria-pressed: (if pull then 'true' else 'false'), @click: (-> pull = true), 'Receive'
+            h3 '60,000 small files'
+            div class: 'picker inline-flex', role: 'group', aria-label: 'Where the files go'
+              for item, n in RACES
+                button aria-pressed: (if mode is n then 'true' else 'false'), @click: (-> mode = n), item.label
           div class: 'bars', aria-live: 'polite'
             div class: 'flex items-center justify-between'
-              span 'Copy everything'
-              strong '3.92 s'
+              span 'Whisk'
+              strong race.whisk
             div class: 'track'
-              div class: 'fill', style: 'width:100%'
+              div class: 'fill', style: "width:#{race.share}%"
             div class: 'flex items-center justify-between'
-              span 'Compare again, nothing changed'
-              strong (if pull then '0.89 s' else '1.06 s')
+              span 'rsync'
+              strong race.rsync
             div class: 'track'
-              div class: 'fill', style: (if pull then 'width:22.8%' else 'width:27%')
-          p class: 'small', 'Median of three transfers between two Apple silicon Macs with SSH already connected, December 2026. Separate checksums matched after every run. Results vary by workload.'
-          a class: 'link', href: "#{DOCS}/docs/pairsync-benchmarks.md"
+              div class: 'fill', style: 'width:100%;background:#8fa3c0'
+          p class: 'small', 'Median of three runs on two busy Apple silicon Macs, December 2026, both over the same cable. On one Mac, Whisk clones the files. Results vary.'
+          a class: 'link', href: "#{DOCS}/docs/benchmarks.md"
             'Read the benchmarks'
             Icon name: 'out', class: 'size-4'
 

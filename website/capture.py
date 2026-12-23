@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
-app = root / "dist/Whisk.app"
+app = Path(os.environ.get("WHISK_APP", root / "dist/Whisk.app"))
 output = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root / "docs/site"
 studio, archive = Path("/Users/Shared/Studio"), Path("/Users/Shared/Archive")
 

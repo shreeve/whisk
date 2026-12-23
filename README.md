@@ -100,7 +100,7 @@ With `--json`, each line has an `event`:
 
 ## What to expect
 
-- **Everything comes along:** contents, hidden files, empty folders, symbolic links as written, hard links, dates, permissions, and on a Mac also tags, access rules, and other extended attributes. A disk that cannot hold a detail, such as permissions on exFAT, does without it.
+- **Everything comes along:** contents, hidden files, empty folders, symbolic links as written, hard links, dates, permissions, and on a Mac also tags, access rules, and other extended attributes. A disk that cannot hold a detail, such as permissions on exFAT, does without it. A Finder lock is not copied.
 - **Files can change while Whisk runs.** It copies each one as it is at that moment, moves past anything that vanished, and lists what it could not copy. Sync again to pick up the rest.
 - **A name always holds a complete file,** old or new. After a stop, sync again. There is nothing to clean up or repair.
 - **Pipes, sockets, and devices** are never copied. Files whose contents are only in iCloud are listed, not downloaded.
