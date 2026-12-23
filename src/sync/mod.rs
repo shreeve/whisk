@@ -290,6 +290,11 @@ pub struct Summary {
     pub skipped: usize,
     /// The conflicts among them.
     pub skipped_conflicts: usize,
+    /// How many of them a person would expect in the copy.
+    pub attention: usize,
+    /// Extra items that stay, because something else cannot be copied. One of
+    /// them can be the only copy of an item that moved at the source.
+    pub kept: usize,
     /// Nothing at the top of the source would be copied, so a Mirror that
     /// deletes needs its own confirmation.
     pub empty_source: bool,
@@ -334,20 +339,11 @@ impl Review {
     pub fn skipped(&self) -> impl Iterator<Item = io::Result<crate::Skipped>> + '_ {
         skipped(&self.records, &self.unread)
     }
-
-    /// Whether something that a person would expect cannot be copied.
-    pub fn needs_attention(&self) -> bool {
-        needs_attention(&self.summary, &self.unread)
-    }
 }
 
 fn page(store: &store::Store, offset: usize, limit: usize) -> io::Result<Vec<Row>> {
     let page = store.page(offset, limit.min(1024))?;
     Ok(page.into_iter().map(|r| r.row).collect())
-}
-
-fn needs_attention(summary: &Summary, unread: &[crate::Skipped]) -> bool {
-    summary.skipped_conflicts > 0 || unread.iter().any(crate::Skipped::needs_attention)
 }
 
 fn skipped<'a>(

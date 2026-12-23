@@ -12,7 +12,7 @@ use crate::job::{Phase, Progress};
 use crate::ssh::{Input, Output};
 use crate::sync::apply::{self, folder, parent, Group, Landed, Linked, Parents, Rows};
 use crate::sync::approve::Approved;
-use crate::sync::files::{self, Check, Slot};
+use crate::sync::files::{self, Check, Shorter, Slot};
 use rustix::fs::{self, AtFlags};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Read};
@@ -86,21 +86,30 @@ fn join<T>(worker: std::thread::ScopedJoinHandle<'_, io::Result<T>>) -> io::Resu
 
 /// Why the source left an item out. Error numbers differ between systems.
 const LEAVE: [libc::c_int; 4] = [libc::ENOENT, libc::EACCES, libc::EEXIST, libc::EDEADLK];
+/// It became shorter. The numbers before this one are places in `LEAVE`.
+const SHORTER: u8 = LEAVE.len() as u8;
+const FAILED: u8 = SHORTER + 1;
 
-fn put_reason(out: &mut Vec<u8>, error: &io::Error) {
+fn reason(error: &io::Error) -> u8 {
+    if error.get_ref().is_some_and(|e| e.is::<Shorter>()) {
+        return SHORTER;
+    }
     let number = match error.kind() {
         io::ErrorKind::NotFound => libc::ENOENT,
         io::ErrorKind::PermissionDenied => libc::EACCES,
         _ => error.raw_os_error().unwrap_or(0),
     };
     let kind = LEAVE.iter().position(|&n| n == number);
-    out.extend_from_slice(&[LEFT, kind.unwrap_or(LEAVE.len()) as u8]);
+    kind.map_or(FAILED, |kind| kind as u8)
 }
 
 fn get_reason(r: &mut impl Read) -> io::Result<io::Error> {
-    Ok(match LEAVE.get(byte(r)? as usize) {
-        Some(&number) => io::Error::from_raw_os_error(number),
-        None => io::Error::other("could not read"),
+    Ok(match byte(r)? {
+        SHORTER => io::Error::other(Shorter),
+        kind => match LEAVE.get(kind as usize) {
+            Some(&number) => io::Error::from_raw_os_error(number),
+            None => io::Error::other("could not read"),
+        },
     })
 }
 
@@ -305,7 +314,7 @@ impl Sender<'_> {
                 }
                 part.data.truncate(start);
                 part.bytes = bytes;
-                put_reason(&mut part.data, &e);
+                part.data.extend_from_slice(&[LEFT, reason(&e)]);
             }
             part.items += 1;
             if part.file.is_some() {
@@ -374,13 +383,12 @@ impl Sender<'_> {
             let mut end = start;
             while end < out.len() {
                 match file.read_at(&mut out[end..], (end - start) as u64) {
-                    Ok(0) => break,
+                    Ok(0) => return Err(io::Error::other(Shorter)),
                     Ok(n) => end += n,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) => return Err(e),
                 }
             }
-            out.truncate(end);
             out[start - 4..start].copy_from_slice(&((end - start) as u32).to_be_bytes());
             let details = Outgoing::new(&file)?;
             if !details.large() {
@@ -435,7 +443,7 @@ impl Sender<'_> {
         pool: &mut Pool,
     ) -> io::Result<()> {
         let holes = files::sparse(file, size).unwrap_or(false);
-        let failed = AtomicBool::new(false);
+        let failed = Mutex::new(None);
         let mut at = 0;
         while at < size {
             let range = files::data_range(file, at, size, holes);
@@ -458,8 +466,10 @@ impl Sender<'_> {
                         return Err(io::Error::other(ShortSpan));
                     }
                     file.read_exact_at(data, pos).map_err(|e| {
-                        // A shorter file still has a complete beginning.
-                        failed.fetch_or(e.kind() != io::ErrorKind::UnexpectedEof, Relaxed);
+                        *failed.lock().unwrap() = Some(match e.kind() {
+                            io::ErrorKind::UnexpectedEof => io::Error::other(Shorter),
+                            _ => e,
+                        });
                         io::Error::other(ShortSpan)
                     })
                 },
@@ -482,14 +492,14 @@ impl Sender<'_> {
                 result => result?,
             }
         }
-        let details = Outgoing::new(file);
-        let (Ok(details), false) = (details, failed.into_inner()) else {
-            return out.write_all(&[BROKEN]);
+        // The end can go while an empty range is passed over.
+        let read = failed.into_inner().unwrap().map_or(Ok(()), Err);
+        let read = read.and_then(|()| files::still_as_long(file, size));
+        let details = match read.and_then(|()| Outgoing::new(file)) {
+            Ok(details) => details,
+            Err(e) => return out.write_all(&[BROKEN, reason(&e)]),
         };
-        let mut end = [DONE; 9];
-        end[1..].copy_from_slice(&at.to_be_bytes());
-        out.write_all(&end)?;
-        out.write_all(&[1])?;
+        out.write_all(&[DONE, 1])?;
         details.write(out)
     }
 }
@@ -817,7 +827,7 @@ impl Asker<'_, '_> {
         self.linked(rows.linked())?;
         // Deletions follow every copy, children before their folders. Require
         // the source to still be there, or a lost drive would look empty.
-        if review.summary.deletions > 0 {
+        if review.summary.deletions > 0 && !job.keeps_extras(review)? {
             self.roots(review)?;
             for item in apply::reverse(&review.records) {
                 let item = item?;
@@ -992,7 +1002,7 @@ impl Receiver<'_> {
                     NOTHING if !whole => None,
                     DATA if whole => {
                         let size = u32::from_be_bytes(wire::read(&mut input)?);
-                        if u64::from(size) > WHOLE.min(stamp.size) {
+                        if u64::from(size) > WHOLE || u64::from(size) != stamp.size {
                             return Err(invalid());
                         }
                         let mut data = vec![0; size as usize];
@@ -1065,11 +1075,11 @@ impl Receiver<'_> {
             .ok()
             .map(|slot| Check::new(self.job.verify, &slot.file));
         let mut end = 0;
-        let total = loop {
+        loop {
             match byte(input)? {
                 SPAN => {}
-                DONE => break number(input)?,
-                BROKEN => return Ok(Err(io::Error::other("could not read"))),
+                DONE => break,
+                BROKEN => return Ok(Err(get_reason(input)?)),
                 _ => return Err(invalid()),
             }
             let range = number(input)?..number(input)?;
@@ -1119,16 +1129,13 @@ impl Receiver<'_> {
                 Err(e) if short_span(&e) => {}
                 result => result?,
             }
-        };
-        if total < end || total > size {
-            return Err(invalid());
         }
         let details = get_details(input, Kind::File)?;
         Ok(slot.and_then(|slot| {
             self.check()?;
-            if total != end {
-                holes.record(end, total)?;
-                slot.file.set_len(total)?;
+            if size != end {
+                holes.record(end, size)?;
+                slot.file.set_len(size)?;
             }
             // A volume without empty ranges still has every byte.
             let _ = holes.finish(&slot.file, self.job.cancel);
@@ -1137,7 +1144,7 @@ impl Receiver<'_> {
                 check.confirm(&slot.file, self.job.cancel)?;
             }
             self.land(item, slot, stamp, details)?;
-            Ok(total)
+            Ok(size)
         }))
     }
 

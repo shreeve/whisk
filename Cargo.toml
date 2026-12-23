@@ -1,7 +1,7 @@
 [package]
 name = "whisk"
 default-run = "whisk"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 rust-version = "1.74"
 description = "Fast copy and sync between folders and computers"

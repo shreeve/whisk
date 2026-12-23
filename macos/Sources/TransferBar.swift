@@ -45,7 +45,8 @@ struct TransferResult {
             return "\(items) copied to \(destination.folderName)  ·  \(outcome.bytes.formattedFileSize)"
         }
         // Items left out during the job make the reviewed counts too high.
-        let changes = reviewed.changes == outcome.items ? reviewed.tally : "\(items) changed"
+        var changes = reviewed.changes == outcome.items ? reviewed.tally : "\(items) changed"
+        if reviewed.kept > 0 { changes += "  ·  \(reviewed.kept.formatted()) extra kept" }
         return outcome.bytes > 0 ? "\(outcome.bytes.formattedFileSize) copied to \(destination.folderName)  ·  \(changes)" : changes
     }
 }

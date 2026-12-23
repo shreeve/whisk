@@ -39,7 +39,7 @@ If the preview leaves something out, click the number of skipped items at the to
 
 Use the buttons above the list or **⌘F** to find something. The filter only changes what you see. **Sync** always applies the whole preview.
 
-- **Delete extras** with the checkbox under the list. Whisk then counts everything inside the extra folders. If the number grows, it asks you to confirm. The **Delete Extras** setting in the main window starts every preview that way.
+- **Delete extras** with the checkbox under the list. Whisk then counts everything inside the extra folders. If the number grows, it asks you to confirm. The **Delete Extras** setting in the main window starts every preview that way. If something cannot be copied, the extras stay, because one of them could be its only copy. Fix or exclude the skipped items, then preview again.
 - **Conflicts** stop a sync until you fix them or choose **Skip Conflicts…**, which leaves those items alone.
 - **An empty source** needs one more confirmation before anything is deleted.
 - **The command at the bottom** does the same sync in Terminal. **Copy Command** copies it.
@@ -50,7 +50,7 @@ There is no undo. Keep a separate backup of anything you cannot lose.
 
 The bar at the bottom shows what is done, the speed, and the time. **Cancel** or **Esc** stops. Finished files stay, and every name holds a complete file, old or new. To finish later, sync again.
 
-Files can change while Whisk runs. It copies each one as it is at that moment. If something could not be copied, the result says so. Click the number to see the names and reasons.
+Files can change while Whisk runs. It copies each one as it is at that moment. If a file gets shorter while Whisk reads it, the old copy stays. If something could not be copied, the result says so. Click the number to see the names and reasons.
 
 **Log** shows every step, including the command that does the same.
 

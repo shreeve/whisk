@@ -178,6 +178,40 @@ fn separate_copies_of_one_file_are_no_conflict() -> io::Result<()> {
     })
 }
 
+/// Everything matches, except that two files share one in the copy. An edit of
+/// one name there would change the other.
+#[test]
+fn equal_files_joined_only_in_the_copy_come_apart() -> io::Result<()> {
+    everywhere(|p| {
+        for quick in [true, false] {
+            p.request.quick_mode = quick;
+            p.source(&[("a", "equal"), ("b", "equal"), ("c", "equal")])?;
+            fs::remove_file(p.src("c"))?;
+            fs::hard_link(p.src("a"), p.src("c"))?;
+            let _ = fs::remove_file(p.dst("a"));
+            p.destination(&[("a", "equal")])?;
+            for name in ["b", "c"] {
+                let _ = fs::remove_file(p.dst(name));
+                fs::hard_link(p.dst("a"), p.dst(name))?;
+            }
+            for path in [p.src("a"), p.src("b"), p.dst("a")] {
+                age(&path)?;
+            }
+            let review = p.compare()?;
+            let changes = decisions(&review)?
+                .values()
+                .filter(|(action, _)| *action == Action::Replace)
+                .count();
+            assert_eq!(changes, 1, "{}", p.name());
+            p.apply(review)?;
+            assert_ne!(inode(p.dst("a"))?, inode(p.dst("b"))?, "{}", p.name());
+            assert_eq!(inode(p.dst("a"))?, inode(p.dst("c"))?, "{}", p.name());
+            p.settled()?;
+        }
+        Ok(())
+    })
+}
+
 /// Two files at the source, one with both names in the copy.
 #[test]
 fn names_joined_only_in_the_copy_come_apart() -> io::Result<()> {

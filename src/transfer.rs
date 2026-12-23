@@ -159,14 +159,6 @@ impl Review {
         }
     }
 
-    /// Whether something that a person would expect cannot be copied.
-    pub fn needs_attention(&self) -> bool {
-        match self {
-            Self::Local(r) => r.needs_attention(),
-            Self::Remote(r) => r.needs_attention(),
-        }
-    }
-
     pub fn transport(&self) -> Transport {
         match self {
             Self::Local(_) => Transport::Local,

@@ -225,7 +225,19 @@ fn a_sync_adds_and_replaces_and_deletes_only_when_told() -> io::Result<()> {
             assert!(err.contains("left out sub: permission denied"), "{err}");
             assert!(err.contains("Everything else is up to date"), "{err}");
         }
+        // Extras can be the only copy of what is in there, so they stay too.
+        fill(dst, &[("copy/moved", "photo")])?;
+        for line in [
+            "sync -n --delete <work >copy",
+            "sync --delete --yes <work >copy",
+        ] {
+            let (_, err) = run(line, 2)?;
+            assert!(err.contains("Kept"), "{err}");
+            assert!(dst.join("copy/moved").exists());
+        }
         locked(0o755)?;
+        run("sync --delete --yes <work >copy", 0)?;
+        assert!(!dst.join("copy/moved").exists());
     }
     Ok(())
 }

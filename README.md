@@ -64,7 +64,7 @@ A name that is already taken stays as it is, and Whisk lists it.
 | Option | |
 | --- | --- |
 | `-n`, `--preview` | Show what would change, and change nothing |
-| `--delete` | Delete items that are not in the source, after asking |
+| `--delete` | Delete items that are not in the source, after asking. They stay if something else could not be copied. |
 | `-y`, `--yes` | Delete without asking, for scripts |
 | `--only NAME` | Sync only this item at the top of the source. Repeat it for more. |
 | `-c`, `--checksum` | Compare contents, even if size and date match |
@@ -102,9 +102,10 @@ With `--json`, each line has an `event`:
 ## What to expect
 
 - **Everything comes along:** contents, hidden files, empty folders, symbolic links as written, hard links, dates, permissions, and on a Mac also tags, access rules, and other extended attributes. A disk that cannot hold a detail, such as permissions on exFAT, does without it. A Finder lock is not copied.
-- **Files can change while Whisk runs.** It copies each one as it is at that moment, moves past anything that vanished, and lists what it could not copy. Sync again to pick up the rest.
+- **Files can change while Whisk runs.** It copies each one as it is at that moment, moves past anything that vanished, and lists what it could not copy. If a file gets shorter while Whisk reads it, the old copy stays. Sync again to pick up the rest.
 - **A name always holds a complete file,** old or new. After a stop, sync again. There is nothing to clean up or repair.
 - **Pipes, sockets, and devices** are never copied. Files whose contents are only in iCloud are listed, not downloaded.
+- **Extras stay if something else could not be copied.** An extra item can be the only copy of a file that moved to a folder Whisk cannot read. Fix or exclude what is listed, then sync again.
 - **There is no undo.** Replaced and deleted files do not go to the Trash.
 
 ### Other computers

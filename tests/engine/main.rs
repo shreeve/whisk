@@ -253,5 +253,6 @@ fn run(program: &str, args: &[&str], path: &Path) -> io::Result<()> {
 
 const DENIED: &str = "permission denied";
 const GONE: &str = "no longer there";
+const KEPT: &str = "extra, kept because something else could not be copied";
 const TAKEN: &str = "already at the destination";
 const CHANGED: &str = "changed at the destination";

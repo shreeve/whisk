@@ -6,6 +6,7 @@ use super::{
     store::Store, Action, Cancellation, Mode, Reason, Record, Request, Review, Row, Scope,
 };
 use crate::job::Progress;
+use crate::Skipped;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -39,20 +40,22 @@ struct Planner<'a> {
     // Only destination-only directories in Mirror can need protection
     // propagated back from a descendant discovered in a later listing.
     removable: HashMap<PathBuf, usize>,
-    /// Files with several names in the copy that only need new details.
-    link_changes: HashMap<(u64, u64), LinkChanges>,
+    shared: HashMap<(u64, u64), Shared>,
     review: Review,
 }
 
-/// Details belong to a file, not to one of its names. They change in place only
-/// if every name of the file is in the review and has the same source.
-struct LinkChanges {
+/// A file with several names in the copy. Names with another source than the
+/// first one get a file of their own. Details belong to the file, so they change
+/// in place only if every name is in the review and has the same source.
+struct Shared {
     links: u64,
     source: (u64, u64),
-    mixed: bool,
-    /// Row, size, and the row of a folder whose date must then be restored.
-    rows: Vec<(usize, u64, Option<usize>)>,
+    details: Vec<SharedName>,
+    strays: Vec<SharedName>,
 }
+
+/// Row, size, and the row of a folder whose date must then be restored.
+type SharedName = (usize, u64, Option<usize>);
 
 pub(super) fn build(request: &Request, cancel: &Cancellation) -> io::Result<Review> {
     cancel.check()?;
@@ -95,11 +98,12 @@ pub(super) fn build_from(
         far.finish()?;
     }
     planner.report(&source)?;
-    for group in planner.link_changes.into_values() {
-        if !group.mixed && group.rows.len() as u64 == group.links {
-            continue;
+    for file in planner.shared.into_values() {
+        let mut names = file.strays;
+        if !names.is_empty() || file.details.len() as u64 != file.links {
+            names.extend(file.details);
         }
-        for (row, bytes, parent) in group.rows {
+        for (row, bytes, parent) in names {
             let review = &mut planner.review;
             review.records.replace_instead(row);
             review.summary.bytes_to_copy = checked_sum(review.summary.bytes_to_copy, bytes)?;
@@ -113,7 +117,12 @@ pub(super) fn build_from(
     source.check_identity()?;
     destination.check_identity()?;
     cancel.check()?;
-    Ok(planner.review)
+    let review = planner.review;
+    let failures = review.summary.attention - review.summary.skipped_conflicts;
+    if failures > 0 && review.summary.deletions > 0 {
+        return review.keep_extras();
+    }
+    Ok(review)
 }
 
 fn changes_parent(action: Action, source: Option<&Stamp>) -> bool {
@@ -122,41 +131,84 @@ fn changes_parent(action: Action, source: Option<&Stamp>) -> bool {
 }
 
 impl super::Summary {
-    fn add(&mut self, row: &Row, source: bool) -> io::Result<()> {
+    fn add(&mut self, record: &Record) -> io::Result<()> {
+        let row = &record.row;
         self.bytes_read_per_side = checked_sum(self.bytes_read_per_side, row.bytes_read_per_side)?;
         self.bytes_to_copy = checked_sum(self.bytes_to_copy, row.bytes_to_copy)?;
         self.deletions += usize::from(row.action == Action::Delete);
         self.conflicts += usize::from(row.action == Action::Conflict);
         self.quick_matches += usize::from(row.reason == Reason::QuickMatch);
-        self.skipped += usize::from(row.reason == Reason::Special && source);
+        let special = (row.reason == Reason::Special).then(|| record.special());
+        if let Some(kind) = special.flatten() {
+            self.leave(kind);
+        }
         Ok(())
+    }
+
+    fn leave(&mut self, kind: &'static str) {
+        self.skipped += 1;
+        self.skipped_conflicts += usize::from(kind == Skipped::CONFLICT);
+        self.attention += usize::from(Skipped::expected(kind));
     }
 }
 
 impl Review {
+    fn leave(&mut self, path: PathBuf, kind: &'static str) {
+        self.summary.leave(kind);
+        self.unread.push(Skipped { path, kind });
+    }
+
     /// The same review without its conflicts. Those items stay as they are.
     pub fn skip_conflicts(mut self, current: &Request, conflicts: usize) -> io::Result<Self> {
         self.current(current)?;
         if conflicts == 0 || conflicts != self.summary.conflicts {
             return Err(io::Error::other("conflict count does not match the review"));
         }
+        let kept = self.summary.kept;
+        self = self.reduce(|row| {
+            let conflict = row.action == Action::Conflict;
+            if conflict {
+                (row.action, row.reason) = (Action::Protect, Reason::SkippedConflict);
+            }
+            conflict
+        })?;
+        self.summary.kept = kept;
+        Ok(self)
+    }
+
+    /// The same review without deletions.
+    fn keep_extras(self) -> io::Result<Self> {
+        let kept = self.summary.deletions;
+        let mut review = self.reduce(|row| {
+            if row.action == Action::Delete {
+                row.action = Action::Keep;
+            }
+            false
+        })?;
+        review.summary.kept = kept;
+        Ok(review)
+    }
+
+    /// Change some rows so that less is done, and count again. `change` says
+    /// whether a row is now a skipped conflict.
+    fn reduce(mut self, change: impl Fn(&mut Row) -> bool) -> io::Result<Self> {
         let mut summary = super::Summary {
             empty_source: true,
-            skipped: self.unread.len(),
             ..Default::default()
         };
+        for item in &self.unread {
+            summary.leave(item.kind);
+        }
         let mut reduced = Store::new();
         let mut restore = HashMap::new();
         for item in super::records(&self.records) {
             self.cancel.check()?;
             let mut item = item?;
-            let row = &mut item.row;
-            if row.action == Action::Conflict {
-                (row.action, row.reason) = (Action::Protect, Reason::SkippedConflict);
-                summary.skipped += 1;
-                summary.skipped_conflicts += 1;
+            if change(&mut item.row) {
+                summary.leave(Skipped::CONFLICT);
             }
-            summary.add(row, item.source.is_some())?;
+            summary.add(&item)?;
+            let row = &mut item.row;
             if row.path.parent() == Some(Path::new("")) && row.action.source_witness() {
                 summary.empty_source = false;
             }
@@ -305,9 +357,7 @@ impl<'a> Planner<'a> {
                     };
                     // Nothing in there is copied, so nothing is deleted.
                     self.protect_ancestors(&directory.path.join("_"))?;
-                    self.review.summary.skipped += 1;
-                    let path = directory.path;
-                    self.review.unread.push(crate::Skipped { path, kind });
+                    self.review.leave(directory.path, kind);
                     continue;
                 }
                 Ok(pair) => pair,
@@ -412,7 +462,7 @@ impl<'a> Planner<'a> {
             comparisons: HashMap::new(),
             pending: Vec::new(),
             removable: HashMap::new(),
-            link_changes: HashMap::new(),
+            shared: HashMap::new(),
             review: Review {
                 records: Store::new(),
                 summary: Default::default(),
@@ -481,11 +531,7 @@ impl<'a> Planner<'a> {
         }
         // A copy brings what is there, and lists the rest.
         for name in missing {
-            self.review.summary.skipped += 1;
-            self.review.unread.push(crate::Skipped {
-                path: name.into(),
-                kind: crate::Skipped::GONE,
-            });
+            self.review.leave(name.into(), Skipped::GONE);
         }
         // Reverse once across all windows to keep the global traversal order.
         self.pending[start..].reverse();
@@ -550,21 +596,21 @@ impl<'a> Planner<'a> {
             let (action, reason, read) = self
                 .decide(&name, s.as_ref(), d.as_ref(), src, dst)
                 .map_err(|e| io::Error::new(e.kind(), format!("comparison of {path:?}: {e}")))?;
-            if let (Action::Metadata, Some(s), Some(d)) = (action, &s, &d) {
+            if let (Action::Metadata | Action::Skip, Some(s), Some(d)) = (action, &s, &d) {
                 if d.kind == Kind::File && d.links > 1 {
                     let source = (s.dev, s.ino);
-                    let group =
-                        self.link_changes
-                            .entry((d.dev, d.ino))
-                            .or_insert_with(|| LinkChanges {
-                                links: d.links,
-                                source,
-                                mixed: false,
-                                rows: Vec::new(),
-                            });
-                    group.mixed |= group.source != source;
-                    let row = (self.review.len(), s.size, parent.matched_row);
-                    group.rows.push(row);
+                    let file = self.shared.entry((d.dev, d.ino)).or_insert(Shared {
+                        links: d.links,
+                        source,
+                        details: Vec::new(),
+                        strays: Vec::new(),
+                    });
+                    let name = (self.review.len(), s.size, parent.matched_row);
+                    if file.source != source {
+                        file.strays.push(name);
+                    } else if action == Action::Metadata {
+                        file.details.push(name);
+                    }
                 }
             }
             if let Some(index) = parent.matched_row {
@@ -604,15 +650,13 @@ impl<'a> Planner<'a> {
                 bytes_to_copy: copy,
                 bytes_read_per_side: read,
             };
-            totals.add(&row, s.is_some())?;
-            self.review.records.push(
-                Record {
-                    row,
-                    source: s,
-                    destination: d,
-                },
-                tempfile::tempfile,
-            )?;
+            let record = Record {
+                row,
+                source: s,
+                destination: d,
+            };
+            totals.add(&record)?;
+            self.review.records.push(record, tempfile::tempfile)?;
             if self.review.len() % 128 == 0 && self.last_report.elapsed().as_millis() >= 100 {
                 self.report(source)?;
                 self.last_report = std::time::Instant::now();
@@ -894,9 +938,9 @@ pub(super) fn details_differ(
 /// Why a folder's contents are left alone, unless the whole job must stop.
 fn unreadable(error: &io::Error) -> Option<&'static str> {
     match error.kind() {
-        _ if error.raw_os_error() == Some(libc::EDEADLK) => Some(crate::Skipped::EVICTED),
-        io::ErrorKind::PermissionDenied => Some(crate::Skipped::DENIED),
-        io::ErrorKind::AlreadyExists => Some(crate::Skipped::CLASH),
+        _ if error.raw_os_error() == Some(libc::EDEADLK) => Some(Skipped::EVICTED),
+        io::ErrorKind::PermissionDenied => Some(Skipped::DENIED),
+        io::ErrorKind::AlreadyExists => Some(Skipped::CLASH),
         _ => None,
     }
 }

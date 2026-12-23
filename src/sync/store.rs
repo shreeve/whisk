@@ -175,12 +175,12 @@ impl Store {
                 if record.row.action == Action::Delete && !marked {
                     record.row.action = Action::Protect;
                     record.row.reason = Reason::ProtectedChild;
-                } else if record.row.action == Action::Skip && marked {
-                    if record.row.reason != Reason::Directory {
-                        return Err(invalid());
-                    }
+                } else if record.row.action == Action::Skip
+                    && record.row.reason == Reason::Directory
+                    && marked
+                {
                     record.row.action = Action::Metadata;
-                } else if record.row.action == Action::Metadata
+                } else if matches!(record.row.action, Action::Skip | Action::Metadata)
                     && record.row.reason != Reason::Directory
                     && marked
                 {

@@ -144,6 +144,26 @@ impl std::fmt::Display for Unverified {
 
 impl std::error::Error for Unverified {}
 
+/// The original lost its end while it was read. It is probably being written
+/// again, so what was read may be no version of it at all.
+#[derive(Debug)]
+pub(super) struct Shorter;
+
+impl std::fmt::Display for Shorter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::Skipped::SHORTER)
+    }
+}
+
+impl std::error::Error for Shorter {}
+
+pub(super) fn still_as_long(file: &File, size: u64) -> io::Result<()> {
+    if size > 0 && file.metadata()?.len() < size {
+        return Err(io::Error::other(Shorter));
+    }
+    Ok(())
+}
+
 /// What a new file should hold, for reading it back. Without Verify this
 /// does nothing.
 pub(super) struct Check {

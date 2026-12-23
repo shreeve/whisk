@@ -9,7 +9,7 @@
 //! sync again.
 pub(super) use super::approve::reverse;
 use super::approve::Approved;
-use super::files::{self, Check, Slot, Unverified};
+use super::files::{self, Check, Shorter, Slot, Unverified};
 use super::scan::{self, Kind, Root, Stamp};
 use super::{records, threads, Action, Outcome, Reason, Record, Review};
 use crate::job::{Cancellation, Phase, Progress};
@@ -110,10 +110,18 @@ fn unavailable(error: &io::Error) -> bool {
     )
 }
 
-/// The same item with the same contents, as far as its listing can tell.
+/// The same item, untouched since the review, as far as its listing can tell.
 fn unchanged(live: &Stamp, reviewed: &Stamp) -> bool {
     (live.kind, live.dev, live.ino) == (reviewed.kind, reviewed.dev, reviewed.ino)
         && (live.size, live.mtime) == (reviewed.size, reviewed.mtime)
+        && untouched(live, reviewed)
+}
+
+/// The change time also catches an edit that puts the old date back, and new
+/// tags or permissions. For a file with several names it says nothing, because
+/// this job changes it with every one of them.
+fn untouched(live: &Stamp, reviewed: &Stamp) -> bool {
+    reviewed.links > 1 || live.ctime == reviewed.ctime
 }
 
 /// Only plain files have contents to copy.
@@ -195,6 +203,21 @@ impl<'a> Job<'a> {
         }
     }
 
+    /// After a failed copy, an extra can be the only copy of something that
+    /// moved at the source. List every extra instead of deleting any.
+    pub(super) fn keeps_extras(&self, review: &Review) -> io::Result<bool> {
+        let failed = self.skipped.lock().unwrap().iter().any(Skipped::is_failure);
+        if failed {
+            for item in records(&review.records) {
+                let row = item?.row;
+                if row.action == Action::Delete {
+                    self.leave(&row.path, Skipped::KEPT);
+                }
+            }
+        }
+        Ok(failed)
+    }
+
     pub(super) fn leave(&self, path: &Path, kind: &'static str) {
         let path = path.to_owned();
         self.skipped.lock().unwrap().push(Skipped { path, kind });
@@ -203,6 +226,7 @@ impl<'a> Job<'a> {
     pub(super) fn skip(&self, path: &Path, error: &io::Error) {
         let kind = match error.kind() {
             _ if error.get_ref().is_some_and(|e| e.is::<Unverified>()) => Skipped::UNVERIFIED,
+            _ if error.get_ref().is_some_and(|e| e.is::<Shorter>()) => Skipped::SHORTER,
             _ if error.raw_os_error() == Some(libc::EDEADLK) => Skipped::EVICTED,
             io::ErrorKind::NotFound => Skipped::GONE,
             io::ErrorKind::PermissionDenied => Skipped::DENIED,
@@ -386,6 +410,8 @@ impl<'a> Job<'a> {
             }
             self.write_range(input, output, range, buffer, &mut check)?;
         }
+        // The end can go while an empty range is passed over.
+        files::still_as_long(input, size)?;
         let _ = holes.finish(output, self.cancel);
         self.cancel.check()?;
         check.confirm(output, self.cancel)
@@ -407,7 +433,7 @@ impl<'a> Job<'a> {
                 n => n?,
             };
             if n == 0 {
-                break; // It became shorter.
+                return Err(io::Error::other(Shorter));
             }
             output.write_all_at(&buffer[..n], range.start)?;
             check.data(range.start, &buffer[..n]);
@@ -490,10 +516,8 @@ impl<'a> Job<'a> {
         if self.source.is_some() {
             self.source_folder(path)?;
         }
-        match fs::mkdirat(parent, name, Mode::from_raw_mode(0o700)) {
-            Err(Errno::EXIST) if !self.new => folder(self.destination, path).map(drop),
-            result => Ok(result?),
-        }
+        // One that is already there is not the review's, so leave it alone.
+        Ok(fs::mkdirat(parent, name, Mode::from_raw_mode(0o700))?)
     }
 
     pub(super) fn finish_folder(&self, path: &Path) -> io::Result<u64> {
@@ -651,6 +675,7 @@ impl Landed {
 pub(super) fn matches(old: &Stamp, compared: &Stamp, source: &Stamp) -> bool {
     (old.dev, old.ino) == (compared.dev, compared.ino)
         && old.size == compared.size
+        && untouched(old, compared)
         && (old.mtime == compared.mtime || is_date(old.mtime, source.mtime))
 }
 
@@ -908,7 +933,7 @@ pub(super) fn run(Approved { review, count }: &Approved) -> io::Result<Outcome> 
     job.linked(rows.linked(), &mut vec![0; BUFFER])?;
     // Deletions follow every copy, children before their folders. Require the
     // source to still be there, or a disconnected drive would look empty.
-    if review.summary.deletions > 0 {
+    if review.summary.deletions > 0 && !job.keeps_extras(review)? {
         source.still_there()?;
         destination.still_there()?;
         for item in reverse(&review.records) {
@@ -972,4 +997,32 @@ fn is_empty(dir: &File) -> io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+#[test]
+fn a_file_without_its_end_is_not_kept() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = File::open(temp.path())?;
+    let cancel = Cancellation::default();
+    let plan = Plan {
+        items: 1,
+        bytes: 0,
+        skipped: Vec::new(),
+        new: false,
+        verify: true,
+    };
+    let job = Job::new(Some(&dir), &dir, &cancel, plan);
+    let input = tempfile::tempfile()?;
+    input.write_all_at(&[7; 5000], 0)?;
+    let mut buffer = vec![0; 1024];
+    job.write(&input, &tempfile::tempfile()?, 5000, &mut buffer)?;
+    // The listing said more than the file holds now, with and without data.
+    for size in [5001, 1 << 20] {
+        let output = tempfile::tempfile()?;
+        let error = job.write(&input, &output, size, &mut buffer).unwrap_err();
+        job.skip(Path::new("file"), &error);
+    }
+    let outcome = job.outcome();
+    assert_eq!(outcome.skipped[0].kind, Skipped::SHORTER);
+    Ok(())
 }

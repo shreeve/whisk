@@ -7,12 +7,22 @@ fn stop_when<T: Send>(
     ready: impl Fn(whisk::job::Progress) -> bool,
     job: impl FnOnce() -> io::Result<T> + Send,
 ) -> io::Result<T> {
+    act_when(cancel, ready, || cancel.cancel(), job)
+}
+
+/// Run a job on another thread, and `act` once it is `ready`.
+fn act_when<T: Send>(
+    cancel: &Cancellation,
+    ready: impl Fn(whisk::job::Progress) -> bool,
+    act: impl FnOnce(),
+    job: impl FnOnce() -> io::Result<T> + Send,
+) -> io::Result<T> {
     std::thread::scope(|scope| {
         let job = scope.spawn(job);
         while !ready(cancel.progress()) && !job.is_finished() {
             std::thread::yield_now();
         }
-        cancel.cancel();
+        act();
         job.join().unwrap()
     })
 }
@@ -61,6 +71,40 @@ fn stopping_inside_a_large_file_leaves_nothing_behind() -> io::Result<()> {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
             p.tidy()?;
             assert!(!p.dst("long").exists());
+        }
+    }
+    Ok(())
+}
+
+/// A file that loses its end while Whisk reads it is probably being written
+/// again. The good copy stays.
+#[test]
+fn a_file_that_becomes_shorter_does_not_replace_its_copy() -> io::Result<()> {
+    for verify in [false, true] {
+        for route in [Direction::Push, Direction::Pull] {
+            let mut p = Pair::new(Some(route))?;
+            p.request.verify_content = verify;
+            let size = 256 << 20;
+            fs::write(p.src("long"), vec![7; size])?;
+            p.destination(&[("long", "a good copy")])?;
+            let cancel = Cancellation::default();
+            let review = p.compare_with(&cancel)?;
+            let outcome = act_when(
+                &cancel,
+                |now| now.bytes_done > 0,
+                || {
+                    let file = fs::OpenOptions::new().write(true).open(p.src("long"));
+                    file.and_then(|f| f.set_len((size - (1 << 19)) as u64))
+                        .unwrap();
+                },
+                || p.apply(review),
+            )?;
+            let left = [("long", "became shorter while Whisk read it")];
+            assert_eq!(skips(&outcome), left, "{}", p.name());
+            assert_eq!(fs::read(p.dst("long"))?, b"a good copy");
+            p.tidy()?;
+            assert_eq!(skips(&p.sync()?), []);
+            p.settled()?;
         }
     }
     Ok(())

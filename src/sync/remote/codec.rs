@@ -331,6 +331,8 @@ pub(super) fn put_summary(data: &mut Vec<u8>, s: &Summary) {
         s.quick_matches as u64,
         s.skipped as u64,
         s.skipped_conflicts as u64,
+        s.attention as u64,
+        s.kept as u64,
     ] {
         data.extend_from_slice(&n.to_be_bytes());
     }
@@ -346,6 +348,8 @@ pub(super) fn summary(r: &mut impl Read) -> io::Result<Summary> {
         quick_matches: number(r)? as usize,
         skipped: number(r)? as usize,
         skipped_conflicts: number(r)? as usize,
+        attention: number(r)? as usize,
+        kept: number(r)? as usize,
         empty_source: flag(r)?,
     })
 }

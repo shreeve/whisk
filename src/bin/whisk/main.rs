@@ -5,7 +5,7 @@ mod screen;
 
 use args::{Command, Job, Options};
 use screen::{items, shown, size, Screen, STOPPED};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -100,6 +100,16 @@ fn request(options: &Options, source: PathBuf, destination: PathBuf, scope: Scop
     request
 }
 
+/// Say why extras are still there, if they were meant to go.
+fn note_kept(screen: &Screen, count: usize) {
+    if count > 0 {
+        screen.note(&format!(
+            "Kept {} that would be deleted, because something else could not be copied.",
+            items(count)
+        ));
+    }
+}
+
 /// Whether nothing that a person would miss was left out.
 fn complete(skipped: &[Skipped]) -> bool {
     !skipped.iter().any(Skipped::needs_attention)
@@ -109,15 +119,15 @@ fn copy(job: &Job, mut session: Session, screen: &Screen) -> io::Result<bool> {
     let typed = job.sources.iter().map(|s| s.path.clone()).collect();
     let found = screen.during(|| session.items(typed))?;
     // One pass copies everything that shares a folder.
-    let mut folders = BTreeMap::<PathBuf, Vec<OsString>>::new();
+    let mut folders = BTreeMap::<PathBuf, BTreeSet<OsString>>::new();
     for path in &found {
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(io::Error::other(format!("cannot copy {}", shown(path))));
         };
-        let names = folders.entry(folder.into()).or_default();
-        if !names.iter().any(|n| n == name) {
-            names.push(name.into());
-        }
+        folders
+            .entry(folder.into())
+            .or_default()
+            .insert(name.into());
     }
     let only = match &found[..] {
         [path] => path.file_name().map(OsString::from),
@@ -129,7 +139,7 @@ fn copy(job: &Job, mut session: Session, screen: &Screen) -> io::Result<bool> {
     let mut total = Outcome::default();
     let mut route = Transport::Local;
     for (folder, names) in folders {
-        let scope = Scope::Selected(names);
+        let scope = Scope::Selected(names.into_iter().collect());
         let mut request = request(&job.options, folder, place.folder.clone(), scope);
         request.mode = Mode::Copy;
         request.rename = place.rename.clone();
@@ -204,11 +214,7 @@ impl Changes {
             .map(|(count, what)| format!("{} {what}", items(*count)))
             .collect();
         if parts.is_empty() {
-            let rest = if review.needs_attention() {
-                " else"
-            } else {
-                ""
-            };
+            let rest = if s.attention > 0 { " else" } else { "" };
             return format!("Everything{rest} is up to date.");
         }
         let size = match s.bytes_to_copy {
@@ -263,6 +269,7 @@ fn sync(job: &Job, mut session: Session, screen: &Screen) -> io::Result<bool> {
         let skipped = review.skipped().collect::<io::Result<Vec<_>>>()?;
         screen.skipped(&skipped);
         screen.note(&changes.describe(&review));
+        note_kept(screen, review.summary().kept);
         if o.json {
             screen.done(0, 0, started.elapsed(), review.transport());
         }
@@ -301,7 +308,7 @@ fn sync(job: &Job, mut session: Session, screen: &Screen) -> io::Result<bool> {
             return Err(io::Error::other("nothing was changed"));
         }
     }
-    let route = review.transport();
+    let (route, kept) = (review.transport(), review.summary().kept);
     let consent = Consent {
         deletions,
         confirm_empty: empty,
@@ -309,5 +316,7 @@ fn sync(job: &Job, mut session: Session, screen: &Screen) -> io::Result<bool> {
     let outcome = screen.during(|| review.apply(&request, consent))?;
     screen.skipped(&outcome.skipped);
     screen.done(outcome.items, outcome.bytes, started.elapsed(), route);
+    let late = outcome.skipped.iter().filter(|s| s.kind == Skipped::KEPT);
+    note_kept(screen, kept + late.count());
     Ok(complete(&outcome.skipped))
 }

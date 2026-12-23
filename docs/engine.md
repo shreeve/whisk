@@ -21,10 +21,10 @@ The `whisk` command and the Mac app are two front ends for one Rust library. Eac
 Everything else can change. These hold for every copy and sync, and the tests check them.
 
 1. **A name always holds a complete file,** old or new. Each file is written under a private name beside its final one, then renamed. A new file that APFS can clone appears complete, so it takes its name at once.
-2. **Nothing is replaced or deleted unless it is still what the review showed.** Whisk looks at the item again just before it acts. A file that changed at the destination stays, and is listed. An extra item is deleted only while the source still lacks it.
+2. **Nothing is replaced or deleted unless it is still what the review showed.** Whisk looks at the item again just before it acts. A file that changed at the destination stays, and is listed, even if an edit kept its size and date. An extra item is deleted only while the source still lacks it, and only if everything else could be copied. Otherwise it could be the only copy of something that moved.
 3. **Whatever is left out is listed,** with the reason. Whisk never reports a clean result for an incomplete copy.
 
-A pass does not stop for a file that changes or disappears. It copies the file as it is now, or moves on. After an interruption, the next sync finds what is missing.
+A pass does not stop for a file that changes or disappears. It copies the file as it is now, or moves on. A file that loses its end while Whisk reads it does not replace the old copy, because it is probably being written again. After an interruption, the next sync finds what is missing.
 
 ## Copy
 
@@ -45,7 +45,7 @@ In Quick Mode, tags, access rules, and flags are trusted too if the copy is newe
 
 **Review.** [`store.rs`](../src/sync/store.rs) keeps the result. Long reviews go to a private temporary file, so memory stays small for millions of items. [`approve.rs`](../src/sync/approve.rs) turns a review into permission to act, only if it has no conflicts and the person agreed to the exact number of deletions. It works once. To leave conflicts out, the person agrees to their exact number first.
 
-**Apply.** [`apply.rs`](../src/sync/apply.rs) makes the changes in one pass: new and changed files on several threads, then hard links, deletions from the inside out, and folder dates last. At the end Whisk checks that both folders are still in place, so an unplugged drive is an error and not a list of missing files. Then it asks the disk to store everything.
+**Apply.** [`apply.rs`](../src/sync/apply.rs) makes the changes in one pass: new and changed files on several threads, then hard links, deletions from the inside out, and folder dates last. At the end Whisk checks that both folders are still in place, so an unplugged drive is an error and not a list of missing files. Then it asks the disk to store everything, and reports an error if the disk could not.
 
 [`files.rs`](../src/sync/files.rs) and [`metadata.rs`](../src/sync/metadata.rs) carry over the details: dates, permissions, hard links, empty ranges, tags, access rules, and flags.
 
@@ -92,5 +92,6 @@ In the app, `WhiskApp`, `whisk`, and `whisk-engine` are three programs from one 
 - Whisk copies each file at its own moment. For one consistent moment across a whole folder, close the programs that write to it first.
 - A sync replaces a changed file whole, even if only a part of it changed.
 - Between computers, Whisk does not compare checksums in a folder with more than about 32,000 items. A file there with the same size but another date is copied again.
+- If a file at the destination has several names (hard links), an edit after the review goes unnoticed if it keeps the size and date.
 - One side of a transfer must be on this computer.
 - If Whisk is killed outright, unfinished items with names that start with `.whisk-` can stay behind: about one file per thread, and the folder that holds a copy made under a new name. They are safe to delete.

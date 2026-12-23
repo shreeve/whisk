@@ -1343,7 +1343,8 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertTrue(ws.canPreview)
     }
 
-    func testAnUnreadableFileDoesNotStopApprovedDeletions() async throws {
+    /// An extra can be the only copy of what cannot be read.
+    func testExtrasStayWhileSomethingElseCannotBeCopied() async throws {
         let ws = try await workspace()
         ws.deleteExtras = true
         let locked = ws.left.path + "/locked"
@@ -1357,8 +1358,38 @@ final class WorkspaceTests: XCTestCase {
         ws.apply(review, consent: WhiskConsent(deletions: 1))
         try await waitFor { !ws.isWorking }
         XCTAssertNil(ws.error)
-        XCTAssertEqual(ws.transferResult?.outcome.skipped, [.init(path: "locked", kind: "permission denied")])
-        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: ws.right.path)), [".hidden", "café"])
+        let reason = "extra, kept because something else could not be copied"
+        let extra = try XCTUnwrap(ws.transferResult?.outcome.skipped.first { $0.kind == reason }?.path)
+        XCTAssertEqual(ws.transferResult?.outcome.skippedCount, 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/" + extra))
+        XCTAssertTrue(ws.statusNeedsAttention)
+
+        // A folder that cannot be read is known in advance, so nothing is offered for deletion.
+        XCTAssertEqual(chmod(locked, 0o600), 0)
+        let folder = ws.left.path + "/folder"
+        try createFolder(folder)
+        XCTAssertEqual(chmod(folder, 0), 0)
+        defer { _ = chmod(folder, 0o700) }
+        try await waitFor { ws.canPreview }
+        ws.preview()
+        try await waitFor { !ws.isWorking }
+        let known = try XCTUnwrap(ws.review, ws.error ?? "")
+        XCTAssertEqual(known.summary.deletions, 0)
+        XCTAssertEqual(known.summary.kept, 1)
+        ws.apply(known, consent: WhiskConsent())
+        try await waitFor { !ws.isWorking }
+        XCTAssertTrue(ws.transferResult?.detail.contains("1 extra kept") == true, ws.transferResult?.detail ?? "")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ws.right.path + "/" + extra))
+
+        // Once everything can be copied, the extra goes.
+        XCTAssertEqual(chmod(folder, 0o700), 0)
+        try await waitFor { ws.canPreview }
+        ws.preview()
+        try await waitFor { !ws.isWorking }
+        ws.apply(try XCTUnwrap(ws.review, ws.error ?? ""), consent: WhiskConsent(deletions: 1))
+        try await waitFor { !ws.isWorking }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ws.right.path + "/" + extra))
+        XCTAssertFalse(ws.statusNeedsAttention)
     }
 
     func testSkippedFileKeepsWarning() async throws {

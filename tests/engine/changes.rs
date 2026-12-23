@@ -84,6 +84,104 @@ fn a_changed_copy_is_never_replaced() -> io::Result<()> {
     })
 }
 
+/// The size and the date can both survive an edit. The change time does not.
+#[test]
+fn an_edit_that_keeps_size_and_date_is_still_an_edit() -> io::Result<()> {
+    everywhere(|p| {
+        p.request.mode = Mode::Mirror;
+        p.request.quick_mode = false;
+        p.source(&[("replace", "longer"), ("tags", "same")])?;
+        mode(&p.src("tags"), 0o640)?;
+        let names = ["extra", "replace", "tags"];
+        for name in names {
+            p.destination(&[(name, "same")])?;
+            age(&p.dst(name))?;
+        }
+        let review = p.compare()?;
+        assert_eq!(review.summary().deletions, 1);
+        for name in names {
+            p.destination(&[(name, "edit")])?;
+            age(&p.dst(name))?;
+        }
+        let outcome = p.apply(review)?;
+        for name in names {
+            assert_eq!(fs::read(p.dst(name))?, b"edit", "{}: {name}", p.name());
+        }
+        // The two failed changes also keep the extra.
+        let left = [("extra", KEPT), ("replace", CHANGED), ("tags", CHANGED)];
+        assert_eq!(skips(&outcome), left);
+        // On its own, it is noticed as well.
+        for name in ["replace", "tags"] {
+            fs::remove_file(p.dst(name))?;
+        }
+        p.request.mode = Mode::Update;
+        p.sync()?;
+        p.request.mode = Mode::Mirror;
+        let review = p.compare()?;
+        p.destination(&[("extra", "late")])?;
+        age(&p.dst("extra"))?;
+        assert_eq!(skips(&p.apply(review)?), [("extra", CHANGED)]);
+        assert_eq!(fs::read(p.dst("extra"))?, b"late");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_folder_that_appears_after_the_review_is_left_alone() -> io::Result<()> {
+    everywhere(|p| {
+        p.source(&[("new/inside", "ours"), ("z", "copied")])?;
+        let review = p.compare()?;
+        p.destination(&[("new/theirs", "theirs")])?;
+        mode(&p.dst("new"), 0o700)?;
+        let outcome = p.apply(review)?;
+        assert_eq!(skips(&outcome), [("new", CHANGED)], "{}", p.name());
+        assert!(!p.dst("new/inside").exists());
+        assert_eq!(
+            fs::metadata(p.dst("new"))?.permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(fs::read(p.dst("z"))?, b"copied");
+        // The next sync shows the folder as it is, and fills it.
+        p.sync()?;
+        assert_eq!(fs::read(p.dst("new/inside"))?, b"ours");
+        assert_eq!(fs::read(p.dst("new/theirs"))?, b"theirs");
+        p.settled()
+    })
+}
+
+/// An item can move at the source to a place that cannot be read. Then the
+/// extra is its only copy.
+#[test]
+fn extras_stay_while_something_else_cannot_be_copied() -> io::Result<()> {
+    everywhere(|p| {
+        p.request.mode = Mode::Mirror;
+        p.source(&[("new/photo", "photo"), ("same", "same")])?;
+        p.destination(&[("old/photo", "photo"), ("same", "same")])?;
+        // Known in advance, so the review does not offer to delete anything.
+        mode(&p.src("new"), 0o000)?;
+        let review = p.compare()?;
+        assert_eq!((review.summary().deletions, review.summary().kept), (0, 2));
+        assert_eq!(decisions(&review)?["old/photo"].0, Action::Keep);
+        p.apply(review)?;
+        assert_eq!(fs::read(p.dst("old/photo"))?, b"photo", "{}", p.name());
+        mode(&p.src("new"), 0o755)?;
+        // Found out only while copying.
+        fs::remove_dir_all(p.dst("new")).or(Ok::<_, io::Error>(()))?;
+        let review = p.compare()?;
+        assert_eq!((review.summary().deletions, review.summary().kept), (2, 0));
+        mode(&p.src("new/photo"), 0o000)?;
+        let outcome = p.apply(review)?;
+        let left = [("new/photo", DENIED), ("old", KEPT), ("old/photo", KEPT)];
+        assert_eq!(skips(&outcome), left, "{}", p.name());
+        assert_eq!(fs::read(p.dst("old/photo"))?, b"photo");
+        // Once everything can be copied, the extras go.
+        mode(&p.src("new/photo"), 0o644)?;
+        assert_eq!(skips(&p.sync()?), []);
+        assert!(!p.dst("old").exists());
+        p.settled()
+    })
+}
+
 #[test]
 fn only_reviewed_items_that_are_still_extra_are_deleted() -> io::Result<()> {
     everywhere(|p| {
@@ -123,8 +221,9 @@ fn an_extra_is_kept_when_the_source_cannot_tell() -> io::Result<()> {
         let outcome = p.apply(review);
         mode(&p.src("folder"), 0o755)?;
         let outcome = outcome?;
+        let why = skips(&outcome).into_iter().find(|s| s.0 == "folder/extra");
         assert!(
-            skips(&outcome).contains(&("folder/extra", DENIED)),
+            why.is_some_and(|(_, why)| [DENIED, KEPT].contains(&why)),
             "{outcome:?}"
         );
         assert_eq!(fs::read(p.dst("folder/extra"))?, b"extra");
@@ -194,7 +293,7 @@ fn a_review_names_an_unreadable_folder_even_if_the_rest_matches() -> io::Result<
         let review = p.compare()?;
         let same = |row: &(Action, Reason)| row.0 == Action::Skip;
         assert!(decisions(&review)?.values().all(same), "{}", p.name());
-        assert!(review.needs_attention());
+        assert_eq!(review.summary().attention, 1);
         let skipped = review.skipped().collect::<io::Result<Vec<_>>>()?;
         assert_eq!(skipped.len(), review.summary().skipped);
         assert_eq!(skipped.len(), 1);

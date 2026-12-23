@@ -405,7 +405,7 @@ fn present(
         "rows": len, "counts": counts, "bytes": s.bytes_to_copy,
         "deletions": s.deletions, "conflicts": s.conflicts, "skipped": s.skipped,
         "skippedConflicts": skipped_conflicts, "quickMatches": s.quick_matches,
-        "emptySource": s.empty_source, "needsAttention": review.needs_attention(),
+        "emptySource": s.empty_source, "needsAttention": s.attention > 0, "kept": s.kept,
         "ssh": review.transport() == Transport::Ssh,
     });
     *state = State::Reviewed(peer, review, index);

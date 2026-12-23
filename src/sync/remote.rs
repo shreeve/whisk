@@ -244,10 +244,6 @@ impl RemoteReview {
         super::skipped(self.store(), self.unread())
     }
 
-    pub fn needs_attention(&self) -> bool {
-        super::needs_attention(self.summary(), self.unread())
-    }
-
     fn unread(&self) -> &[Skipped] {
         match &self.plan {
             Plan::Pull(review) => &review.unread,

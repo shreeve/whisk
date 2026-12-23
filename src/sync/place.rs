@@ -6,6 +6,7 @@ use super::scan;
 use super::{Outcome, Request, Scope};
 use crate::Skipped;
 use rustix::fs::{renameat_with, RenameFlags, CWD};
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -41,7 +42,7 @@ pub(crate) enum Question {
 impl Question {
     pub(crate) fn answer(self, held: &mut Vec<TempDir>) -> io::Result<Vec<PathBuf>> {
         match self {
-            Self::Items(typed) => typed.iter().map(|path| item(path)).collect(),
+            Self::Items(typed) => items(&typed),
             Self::Folder(typed) => Ok(vec![folder(&typed)?]),
             Self::Destination(typed, purpose) => {
                 let place = destination(&typed, purpose, held)?;
@@ -125,8 +126,20 @@ fn real_parent(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// The names in the folders seen so far. With many items from one folder, this
+/// saves reading it again for each of them.
+type Listed = HashMap<PathBuf, HashSet<OsString>>;
+
+fn items(typed: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
+    let mut listed = (typed.len() > 1).then(Listed::new);
+    typed
+        .iter()
+        .map(|path| item(path, listed.as_mut()))
+        .collect()
+}
+
 /// An existing item, with its folder spelled out. A link stays a link.
-fn item(typed: &Path) -> io::Result<PathBuf> {
+fn item(typed: &Path, listed: Option<&mut Listed>) -> io::Result<PathBuf> {
     if names_a_folder(typed) {
         let path = real(typed)?;
         if path.file_name().is_none() {
@@ -141,6 +154,15 @@ fn item(typed: &Path) -> io::Result<PathBuf> {
     let name = typed.file_name().unwrap_or_default();
     let found = about(typed, fs::symlink_metadata(typed))?;
     let folder = real_parent(typed)?;
+    if let Some(listed) = listed {
+        let names = listed.entry(folder.clone()).or_insert_with(|| {
+            let entries = fs::read_dir(&folder).into_iter().flatten().flatten();
+            entries.map(|entry| entry.file_name()).collect()
+        });
+        if names.contains(name) {
+            return Ok(folder.join(name));
+        }
+    }
     // Many disks also find a name by another spelling. Use its own.
     let mut own = None;
     for entry in fs::read_dir(&folder).into_iter().flatten().flatten() {
@@ -285,18 +307,35 @@ mod tests {
         symlink("Photos", base.join("link"))?;
         let photos = base.join("Photos");
         for typed in ["Photos", "Photos/", "Photos/.", "link/", "link/../Photos"] {
-            assert_eq!(item(&base.join(typed))?, photos, "{typed}");
+            assert_eq!(item(&base.join(typed), None)?, photos, "{typed}");
         }
-        assert_eq!(item(&base.join("link"))?, base.join("link"));
-        assert_eq!(item(&base.join("link/a"))?, photos.join("a"));
+        assert_eq!(item(&base.join("link"), None)?, base.join("link"));
+        assert_eq!(item(&base.join("link/a"), None)?, photos.join("a"));
         assert_eq!(folder(&base.join("link"))?, photos);
         for typed in ["none", "none/a", "Photos/a/", "Photos/b"] {
-            assert!(item(&base.join(typed)).is_err(), "{typed}");
+            assert!(item(&base.join(typed), None).is_err(), "{typed}");
         }
-        assert!(item(Path::new("/")).is_err());
+        assert!(item(Path::new("/"), None).is_err());
         assert!(folder(&base.join("Photos/a")).is_err());
         if base.join("photos").exists() {
-            assert_eq!(item(&base.join("photos"))?, photos);
+            assert_eq!(item(&base.join("photos"), None)?, photos);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn many_items_are_found_as_one_would_be() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        for name in ["Alpha", "beta"] {
+            fs::write(base.join(name), b"")?;
+        }
+        let typed = |names: &[&str]| names.iter().map(|n| base.join(n)).collect::<Vec<_>>();
+        let found = typed(&["Alpha", "beta"]);
+        assert_eq!(items(&found)?, found);
+        assert!(items(&typed(&["Alpha", "none"])).is_err());
+        if base.join("alpha").exists() {
+            assert_eq!(items(&typed(&["alpha", "BETA"]))?, found);
         }
         Ok(())
     }

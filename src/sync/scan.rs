@@ -398,9 +398,13 @@ impl Root {
                 fn fsync_volume_np(fd: libc::c_int, flags: libc::c_int) -> libc::c_int;
             }
             use std::os::fd::AsRawFd;
-            // SAFETY: a scalar call on a live descriptor. Volumes without it
-            // keep their own schedule.
-            unsafe { fsync_volume_np(self.fd.as_raw_fd(), FULLSYNC_AND_WAIT) };
+            // SAFETY: a scalar call on a live descriptor.
+            if unsafe { fsync_volume_np(self.fd.as_raw_fd(), FULLSYNC_AND_WAIT) } != 0 {
+                let error = io::Error::last_os_error();
+                if lost_data(&error) {
+                    return Err(error);
+                }
+            }
         }
         #[cfg(target_os = "linux")]
         fs::syncfs(&self.fd)?;
@@ -721,6 +725,17 @@ pub(super) fn check_unmatched_name(dir: &File, name: &OsStr) -> io::Result<()> {
     }
 }
 
+/// Whether a flush failed. Other errors come from volumes that have no such
+/// call, and keep their own schedule.
+#[cfg(target_os = "macos")]
+fn lost_data(error: &io::Error) -> bool {
+    use libc::{EDQUOT, EIO, ENODEV, ENOSPC, ENXIO, EROFS};
+    matches!(
+        error.raw_os_error(),
+        Some(EIO | ENOSPC | EDQUOT | ENXIO | ENODEV | EROFS)
+    )
+}
+
 fn collision(a: &OsStr, b: &OsStr) -> io::Error {
     let message = format!("{a:?} and {b:?} are the same name on the destination disk");
     io::Error::new(io::ErrorKind::AlreadyExists, message)
@@ -797,6 +812,14 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn only_a_failed_flush_is_an_error() {
+        let lost = |code| lost_data(&io::Error::from_raw_os_error(code));
+        assert!(lost(libc::EIO) && lost(libc::ENOSPC));
+        assert!(!lost(libc::ENOTSUP) && !lost(libc::EINVAL) && !lost(libc::ENOTTY));
+    }
 
     /// Isolate worker scaling on known, independent sibling directories.
     /// Excludes parent discovery, queues, planner joins, and review storage.

@@ -114,11 +114,11 @@ struct WhiskReviewSheet: View {
         }
         if summary.skippedConflicts > 0 && summary.changes == 0 { return "No changes remain after skipping conflicts." }
         let rest = summary.needsAttention ? " else" : ""
-        if summary.changes == 0 && review.extras > 0 {
+        if summary.changes == 0 && review.extras > 0 && summary.kept == 0 {
             let extras = review.extras == 1 ? "1 extra item is" : "\(review.extras.formatted()) extra items are"
             return "Nothing\(rest) to update. \(extras) only in \(plan.destination.folderName)."
         }
-        if summary.changes == 0 { return "Everything\(rest) matches." }
+        if summary.changes == 0 { return summary.kept > 0 ? "Nothing else to update." : "Everything\(rest) matches." }
         return ""
     }
 
@@ -392,7 +392,7 @@ struct WhiskReviewSheet: View {
                 )).accessibilityIdentifier("review.confirmSkipped")
             }
             if summary.conflicts == 0 {
-                if review.extras > 0 { extras }
+                if summary.kept > 0 { kept } else if review.extras > 0 { extras }
                 if summary.requiresEmptyConfirmation {
                     Toggle("The source is empty. Delete these items from the receiving folder anyway.", isOn: $consent.confirmEmpty)
                         .accessibilityIdentifier("review.empty")
@@ -405,6 +405,16 @@ struct WhiskReviewSheet: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 26)
         .padding(.vertical, 14)
+    }
+
+    /// An extra can be the only copy of an item that moved to a place Whisk can’t read.
+    private var kept: some View {
+        let items = summary.kept == 1 ? "1 extra item stays" : "\(summary.kept.formatted()) extra items stay"
+        return Label("\(items) in \(plan.destination.folderName), because something else can’t be copied. See the skipped items above.",
+                     systemImage: "exclamationmark.triangle")
+            .fixedSize(horizontal: false, vertical: true)
+            .foregroundStyle(Ink.caution)
+            .accessibilityIdentifier("review.kept")
     }
 
     // Clearing the checkbox keeps the extras. Ticking it approves the exact

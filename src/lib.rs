@@ -46,10 +46,12 @@ impl Skipped {
     pub const CHANGED: &'static str = "changed at the destination";
     pub const FAILED: &'static str = "could not copy";
     pub const UNVERIFIED: &'static str = "failed verification";
+    pub const SHORTER: &'static str = "became shorter while Whisk read it";
+    pub const KEPT: &'static str = "extra, kept because something else could not be copied";
     pub const CLASH: &'static str = "names that clash on the destination disk";
 
     /// Every kind. Between two computers, a kind travels as its index here.
-    pub(crate) const KINDS: [&'static str; 14] = [
+    pub(crate) const KINDS: [&'static str; 16] = [
         Self::PIPE,
         Self::SOCKET,
         Self::CHARACTER,
@@ -64,14 +66,26 @@ impl Skipped {
         Self::FAILED,
         Self::UNVERIFIED,
         Self::CLASH,
+        Self::SHORTER,
+        Self::KEPT,
     ];
+
+    /// Something could not be copied, although nobody chose to leave it out.
+    pub(crate) fn is_failure(&self) -> bool {
+        self.needs_attention() && self.kind != Self::CONFLICT
+    }
 
     /// The copy is missing something a person would expect in it. Pipes and
     /// other special files are never copied, and a file that went away while
     /// Whisk ran is simply gone.
     pub fn needs_attention(&self) -> bool {
+        Self::expected(self.kind)
+    }
+
+    /// Whether a person would expect an item that was left out for this reason.
+    pub(crate) fn expected(kind: &str) -> bool {
         matches!(
-            self.kind,
+            kind,
             Self::EVICTED
                 | Self::CONFLICT
                 | Self::DENIED
@@ -79,6 +93,7 @@ impl Skipped {
                 | Self::CHANGED
                 | Self::FAILED
                 | Self::UNVERIFIED
+                | Self::SHORTER
                 | Self::CLASH
         )
     }

@@ -2,6 +2,24 @@
 
 Dates use Mountain Time.
 
+## 0.4.2 · December 22, 2026
+
+Whisk now leaves more alone when something is not as expected. Install the same version on every computer.
+
+### Fixed
+
+- **A file that gets shorter while it is copied from or to another computer no longer replaces the old copy.** Before, the new copy could lack its last part, and Whisk reported success, even with `--verify`. Now the old copy stays, and the file is listed. The same rule holds on one computer.
+- **An edit at the destination after the preview is noticed even if it keeps the size and date.** The file stays, and is listed. Only files with several names (hard links) are still judged by size and date.
+- A folder that appears at the destination after the preview keeps its permissions and contents, and is listed.
+- Files whose contents are only in iCloud now count as left out in a preview too. Before, Whisk could say that everything was up to date.
+- Two files that are separate at the source, but share one file in the copy, get separate files again.
+- If a disk reports that it could not store everything at the end, Whisk reports it too.
+- `whisk` with thousands of names from one folder starts at once.
+
+### Changed
+
+- **Extra items stay if something else could not be copied.** An extra can be the only copy of a file that moved to a folder Whisk cannot read. Fix or exclude what is listed, then sync again.
+
 ## 0.4.1 · December 22, 2026
 
 ### Fixed

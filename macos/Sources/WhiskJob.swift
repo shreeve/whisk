@@ -207,6 +207,8 @@ struct WhiskSummary: Decodable, Sendable {
     let emptySource: Bool
     /// Something that a person would expect cannot be copied.
     let needsAttention: Bool
+    /// Extras that stay although they would be deleted, because something else cannot be copied.
+    let kept: Int
     /// File data travels over SSH, also when a direct connection was refused.
     let ssh: Bool
     let counts: [String: Int]
@@ -225,7 +227,7 @@ struct WhiskSummary: Decodable, Sendable {
             .joined(separator: ", ")
     }
     static let empty = WhiskSummary(rows: 0, deletions: 0, conflicts: 0, skipped: 0, skippedConflicts: 0,
-                                    emptySource: false, needsAttention: false, ssh: false, counts: [:], bytes: 0)
+                                    emptySource: false, needsAttention: false, kept: 0, ssh: false, counts: [:], bytes: 0)
     var requiresEmptyConfirmation: Bool { emptySource && deletions > 0 }
 }
 
