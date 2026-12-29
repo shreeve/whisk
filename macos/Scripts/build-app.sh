@@ -122,11 +122,12 @@ sign_code "$framework/Versions/Current/Autoupdate"
 sign_code "$framework/Versions/Current/Updater.app"
 sign_code "$framework"
 sign_code --identifier com.github.shreeve.whisk.cli "$app/Contents/MacOS/whisk"
-verify_program "$app/Contents/MacOS/whisk"
 sign_code --identifier com.github.shreeve.whisk.engine "$app/Contents/MacOS/whisk-engine"
-verify_program "$app/Contents/MacOS/whisk-engine"
 sign_code "$app"
 codesign --verify --deep --strict --verbose "$app"
+# macOS stops a program that runs inside an app before the app is signed.
+verify_program "$app/Contents/MacOS/whisk"
+verify_program "$app/Contents/MacOS/whisk-engine"
 
 if $notarize; then
     # The installed copy must carry its own offline ticket.
