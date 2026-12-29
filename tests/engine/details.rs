@@ -41,6 +41,40 @@ fn attributes_of_every_kind_arrive() -> io::Result<()> {
     })
 }
 
+/// macOS notes in a tag which apps may open an item, for this Mac only. It adds
+/// to that tag by itself, so the two sides rarely agree.
+#[test]
+#[cfg(target_os = "macos")]
+fn each_mac_keeps_its_own_record_of_app_access() -> io::Result<()> {
+    const ACCESS: &str = "com.apple.macl";
+    everywhere(|p| {
+        p.source(&[("both/file", "new"), ("only/file", "new"), ("same", "same")])?;
+        p.destination(&[("both/file", "older"), ("same", "same")])?;
+        mode(&p.src("both"), 0o755)?;
+        mode(&p.dst("both"), 0o700)?;
+        for path in ["both", "both/file", "only", "only/file", "same"] {
+            set_attr(&p.src(path), ACCESS, &[1; 72])?;
+            set_attr(&p.src(path), "user.whisk", b"tag")?;
+        }
+        for path in ["both", "same"] {
+            set_attr(&p.dst(path), ACCESS, &[2; 72])?;
+        }
+        assert_eq!(skips(&p.sync()?), [], "{}", p.name());
+        for path in ["both", "same"] {
+            assert_eq!(attr(&p.dst(path), ACCESS)?, [2; 72], "{}: {path}", p.name());
+        }
+        for path in ["both", "both/file", "only", "only/file", "same"] {
+            assert_eq!(attr(&p.dst(path), "user.whisk")?, b"tag", "{path}");
+        }
+        assert_eq!(fs::metadata(p.dst("both"))?.mode() & 0o777, 0o755);
+        // Later entries, on either side, are no difference.
+        p.request.quick_mode = false;
+        set_attr(&p.src("same"), ACCESS, &[3; 72])?;
+        set_attr(&p.dst("only"), ACCESS, &[4; 72])?;
+        p.settled()
+    })
+}
+
 #[test]
 fn a_new_tag_alone_copies_no_data() -> io::Result<()> {
     everywhere(|p| {

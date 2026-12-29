@@ -34,6 +34,14 @@ fn with_names<T>(file: &File, inspect: impl FnOnce(&[u8]) -> io::Result<T>) -> i
     inspect(bytes)
 }
 
+/// Tags that macOS keeps for this Mac alone: which app made an item, and which
+/// apps may open it. It writes them by itself, and can refuse to change them.
+/// Never read, compare, copy, or remove one.
+#[cfg(target_os = "macos")]
+pub(in crate::sync) fn belongs_to_mac(name: &[u8]) -> bool {
+    matches!(name, b"com.apple.provenance" | b"com.apple.macl")
+}
+
 pub(in crate::sync) fn parse_names(bytes: &[u8]) -> io::Result<BTreeSet<CString>> {
     let mut result = BTreeSet::new();
     if !bytes.is_empty() {
@@ -41,10 +49,8 @@ pub(in crate::sync) fn parse_names(bytes: &[u8]) -> io::Result<BTreeSet<CString>
             .strip_suffix(&[0])
             .ok_or_else(|| io::Error::other("truncated attribute list"))?;
         for name in list.split(|b| *b == 0) {
-            // Darwin manages provenance independently on each host. Never
-            // read its value, compare it, or include it in a mutation set.
             #[cfg(target_os = "macos")]
-            if name == b"com.apple.provenance" {
+            if belongs_to_mac(name) {
                 continue;
             }
             // Linux also exposes capabilities, security labels, and POSIX

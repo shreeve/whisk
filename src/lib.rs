@@ -46,12 +46,13 @@ impl Skipped {
     pub const CHANGED: &'static str = "changed at the destination";
     pub const FAILED: &'static str = "could not copy";
     pub const UNVERIFIED: &'static str = "failed verification";
+    pub const DETAILS: &'static str = "its tags or access rules could not be copied";
     pub const SHORTER: &'static str = "became shorter while Whisk read it";
     pub const KEPT: &'static str = "extra, kept because something else could not be copied";
     pub const CLASH: &'static str = "names that clash on the destination disk";
 
     /// Every kind. Between two computers, a kind travels as its index here.
-    pub(crate) const KINDS: [&'static str; 16] = [
+    pub(crate) const KINDS: [&'static str; 17] = [
         Self::PIPE,
         Self::SOCKET,
         Self::CHARACTER,
@@ -68,6 +69,7 @@ impl Skipped {
         Self::CLASH,
         Self::SHORTER,
         Self::KEPT,
+        Self::DETAILS,
     ];
 
     /// Something could not be copied, although nobody chose to leave it out.
@@ -94,6 +96,7 @@ impl Skipped {
                 | Self::FAILED
                 | Self::UNVERIFIED
                 | Self::SHORTER
+                | Self::DETAILS
                 | Self::CLASH
         )
     }

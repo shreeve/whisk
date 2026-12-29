@@ -230,6 +230,9 @@ impl<'a> Job<'a> {
             _ if error.raw_os_error() == Some(libc::EDEADLK) => Skipped::EVICTED,
             io::ErrorKind::NotFound => Skipped::GONE,
             io::ErrorKind::PermissionDenied => Skipped::DENIED,
+            // Whisk's own word for details that it cannot carry over. The
+            // same kind with a number is any refusal by the system.
+            io::ErrorKind::Unsupported if error.raw_os_error().is_none() => Skipped::DETAILS,
             io::ErrorKind::AlreadyExists if self.new => Skipped::EXISTS,
             io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty => Skipped::CHANGED,
             _ => Skipped::FAILED,
@@ -1022,7 +1025,13 @@ fn a_file_without_its_end_is_not_kept() -> io::Result<()> {
         let error = job.write(&input, &output, size, &mut buffer).unwrap_err();
         job.skip(Path::new("file"), &error);
     }
+    // A detail that the copy could not take has a reason of its own.
+    job.skip(
+        Path::new("tags"),
+        &io::Error::from(io::ErrorKind::Unsupported),
+    );
     let outcome = job.outcome();
     assert_eq!(outcome.skipped[0].kind, Skipped::SHORTER);
+    assert_eq!(outcome.skipped.last().unwrap().kind, Skipped::DETAILS);
     Ok(())
 }

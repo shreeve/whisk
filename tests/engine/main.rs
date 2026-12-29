@@ -193,17 +193,19 @@ impl Pair {
 
 /// Some tests leave items that not even their owner can remove at once.
 impl Drop for Pair {
+    /// Some tests leave items that refuse to be removed. Unlock those first.
     fn drop(&mut self) {
-        let chmod = |args: &[&str]| {
-            let _ = Command::new("chmod")
-                .args(args)
-                .arg(self.temp.path())
-                .stderr(std::process::Stdio::null())
-                .status();
-        };
+        if fs::remove_dir_all(self.temp.path()).is_ok() {
+            return;
+        }
+        // From the outside in. `chmod -R` would wait for a writer at a named
+        // pipe.
+        let mut find = Command::new("find");
+        find.arg(self.temp.path()).args(["!", "-type", "p"]);
         #[cfg(target_os = "macos")]
-        chmod(&["-R", "-N"]);
-        chmod(&["-R", "u+rwx"]);
+        find.args(["-exec", "chmod", "-N", "{}", ";"]);
+        find.args(["-exec", "chmod", "u+rwx", "{}", ";"]);
+        let _ = find.stderr(std::process::Stdio::null()).status();
     }
 }
 

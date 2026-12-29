@@ -2,6 +2,19 @@
 
 Dates use Mountain Time.
 
+## 0.4.3 · December 29, 2026
+
+Install the same version on every computer.
+
+### Fixed
+
+- **Syncing to Desktop, Documents, or Downloads no longer leaves items out as “could not copy”.** macOS notes on each file and folder which apps may open it, in a tag for that Mac alone (`com.apple.macl`). Whisk tried to copy that tag, and gave up on the item if macOS had added to it. In folders this also left today’s date and tighter permissions behind, and kept all extra items in place. Sync again to correct such folders.
+- Whisk no longer replaces that note on the other Mac.
+
+### Changed
+
+- If tags or access rules cannot be copied, the reason now says so.
+
 ## 0.4.2 · December 22, 2026
 
 Whisk now leaves more alone when something is not as expected. Install the same version on every computer.

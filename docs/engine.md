@@ -47,7 +47,7 @@ In Quick Mode, tags, access rules, and flags are trusted too if the copy is newe
 
 **Apply.** [`apply.rs`](../src/sync/apply.rs) makes the changes in one pass: new and changed files on several threads, then hard links, deletions from the inside out, and folder dates last. At the end Whisk checks that both folders are still in place, so an unplugged drive is an error and not a list of missing files. Then it asks the disk to store everything, and reports an error if the disk could not.
 
-[`files.rs`](../src/sync/files.rs) and [`metadata.rs`](../src/sync/metadata.rs) carry over the details: dates, permissions, hard links, empty ranges, tags, access rules, and flags.
+[`files.rs`](../src/sync/files.rs) and [`metadata.rs`](../src/sync/metadata.rs) carry over the details: dates, permissions, hard links, empty ranges, tags, access rules, and flags. Two tags belong to one Mac: `com.apple.macl`, which apps may open an item, and `com.apple.provenance`, which app made it. macOS writes them by itself, so Whisk neither compares nor changes them.
 
 **Verify** is off by default. With it, each file that Whisk writes is read back and compared before it gets its name. A clone shares its data with the original, so there is nothing to read back.
 

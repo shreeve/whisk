@@ -146,12 +146,14 @@ impl Record {
         r.read_exact(&mut acl)?;
         let mut raw = vec![0; name_bytes];
         r.read_exact(&mut raw)?;
-        // Reject reserved names before the local name parser filters out
-        // OS-managed attributes. A peer cannot supply them as ordinary data.
-        if raw.iter().filter(|&&b| b == 0).count() > MAX_ATTRS
-            || raw
-                .split(|b| *b == 0)
-                .any(|name| matches!(name, b"com.apple.provenance" | b"com.apple.ResourceFork"))
+        if raw.iter().filter(|&&b| b == 0).count() > MAX_ATTRS {
+            return Err(invalid());
+        }
+        // A fork has a place of its own in the record. The parser leaves out
+        // tags that belong to one Mac, so a record with one fails below.
+        if raw
+            .split(|b| *b == 0)
+            .any(|n| n == b"com.apple.ResourceFork")
         {
             return Err(invalid());
         }
@@ -543,6 +545,7 @@ mod tests {
             frame(b"\0", &[0; 4]),
             frame(b"com.apple.ResourceFork\0", &[0; 4]),
             frame(b"com.apple.provenance\0", &[0; 4]),
+            frame(b"com.apple.macl\0", &[0; 4]),
             frame(b"com.apple.decmpfs\0", &[0; 4]),
             frame(b"com.apple.system.Security\0", &[0; 4]),
         ] {
