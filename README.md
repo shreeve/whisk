@@ -25,11 +25,21 @@ Whisk is a Mac app and a command with one engine behind them.
 
 The app and the command come together, for Apple silicon with macOS 27 or later.
 
+**One-command installer**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/shreeve/whisk/main/install.sh | bash
+```
+
+**Homebrew**
+
 ```sh
 brew install --cask shreeve/tap/whisk-app
 ```
 
-**Whisk → Check for Updates…** updates both. The [app guide](docs/app.md) explains the app.
+**Download.** Get [`Whisk.dmg`](https://github.com/shreeve/whisk/releases/latest/download/Whisk.dmg), open it, and drag Whisk to Applications. This way does not put the `whisk` command on your path; the other two do.
+
+Whisk checks for updates once a day, and **Whisk → Check for Updates…** checks now. An update replaces the app and the command together. To uninstall, run `brew uninstall --cask whisk-app`, or the installer again ending in `| bash -s -- --uninstall`. The [app guide](docs/app.md) explains the app.
 
 ## The command
 

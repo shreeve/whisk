@@ -45,12 +45,6 @@
 	<key>SUFeedURL</key>
 	<string>https://github.com/shreeve/whisk/releases/latest/download/appcast.xml</string>
 	<key>SUPublicEDKey</key>
-	<string>YG6je6jUi4/f6LsqbgO1yP9n1CRwR+qWn8BGIp973M0=</string>
-	<key>SURequireFeedBundleIdentifier</key>
-	<true/>
-	<key>SURequireSignedFeed</key>
-	<true/>
-	<key>SUVerifyUpdateBeforeExtraction</key>
-	<true/>
+	<string>7zFOcemDDSC3jSjW70v8GLCGyqUSsZ1Gwx+hE11x62o=</string>
 </dict>
 </plist>

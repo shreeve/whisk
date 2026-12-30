@@ -1,9 +1,10 @@
 import { Icon, Copy, Shot } from '../components/ui.rip'
 
 REPO =! 'https://github.com/shreeve/whisk'
-RELEASE =! "#{REPO}/releases/latest/download/Whisk.zip"
+RELEASE =! "#{REPO}/releases/latest/download/Whisk.dmg"
 DOCS =! "#{REPO}/blob/main"
 GUIDE =! "#{DOCS}/docs/app.md"
+INSTALL =! 'curl -fsSL https://raw.githubusercontent.com/shreeve/whisk/main/install.sh | bash'
 BREW =! 'brew install --cask shreeve/tap/whisk-app'
 
 Brand = component
@@ -129,7 +130,11 @@ Install = component
       div
         img src: 'site/whisk.svg', class: 'install-icon', alt: ''
         h2 'Get Whisk.'
-        p class: 'body', 'For Apple silicon Macs running macOS 27 or later. Homebrew installs the app and the whisk command together.'
+        p class: 'body', 'For Apple silicon Macs running macOS 27 or later. The app and the whisk command come together.'
+        div class: 'command flex items-center justify-between'
+          code INSTALL
+          Copy value: INSTALL, label: 'Copy install command'
+        p class: 'small', 'Or with Homebrew:'
         div class: 'command flex items-center justify-between'
           code BREW
           Copy value: BREW, label: 'Copy Homebrew command'

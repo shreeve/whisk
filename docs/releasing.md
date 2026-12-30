@@ -2,57 +2,45 @@
 
 A release is one Mac app for Apple silicon with macOS 27 or later. Inside `Whisk.app/Contents/MacOS` are three programs: the app (`WhiskApp`), the `whisk` command, and the private helper for other Macs (`whisk-engine`).
 
-The `whisk-app` Homebrew cask installs `Whisk.app` and links the command into Homebrew’s binary folder. The app updates itself with Sparkle. An update replaces the whole app, so all three programs change together and the link still works. A command or a helper that runs on its own does not update itself.
+The `whisk-app` Homebrew cask installs `Whisk.app` and links the command into Homebrew’s binary folder. `install.sh` installs it too, and links the command into `~/.local/bin`. The app updates itself with Sparkle. An update replaces the whole app, so all three programs change together and the link still works. A command or a helper that runs on its own does not update itself.
 
-## What you need
-
-- An Apple silicon Mac with Xcode, Rust, CMake, and the GitHub CLI.
-- These in the login keychain. Keep all keys and passwords there.
-  - A **Developer ID Application** signing identity. If there is more than one, name it in `SIGN`.
-  - A `notarytool` profile named `notary-tool`. For another name, set `NOTARY_PROFILE`.
-  - The Sparkle EdDSA signing key that matches the public key in `macos/Resources/Info.plist`.
+Whisk is released by the script it shares with the author’s other Mac apps, in [shreeve/homebrew-tap](https://github.com/shreeve/homebrew-tap/tree/main/release). That page has the one-time setup: the Developer ID, the `notary-tool` profile, and the update keys. Whisk’s own settings are in `release/apps/whisk.sh` there. A build also needs Xcode, Rust, and CMake.
 
 ## Try a preview
 
-A preview is a signed build that is not notarized or published. It needs only the signing identity.
+A preview is a signed build that is not notarized or published.
 
 ```sh
-./scripts/release-macos.sh --preview 3   # makes dist/Whisk-preview.zip
+CODESIGN_IDENTITY="Developer ID Application: …" macos/Scripts/build-app.sh --preview 3   # makes dist/Whisk.app
 ```
 
 Use a higher number for each preview. A preview has the same bundle identifier, settings, and update feed as a release. Its version ends in `-dev.3` and its build number in `d3`, which Sparkle counts as older than the release. So **Check for Updates…** can replace a preview with the release of the same version.
 
-## Build the release
+## Release
 
-1. Choose a higher version number in `Cargo.toml`, and update `Cargo.lock`. The app takes both of its version numbers from there.
-2. Give the version a dated section at the top of the [changelog](../CHANGELOG.md). It becomes the release notes. Check the README, the app guide, and the website against what you are releasing.
-3. Run `scripts/check.sh OTHER-MAC`, with the SSH name of a second Mac, and `scripts/bench.zsh`.
-4. Commit what you tested on `main`, and confirm that it is the commit you mean to release. The script refuses uncommitted changes.
-5. Run `./scripts/release-macos.sh`. It builds the three programs, signs everything, sends the app to Apple, attaches Apple’s ticket, and checks that Gatekeeper accepts it. Then it makes the archive and the update feed, and checks their signatures.
-
-The script prints a release directory. The next part uses it.
-
-## Publish
-
-**Get explicit approval before you publish.**
-
-A push to `main` changes nothing for Homebrew or Sparkle, but it [deploys the website](../website/README.md). So push the release commit only when the release is ready.
-
-First make sure that the version number has never been used, and that your checkout is at the commit you built. Never replace the versioned archive of a published release. Then set `out` to the release directory and run:
+1. Give the version a dated section at the top of the [changelog](../CHANGELOG.md). It becomes the release notes. Check the README, the app guide, and the website against what you are releasing.
+2. Run `scripts/check.sh OTHER-MAC`, with the SSH name of a second Mac, and `scripts/bench.zsh`.
+3. Commit what you tested on `main`. Don’t push it: the release does, and a push [deploys the website](../website/README.md).
+4. **Get explicit approval before you publish.** Then, in the tap:
 
 ```sh
-version=$(plutil -extract CFBundleVersion raw "$out/Whisk.app/Contents/Info.plist")
-git tag "v$version"
-git push origin "v$version"
-gh release create "v$version" --verify-tag --latest --title "Whisk $version" \
-  --notes-file "$out/feed/Whisk-$version.md" "$out/Whisk.zip" \
-  "$out/feed/Whisk-$version.zip" "$out/feed/appcast.xml"
-shasum -a 256 "$out/feed/Whisk-$version.zip"
+release/release whisk X.Y.Z --dry-run   # build and notarize; publish nothing
+release/release whisk X.Y.Z             # publish, and update the Homebrew cask
 ```
 
-After that:
+The script sets the version in `Cargo.toml` and `Cargo.lock` and commits it. It then builds, signs, and notarizes the app and `Whisk.dmg`, checks the update feed, and pushes and publishes everything at once.
 
-1. In `shreeve/homebrew-tap`, set the version and the SHA-256 in `Casks/whisk-app.rb`. Test the cask, then push the tap.
-2. Check that the public [update feed](https://github.com/shreeve/whisk/releases/latest/download/appcast.xml) points to the versioned archive.
-3. In Whisk, choose **Check for Updates…** to check that the app can read the feed.
-4. To test a whole upgrade, install the previous release, update it, and run `whisk --version` through the Homebrew link.
+`install.sh` is a rendered copy of the shared installer. Change the shared one.
+
+## The update keys
+
+Up to 0.4.3, Whisk shared an update key with Transfer, named `ed25519` in the login keychain. 0.5.0 moved to its own, named `whisk`. Older copies accept later versions only because of these four things, so keep them while such copies are in use:
+
+- The feed itself is still signed with `ed25519` (`feed_key` in the settings).
+- The feed names Whisk’s bundle identifier. The script adds it when `feed_key` is set.
+- The disk image is signed with the same Developer ID as before, and notarized.
+- The feed gives the disk image’s signature by the `whisk` key, which the new version trusts.
+
+Whisk no longer sets `SURequireSignedFeed`, `SURequireFeedBundleIdentifier`, or `SUVerifyUpdateBeforeExtraction`. With the first, 0.5.0 would refuse the feed that older copies need, and with only the second, Sparkle does not start. Sparkle still checks each update’s signature before it installs it.
+
+To test an update before shipping it, dry-run the new version and serve its folder with a feed that names a local address. Then set `SUFeedURL` with `defaults write com.github.shreeve.whisk`, open a copy of the current release, and choose **Check for Updates…**. Delete the setting afterwards.

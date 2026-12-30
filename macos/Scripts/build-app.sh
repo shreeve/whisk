@@ -1,40 +1,27 @@
 #!/bin/bash
-# Build and verify a local app by default. Only --notarize submits software to Apple.
+# Build, sign and verify dist/Whisk.app, by default as a development version. --release gives it
+# the plain version number, for the release script, which has Apple notarize it.
 set -euo pipefail
 
 usage() {
-    echo "Usage: $0 [--preview NUMBER | --notarize]" >&2
+    echo "Usage: $0 [--preview NUMBER | --release]" >&2
     exit 2
 }
 
-notarize=false
+release=false
 preview=1
 case "${1:-}" in
     "") ;;
     --preview) [[ $# == 2 && "$2" =~ ^[1-9][0-9]*$ ]] || usage; preview="$2" ;;
-    --notarize) [[ $# == 1 ]] || usage; notarize=true ;;
+    --release) [[ $# == 1 ]] || usage; release=true ;;
     *) usage ;;
 esac
 
 identity="${CODESIGN_IDENTITY:--}"
-if $notarize && [[ "$identity" == - || -z "${NOTARY_PROFILE:-}" ]]; then
-    echo "Set CODESIGN_IDENTITY and NOTARY_PROFILE for notarization." >&2
+if $release && [[ "$identity" == - ]]; then
+    echo "Set CODESIGN_IDENTITY for a release." >&2
     exit 2
 fi
-
-notarize_archive() {
-    local archive="$1" receipt="$stage/notary.plist" submission verdict
-    echo "Submitting $(basename "$archive") to Apple and waiting for review"
-    xcrun notarytool submit "$archive" --keychain-profile "$NOTARY_PROFILE" \
-        --wait --output-format plist > "$receipt"
-    submission=$(plutil -extract id raw "$receipt")
-    verdict=$(plutil -extract status raw "$receipt")
-    echo "Notarization $submission — $verdict"
-    if [[ "$verdict" != Accepted ]]; then
-        xcrun notarytool log "$submission" --keychain-profile "$NOTARY_PROFILE" >&2
-        exit 1
-    fi
-}
 
 cd "$(dirname "$0")/.."
 plutil -lint Resources/Info.plist
@@ -42,7 +29,7 @@ plutil -lint Resources/Info.plist
 source Scripts/build-whisk.sh
 version="$whisk_version"
 build="$whisk_version"
-if ! $notarize; then
+if ! $release; then
     version="$version-dev.$preview"
     # Sparkle sorts 1.2.3d1 before 1.2.3, but ignores a hyphenated suffix.
     build="${build}d$preview"
@@ -53,7 +40,7 @@ swift build -c release --arch arm64 -Xswiftc -warnings-as-errors -Xswiftc "-D$wh
 bin=$(swift build -c release --arch arm64 --show-bin-path)
 [[ "$(lipo -archs "$bin/WhiskApp")" == arm64 ]] || { echo "Expected an arm64 executable." >&2; exit 1; }
 
-# Don't replace a working bundle if a build, signature or notarization fails validation.
+# Don't replace a working bundle if a build or signature fails validation.
 dist="${WHISK_DIST:-$whisk_src/dist}"
 mkdir -p "$dist"
 stage=$(mktemp -d "$dist/.build.XXXXXXXX")
@@ -128,22 +115,6 @@ codesign --verify --deep --strict --verbose "$app"
 # macOS stops a program that runs inside an app before the app is signed.
 verify_program "$app/Contents/MacOS/whisk"
 verify_program "$app/Contents/MacOS/whisk-engine"
-
-if $notarize; then
-    # The installed copy must carry its own offline ticket.
-    # Apple may already have a ticket for this exact signed executable.
-    if xcrun stapler staple "$app" > "$stage/app-staple.log" 2>&1; then
-        echo "Attached the existing app ticket"
-    else
-        archive="$stage/notarize.zip"
-        ditto -c -k --keepParent "$app" "$archive"
-        notarize_archive "$archive"
-        xcrun stapler staple "$app"
-    fi
-    xcrun stapler validate "$app"
-    codesign --verify --deep --strict "$app"
-    syspolicy_check distribution "$app"
-fi
 
 if [[ -e "$dist/Whisk.app" ]]; then mv "$dist/Whisk.app" "$stage/previous.app"; fi
 mv "$app" "$dist/"

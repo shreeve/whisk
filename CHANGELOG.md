@@ -2,6 +2,19 @@
 
 Dates use Mountain Time.
 
+## 0.5.0 · Unreleased
+
+Installing and updating Whisk now work the same way as in the author’s other Mac apps. Copying and syncing have not changed. Install the same version on every computer.
+
+### Added
+
+- **A one-command installer.** `curl -fsSL https://raw.githubusercontent.com/shreeve/whisk/main/install.sh | bash` installs the app and links the `whisk` command. End it with `| bash -s -- --uninstall` to remove both.
+
+### Changed
+
+- Whisk comes as a disk image, `Whisk.dmg`: open it and drag Whisk to Applications. The installer, Homebrew, and in-app updates use the same file.
+- Updates are signed with a key of Whisk’s own, no longer one it shared with another app.
+
 ## 0.4.3 · December 29, 2026
 
 Install the same version on every computer.
