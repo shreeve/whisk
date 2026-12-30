@@ -495,10 +495,9 @@ unsafe extern "C" fn whisk_search_page(
             };
             let mut start = offset;
             if !index.paths.is_empty() {
-                let first = action.map_or_else(
-                    || offset / PAGE,
-                    |a| index.counts.partition_point(|c| c[a] <= offset),
-                );
+                let first = action.map_or(offset / PAGE, |a| {
+                    index.counts.partition_point(|c| c[a] <= offset)
+                });
                 for (block, hints) in index.paths.iter().enumerate().skip(first) {
                     cancel.check()?;
                     if end(block) > start && hints.possible(&query[..query.len().min(64)]) {
