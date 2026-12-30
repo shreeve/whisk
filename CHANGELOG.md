@@ -2,7 +2,7 @@
 
 Dates use Mountain Time.
 
-## 0.5.0 · Unreleased
+## 0.5.0 · December 30, 2026
 
 Installing and updating Whisk now work the same way as in the author’s other Mac apps. Copying and syncing have not changed. Install the same version on every computer.
 
