@@ -57,6 +57,8 @@ Whisk runs at both ends of one SSH connection. The end with the destination comp
 
 **Login.** Whisk starts the system’s `ssh`, which handles keys, prompts, and host names. The only thing the other shell sees is [one fixed script](../src/ssh/bootstrap.sh). It starts a matching helper from `~/.local/lib/whisk` or `~/.local/bin/whisk`, or receives one first. Paths and everything else travel inside the connection. Both ends must have the same protocol number.
 
+**Awake.** A Mac that nobody is using can go to sleep within a minute and drop the connection. So [each end runs `caffeinate`](../src/awake.rs) from the comparison until the job is over, and that includes the time a review is open. A job on one Mac does the same while it works. The screen can still turn off, and a closed lid still puts a Mac to sleep.
+
 **Compare.** The source [sends its listings](../src/sync/remote/listing.rs) in large groups. The destination compares them with its own and asks for checksums (XXH3, 128 bits) only where the listings cannot decide.
 
 **Copy.** The destination [asks for many items ahead](../src/sync/remote/pass.rs) without waiting, and the source answers in order. This is why thousands of small files do not take thousands of round trips.
@@ -78,6 +80,7 @@ The app logs in before it can ask a helper anything. So it [finds the cable itse
 | `src/sync/remote/` | The same work with the source on another computer |
 | `src/ssh/` | Login, helper, and cable |
 | `src/job.rs` | Progress and cancel |
+| `src/awake.rs` | Keeping a Mac awake during a job |
 | `src/ffi.rs`, `include/whisk.h` | The app’s way in |
 | `src/bin/whisk/` | The command: options, screen output |
 | `src/bin/whisk-engine.rs` | The helper that the app sends to another Mac |

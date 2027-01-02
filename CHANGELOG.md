@@ -2,6 +2,19 @@
 
 Dates use Mountain Time.
 
+## 0.5.1 · January 1, 2027
+
+Install the same version on every computer.
+
+### Added
+
+- The app shows the percentage beside the progress bar, such as 47.2%.
+
+### Fixed
+
+- **Neither Mac goes to sleep during a job.** Whisk now runs `caffeinate` on both, from the comparison until the job is over. Before, only the Mac you started the app on stayed awake. The other one could sleep after a minute and drop the connection, and with the `whisk` command either could. The screen can still turn off, and closing the lid still puts a Mac to sleep.
+- If the connection is lost, Whisk says so. Before, it could say “failed to fill whole buffer” and name a folder that had nothing wrong with it.
+
 ## 0.5.0 · December 30, 2026
 
 Installing and updating Whisk now work the same way as in the author’s other Mac apps. Copying and syncing have not changed. Install the same version on every computer.

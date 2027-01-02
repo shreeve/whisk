@@ -21,6 +21,7 @@ use super::approve::Approval;
 use super::place::{Question, Renamed};
 use super::scan::{Keeps, Kind, Root, Stamp};
 use super::*;
+use crate::awake::Awake;
 use crate::job::Progress;
 use crate::ssh::{wire, Connection};
 use crate::{Skipped, Transport};
@@ -109,6 +110,8 @@ pub struct RemoteReview {
     request: Request,
     transport: Transport,
     plan: Plan,
+    /// The connection has to last until the person decides.
+    _awake: Awake,
 }
 
 impl Endpoint {
@@ -158,6 +161,7 @@ impl Session {
         if !request.source.is_absolute() || !request.destination.is_absolute() {
             return Err(io::Error::other("remote sync requires absolute paths"));
         }
+        let awake = Awake::begin();
         let channel = self.channel.clone();
         let compared = match self.direction {
             Direction::Pull => channel
@@ -182,6 +186,7 @@ impl Session {
             request: request.clone(),
             transport: self.transport,
             plan: compared?,
+            _awake: awake,
         })
     }
 
@@ -452,6 +457,7 @@ fn respond(channel: &Channel) -> io::Result<()> {
 }
 
 fn sync(channel: &Channel, cancel: &Cancellation) -> io::Result<()> {
+    let _awake = Awake::begin();
     let (direction, req) = channel.with(request)?;
     if !req.source.is_absolute() || !req.destination.is_absolute() {
         return Err(invalid());

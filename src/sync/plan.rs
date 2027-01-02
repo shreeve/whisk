@@ -350,6 +350,8 @@ impl<'a> Planner<'a> {
             let pair = match taken {
                 Err(e) if directory.path.as_os_str().is_empty() => return Err(e),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                // No folder is to blame for that.
+                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => return Err(e),
                 Err(e) => {
                     let Some(kind) = unreadable(&e) else {
                         let message = format!("{}: {e}", directory.path.display());

@@ -8,7 +8,7 @@ mod session;
 pub(crate) mod wire;
 
 pub use connection::Route;
-pub(crate) use connection::{Connection, Input, Output, PROTOCOL};
+pub(crate) use connection::{lost, Connection, Input, Output, PROTOCOL};
 
 use std::ffi::OsStr;
 use std::io;

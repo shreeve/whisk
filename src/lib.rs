@@ -4,6 +4,7 @@
 //! The `whisk` command and the Mac app are two front ends for this library.
 //! Both build a [`sync::Request`], show the resulting review, and apply it.
 //! Neither has transfer rules of its own.
+mod awake;
 mod ffi;
 pub mod job;
 mod ssh;

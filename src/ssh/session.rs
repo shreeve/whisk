@@ -69,7 +69,7 @@ impl Session {
         Self::start(cmd.args(["--", host, &command]))
     }
 
-    fn start(cmd: &mut Command) -> io::Result<Self> {
+    pub(super) fn start(cmd: &mut Command) -> io::Result<Self> {
         let mut child = cmd
             .spawn()
             .map_err(|e| io::Error::new(e.kind(), format!("starting ssh: {e}")))?;

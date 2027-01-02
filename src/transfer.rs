@@ -2,6 +2,7 @@
 //!
 //! This is what a front end uses. Without a peer both folders are on this
 //! computer. With one, the peer has the source or the destination.
+use crate::awake::Awake;
 use crate::job::Cancellation;
 use crate::sync::remote::{self, Direction, Endpoint, RemoteReview};
 use crate::sync::{self, Consent, Outcome, Place, Purpose, Question, Request, Row, Summary};
@@ -83,14 +84,20 @@ impl Session {
     pub fn compare(&mut self, request: &Request) -> io::Result<Review> {
         Ok(match self.connect()? {
             Some(connection) => Review::Remote(Box::new(connection.compare(request)?)),
-            None => Review::Local(Box::new(request.compare(&self.cancel)?)),
+            None => {
+                let _awake = Awake::begin();
+                Review::Local(Box::new(request.compare(&self.cancel)?))
+            }
         })
     }
 
     pub fn copy(&mut self, request: &Request) -> io::Result<(Outcome, Transport)> {
         match self.connect()? {
             Some(connection) => connection.copy(request),
-            None => Ok((request.copy(&self.cancel)?, Transport::Local)),
+            None => {
+                let _awake = Awake::begin();
+                Ok((request.copy(&self.cancel)?, Transport::Local))
+            }
         }
     }
 }
@@ -178,7 +185,10 @@ impl Review {
     /// is copied as it is now, or left alone and listed.
     pub fn apply(self, current: &Request, consent: Consent) -> io::Result<Outcome> {
         match self {
-            Self::Local(r) => r.apply(current, consent),
+            Self::Local(r) => {
+                let _awake = Awake::begin();
+                r.apply(current, consent)
+            }
             Self::Remote(r) => r.apply(current, consent),
         }
     }

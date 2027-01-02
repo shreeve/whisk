@@ -48,7 +48,7 @@ There is no undo. Keep a separate backup of anything you cannot lose.
 
 ## While it runs
 
-The bar at the bottom shows what is done, the speed, and the time. **Cancel** or **Esc** stops. Finished files stay, and every name holds a complete file, old or new. To finish later, sync again.
+The bar at the bottom shows what is done, the speed, the percentage, and the time. Both Macs stay awake until the job is over, so keep a laptop’s lid open. **Cancel** or **Esc** stops. Finished files stay, and every name holds a complete file, old or new. To finish later, sync again.
 
 Files can change while Whisk runs. It copies each one as it is at that moment. If a file gets shorter while Whisk reads it, the old copy stays. If something could not be copied, the result says so. Click the number to see the names and reasons.
 

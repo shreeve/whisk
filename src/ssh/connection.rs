@@ -306,12 +306,38 @@ impl From<io::Error> for Failure {
     }
 }
 
+/// The other computer stopped answering.
+pub(crate) fn lost() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "The connection to the other computer was lost. Make sure it is awake and on the network, then try again.",
+    )
+}
+
+fn or_lost(error: io::Error) -> io::Error {
+    use io::ErrorKind::*;
+    match error.kind() {
+        UnexpectedEof | BrokenPipe | ConnectionReset => lost(),
+        _ => error,
+    }
+}
+
 impl Read for Connection {
     fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
         match &mut self.control {
             Control::Client(ssh) => ssh.read(data),
             Control::Server(input, _) => input.read(data),
         }
+    }
+
+    /// Only a message that breaks off means a lost connection. Between two
+    /// messages, the other end may simply be done.
+    fn read_exact(&mut self, data: &mut [u8]) -> io::Result<()> {
+        let result = match &mut self.control {
+            Control::Client(ssh) => ssh.read_exact(data),
+            Control::Server(input, _) => input.read_exact(data),
+        };
+        result.map_err(or_lost)
     }
 }
 
@@ -321,6 +347,7 @@ impl Write for Connection {
             Control::Client(ssh) => ssh.get_mut().write(data),
             Control::Server(_, out) => out.write(data),
         }
+        .map_err(or_lost)
     }
     fn flush(&mut self) -> io::Result<()> {
         match &mut self.control {
@@ -333,6 +360,25 @@ impl Write for Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_that_breaks_off_means_a_lost_connection() -> io::Result<()> {
+        use std::process::{Command, Stdio};
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", "printf MOR"]);
+        let ssh = Session::start(shell.stdin(Stdio::piped()).stdout(Stdio::piped()))?;
+        let mut connection = Connection {
+            control: Control::Client(io::BufReader::new(ssh)),
+            data: None,
+        };
+        let error = wire::expect(&mut connection, b"MORE").unwrap_err();
+        assert_eq!(error.to_string(), lost().to_string());
+        // The end between two messages is for the caller to judge.
+        assert_eq!(connection.read(&mut [0])?, 0);
+        let error = connection.write_all(&vec![0; 1 << 20]).unwrap_err();
+        assert_eq!(error.to_string(), lost().to_string());
+        Ok(())
+    }
 
     #[test]
     fn scoped_link_local_addresses_keep_their_pin() {

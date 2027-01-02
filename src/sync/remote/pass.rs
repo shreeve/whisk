@@ -9,7 +9,7 @@ use super::source::Included;
 use super::stream::{short_span, transfer, Pool, ShortSpan, BLOCK};
 use super::*;
 use crate::job::{Phase, Progress};
-use crate::ssh::{Input, Output};
+use crate::ssh::{lost, Input, Output};
 use crate::sync::apply::{self, folder, parent, Group, Landed, Linked, Parents, Rows};
 use crate::sync::approve::Approved;
 use crate::sync::files::{self, Check, Shorter, Slot};
@@ -654,10 +654,7 @@ pub(super) fn receive(approved: &Approved, io: &mut Connection) -> io::Result<Ou
             (Err(e), _, _) if !closed(&e) => Err(e),
             (_, Some(e), _) => Err(e),
             (_, _, Err(e)) if !closed(&e) => Err(e),
-            (Err(_), _, _) | (_, _, Err(_)) => Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "the connection to the other computer closed",
-            )),
+            (Err(_), _, _) | (_, _, Err(_)) => Err(lost()),
             _ => Ok(()),
         }
     });

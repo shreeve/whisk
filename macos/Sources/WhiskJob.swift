@@ -296,6 +296,11 @@ struct WhiskProgress: Decodable, Sendable, Equatable {
         // A tiny file costs about as much as 64 KB of data.
         return (Double(bytesDone) + 65_536 * Double(itemsDone)) / (Double(bytes) + 65_536 * Double(items))
     }
+
+    /// Rounded down, so that it says 100.0% only when everything is there.
+    var percent: String? {
+        fraction.map { String(format: "%.1f%%", ($0 * 1000).rounded(.down) / 10) }
+    }
 }
 
 /// One handle per job. Rust serializes access to the state and owns a separate

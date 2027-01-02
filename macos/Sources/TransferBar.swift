@@ -173,7 +173,18 @@ private struct WorkingStatus: View {
             HStack(spacing: 18) {
                 StatusText(title: title, detail: detail, identifier: "transfer") {}
                     .frame(width: bounds.size.width * 0.44, alignment: .leading)
-                let fraction = activity == .transferring ? workspace.transferProgress?.fraction : nil
+                let progress = activity == .transferring ? workspace.transferProgress : nil
+                let fraction = progress?.fraction
+                if let percent = progress?.percent {
+                    Text(percent)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(Ink.text)
+                        .monospacedDigit()
+                        // Room for 100.0%, so the bar never moves.
+                        .frame(minWidth: workspace.browserSize.points(48, 48, 52), alignment: .trailing)
+                        // The bar beside it already says this.
+                        .accessibilityHidden(true)
+                }
                 ProgressView(value: fraction)
                     .tint(Ink.accent)
                     .progressViewStyle(.linear)
